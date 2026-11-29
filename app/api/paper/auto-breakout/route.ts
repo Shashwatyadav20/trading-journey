@@ -1,0 +1,237 @@
+import { NextRequest, NextResponse } from "next/server";
+import { automatedBreakoutPaperTradingEngine } from "../../../../backend/src/paper/AutomatedBreakoutPaperTradingEngine";
+import { aiStockPatternAndPaperTradeEngine } from "../../../../backend/src/ai/breakout/AIStockPatternAndPaperTradeEngine";
+import type { Phase15BreakoutSignalCandidate } from "../../../../lib/paper/automatedBreakoutPaperTypes";
+
+export const dynamic = "force-dynamic";
+
+export async function GET() {
+  try {
+    const snapshot = automatedBreakoutPaperTradingEngine.getSnapshot();
+    const scannerControls = aiStockPatternAndPaperTradeEngine.getControlState();
+    return NextResponse.json({
+      ok: true,
+      liveTrading: false,
+      brokerExecution: false,
+      realBrokerOrders: 0,
+      snapshot,
+      scannerControls,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to load Phase 15 Automated Breakout Paper snapshot",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = (await req.json()) as {
+      action?: string;
+      candidate?: Phase15BreakoutSignalCandidate;
+      symbol?: string;
+      price?: number | null;
+      candle?: {
+        timestampIso: string;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        isComplete?: boolean;
+      } | null;
+      tradeId?: string;
+      exitPrice?: number;
+      currentMarketPrice?: number;
+      additionalAllocationCapInr?: number;
+      reason?: string;
+      liquidateOpenPositions?: boolean;
+      strategyExitSignal?: boolean;
+      sessionExitRequired?: boolean;
+    };
+
+    switch (body.action) {
+      case "PROCESS_BREAKOUT_SIGNAL": {
+        if (!body.candidate) {
+          return NextResponse.json(
+            { ok: false, error: "candidate payload is required" },
+            { status: 400 }
+          );
+        }
+        const result =
+          automatedBreakoutPaperTradingEngine.processBreakoutSignalAutomatically(
+            body.candidate
+          );
+        await automatedBreakoutPaperTradingEngine.flushPendingTelegramAlerts();
+        return NextResponse.json({
+          ok: true,
+          ...result,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      case "MONITOR_PRICE_UPDATE": {
+        if (!body.symbol) {
+          return NextResponse.json(
+            { ok: false, error: "symbol is required" },
+            { status: 400 }
+          );
+        }
+        const result =
+          automatedBreakoutPaperTradingEngine.monitorPositionMarketUpdate({
+            symbol: body.symbol,
+            price: body.price,
+            candle: body.candle,
+            strategyExitSignal: body.strategyExitSignal,
+            sessionExitRequired: body.sessionExitRequired,
+          });
+        await automatedBreakoutPaperTradingEngine.flushPendingTelegramAlerts();
+        return NextResponse.json({
+          ok: true,
+          ...result,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      case "START_AUTO_PAPER_TRADING": {
+        automatedBreakoutPaperTradingEngine.startAutoPaperTrading();
+        aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+          autoPaperTradeEnabled: true,
+          patternDetectionEnabled: true,
+          breakoutMonitoringEnabled: true,
+          entriesPaused: false,
+        });
+        return NextResponse.json({
+          ok: true,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
+        });
+      }
+
+      case "STOP_AUTO_PAPER_TRADING": {
+        automatedBreakoutPaperTradingEngine.stopAutoPaperTrading();
+        aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+          autoPaperTradeEnabled: false,
+        });
+        return NextResponse.json({
+          ok: true,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
+        });
+      }
+
+      case "PAUSE_NEW_ENTRIES": {
+        automatedBreakoutPaperTradingEngine.pauseNewEntries(body.reason);
+        return NextResponse.json({
+          ok: true,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      case "RESUME_SCANNING": {
+        automatedBreakoutPaperTradingEngine.resumeScanning();
+        return NextResponse.json({
+          ok: true,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      case "CLOSE_POSITION_MANUALLY": {
+        if (!body.tradeId) {
+          return NextResponse.json(
+            { ok: false, error: "tradeId is required" },
+            { status: 400 }
+          );
+        }
+        const journal =
+          automatedBreakoutPaperTradingEngine.closePaperPositionManually({
+            tradeId: body.tradeId,
+            exitPrice: body.exitPrice,
+            reason: body.reason,
+          });
+        await automatedBreakoutPaperTradingEngine.flushPendingTelegramAlerts();
+        return NextResponse.json({
+          ok: true,
+          journal,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
+        });
+      }
+
+      case "AVERAGE_OPEN_POSITION": {
+        if (!body.tradeId) {
+          return NextResponse.json(
+            { ok: false, error: "tradeId is required" },
+            { status: 400 }
+          );
+        }
+        const avgRes =
+          automatedBreakoutPaperTradingEngine.averageOpenPaperPosition({
+            tradeId: body.tradeId,
+            currentMarketPrice: body.currentMarketPrice,
+            additionalAllocationCapInr: body.additionalAllocationCapInr,
+          });
+        return NextResponse.json(
+          {
+            ok: avgRes.averaged,
+            ...avgRes,
+            error: avgRes.rejectionReason ?? undefined,
+            snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+            scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
+          },
+          { status: avgRes.averaged ? 200 : 400 }
+        );
+      }
+
+      case "EMERGENCY_KILL_SWITCH": {
+        const res =
+          automatedBreakoutPaperTradingEngine.triggerEmergencyKillSwitch({
+            reason:
+              body.reason ??
+              "Emergency Kill Switch triggered from Phase 15 Automated Paper Dashboard",
+            liquidateOpenPositions: Boolean(body.liquidateOpenPositions),
+          });
+        await automatedBreakoutPaperTradingEngine.flushPendingTelegramAlerts();
+        return NextResponse.json({
+          ok: true,
+          ...res,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      case "RETRY_FAILED_TELEGRAM_ALERTS": {
+        const retryRes =
+          await automatedBreakoutPaperTradingEngine.retryFailedTelegramAlerts();
+        return NextResponse.json({
+          ok: true,
+          ...retryRes,
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+        });
+      }
+
+      default:
+        return NextResponse.json(
+          { ok: false, error: `Unknown action: ${String(body.action)}` },
+          { status: 400 }
+        );
+    }
+  } catch (err: unknown) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Phase 15 Automated Breakout Paper command failed",
+      },
+      { status: 400 }
+    );
+  }
+}
+

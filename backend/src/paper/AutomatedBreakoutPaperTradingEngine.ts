@@ -1,0 +1,2481 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  CentralizedRiskManagementEngine,
+  centralizedRiskManagementEngine as defaultRiskEngine,
+} from "../risk/CentralizedRiskManagementEngine";
+import {
+  PaperTradingOperationsEngine,
+  paperTradingOperationsEngine as defaultPaperOpsEngine,
+} from "./PaperTradingOperationsEngine";
+import {
+  isTelegramConfigured,
+  sendTelegramMessage,
+} from "../alerts/telegram/TelegramClient";
+import {
+  PHASE15_BROKER_EXECUTION,
+  PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
+  PHASE15_LIVE_TRADING,
+  PHASE15_PAPER_TRADING_ONLY,
+  PHASE15_REAL_BROKER_ORDERS,
+  PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
+  PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR,
+  PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR,
+  type Phase15ActiveSignalRecord,
+  type Phase15AutomatedPaperSnapshot,
+  type Phase15BreakoutSignalCandidate,
+  type Phase15ClosedTradeJournalRecord,
+  type Phase15EnrichedOpenPosition,
+  type Phase15EquityCurvePoint,
+  type Phase15LifecycleEventRecord,
+  type Phase15PaperPerformanceMetrics,
+  type Phase15StopLossSource,
+  type Phase15TargetSource,
+  type Phase15TradeLifecycleStage,
+  type Phase22AveragingTransactionRecord,
+  type Phase22CanonicalDeskExitReason,
+  type Phase23TelegramAlertEventType,
+  type Phase23TelegramDeliveryRecord,
+  type Phase23TelegramStatusSummary,
+} from "../../../lib/paper/automatedBreakoutPaperTypes";
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function fmtTelegramInr(val: number): string {
+  const abs = Math.abs(val);
+  const formatted = abs.toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return val < 0 ? `-₹${formatted}` : `₹${formatted}`;
+}
+
+function fmtTelegramSignedInr(val: number): string {
+  const abs = Math.abs(val);
+  const formatted = abs.toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return val >= 0 ? `+₹${formatted}` : `-₹${formatted}`;
+}
+
+function fmtTelegramSignedPct(val: number): string {
+  return `${val >= 0 ? "+" : ""}${val.toFixed(2)}%`;
+}
+
+function fmtTelegramTime(iso: string): string {
+  if (!iso) return "—";
+  return iso.replace("T", " ").slice(0, 19);
+}
+
+export function formatPaperTradeOpenedTelegramMessage(params: {
+  position: Phase15EnrichedOpenPosition;
+  paperAccountBalanceInr: number;
+  signalLabel?: string;
+}): string {
+  const pos = params.position;
+  const slDist = Math.abs(pos.entryPrice - pos.stopLossPrice);
+  const tpDist = Math.abs(pos.targetPrice - pos.entryPrice);
+  const rrRatio = slDist > 0 ? round2(tpDist / slDist) : 2;
+  const stockDisplay =
+    pos.companyName && pos.companyName.toUpperCase() !== pos.symbol.toUpperCase()
+      ? `${pos.symbol} (${pos.companyName})`
+      : pos.symbol;
+
+  return [
+    `🟢 PAPER TRADE OPENED`,
+    `Stock: ${stockDisplay}`,
+    `Trade Type: ${pos.side} PAPER TRADE`,
+    `Signal: ${params.signalLabel ?? "CONFIRMED BREAKOUT"}`,
+    `Entry: ${fmtTelegramInr(pos.entryPrice)}`,
+    `Average Entry: ${fmtTelegramInr(pos.averageEntryPrice ?? pos.entryPrice)}`,
+    `Quantity: ${pos.quantity}`,
+    `Investment: ${fmtTelegramInr(pos.allocatedCapitalInr)}`,
+    `SL: ${fmtTelegramInr(pos.stopLossPrice)}`,
+    `TP: ${fmtTelegramInr(pos.targetPrice)}`,
+    `Risk: ${fmtTelegramInr(pos.riskAtStopInr)}`,
+    `R:R: 1:${rrRatio}`,
+    `Time: ${fmtTelegramTime(pos.openedAtIso)}`,
+    `Paper Balance: ${fmtTelegramInr(params.paperAccountBalanceInr)}`,
+    `Status: OPEN`,
+  ].join("\n");
+}
+
+export function formatPaperTradeClosedTelegramMessage(params: {
+  journal: Phase15ClosedTradeJournalRecord;
+  paperAccountBalanceInr: number;
+}): {
+  eventType: Phase23TelegramAlertEventType;
+  messageText: string;
+} {
+  const j = params.journal;
+  const canonicalReason =
+    j.canonicalExitReasonLabel ??
+    mapToPhase22CanonicalDeskExitReason(j.exitReason);
+
+  let header = `⚪ MANUAL EXIT`;
+  let eventType: Phase23TelegramAlertEventType = "MANUAL_EXIT";
+
+  if (canonicalReason === "TAKE PROFIT") {
+    header = `🟢 TAKE PROFIT HIT`;
+    eventType = "TAKE_PROFIT_HIT";
+  } else if (canonicalReason === "STOP LOSS") {
+    header = `🔴 STOP LOSS HIT`;
+    eventType = "STOP_LOSS_HIT";
+  } else if (canonicalReason === "RISK EXIT") {
+    header = `🟠 RISK EXIT`;
+    eventType = "RISK_EXIT";
+  } else {
+    header = `⚪ MANUAL EXIT`;
+    eventType = "MANUAL_EXIT";
+  }
+
+  const stockDisplay =
+    j.companyName && j.companyName.toUpperCase() !== j.symbol.toUpperCase()
+      ? `${j.symbol} (${j.companyName})`
+      : j.symbol;
+
+  const lines: string[] = [
+    header,
+    `Stock: ${stockDisplay}`,
+    `Entry: ${fmtTelegramInr(j.entryPrice)}`,
+  ];
+
+  if (canonicalReason === "STOP LOSS") {
+    lines.push(`SL: ${fmtTelegramInr(j.stopLossPrice)}`);
+  } else if (canonicalReason === "TAKE PROFIT") {
+    lines.push(`TP: ${fmtTelegramInr(j.targetPrice)}`);
+  }
+
+  lines.push(
+    `Exit: ${fmtTelegramInr(j.exitPrice)}`,
+    `Quantity: ${j.quantity}`,
+    `Invested: ${fmtTelegramInr(j.allocatedCapitalInr)}`,
+    `Realized P&L: ${fmtTelegramSignedInr(j.realizedPnlInr)}`,
+    `P&L: ${fmtTelegramSignedPct(j.realizedPnlPct)}`,
+    `Exit Reason: ${canonicalReason}`,
+    `Entry Time: ${fmtTelegramTime(j.openedAtIso)}`,
+    `Exit Time: ${fmtTelegramTime(j.closedAtIso)}`,
+    `Paper Balance: ${fmtTelegramInr(params.paperAccountBalanceInr)}`,
+    `Status: CLOSED`
+  );
+
+  return {
+    eventType,
+    messageText: lines.join("\n"),
+  };
+}
+
+export function mapToPhase22CanonicalDeskExitReason(
+  rawReason: string | null | undefined
+): Phase22CanonicalDeskExitReason {
+  if (!rawReason) return "MANUAL EXIT";
+  const upper = rawReason.toUpperCase();
+  if (
+    upper.includes("TARGET") ||
+    upper.includes("TAKE_PROFIT") ||
+    upper.includes("TAKE PROFIT") ||
+    upper.includes("TP_HIT")
+  ) {
+    return "TAKE PROFIT";
+  }
+  if (
+    upper.includes("STOP") ||
+    upper.includes("SL_HIT") ||
+    upper.includes("TRAILING_STOP")
+  ) {
+    return "STOP LOSS";
+  }
+  if (
+    upper.includes("KILL_SWITCH") ||
+    upper.includes("RISK") ||
+    upper.includes("LIQUIDATION")
+  ) {
+    return "RISK EXIT";
+  }
+  return "MANUAL EXIT";
+}
+
+export interface Phase15TradeMetadataRecord {
+  sector: string;
+  stopLossSource: Phase15StopLossSource;
+  targetSource: Phase15TargetSource;
+  originalEntryPrice?: number;
+  originalQuantity?: number;
+  initialInvestedInr?: number;
+  averagedCapitalInr?: number;
+  averagingCount?: number;
+  averagingHistory?: Phase22AveragingTransactionRecord[];
+}
+
+export interface Phase15PersistedState {
+  autoPaperTradingEnabled: boolean;
+  entriesPaused: boolean;
+  scannerStatus: "ACTIVE" | "PAUSED" | "STOPPED" | "COMPLETED";
+  lastScanTimeIso: string | null;
+  nextScanTimeIso: string | null;
+  activeSignals: Phase15ActiveSignalRecord[];
+  tradeMetaByTradeId: Record<string, Phase15TradeMetadataRecord>;
+  closedTradeJournals: Phase15ClosedTradeJournalRecord[];
+  lifecycleEvents: Phase15LifecycleEventRecord[];
+  telegramDeliveries?: Phase23TelegramDeliveryRecord[];
+}
+
+export interface Phase15StorageAdapter {
+  loadState(): Phase15PersistedState | null;
+  saveState(state: Phase15PersistedState): void;
+}
+
+export class FilePhase15StorageAdapter implements Phase15StorageAdapter {
+  private readonly filePath: string;
+
+  constructor(filePath?: string) {
+    const backendPath = path.resolve(
+      process.cwd(),
+      "backend/data/research/phase15_auto_breakout_paper_state.json"
+    );
+    const localPath = path.resolve(
+      process.cwd(),
+      "data/research/phase15_auto_breakout_paper_state.json"
+    );
+    this.filePath =
+      filePath ??
+      (fs.existsSync(path.dirname(backendPath)) ? backendPath : localPath);
+  }
+
+  public loadState(): Phase15PersistedState | null {
+    try {
+      if (!fs.existsSync(this.filePath)) return null;
+      return JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Phase15PersistedState;
+    } catch {
+      return null;
+    }
+  }
+
+  public saveState(state: Phase15PersistedState): void {
+    const dir = path.dirname(this.filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(this.filePath, JSON.stringify(state, null, 2), "utf8");
+  }
+}
+
+export class InMemoryPhase15StorageAdapter implements Phase15StorageAdapter {
+  private state: Phase15PersistedState | null = null;
+
+  public loadState(): Phase15PersistedState | null {
+    return this.state ? structuredClone(this.state) : null;
+  }
+
+  public saveState(state: Phase15PersistedState): void {
+    this.state = structuredClone(state);
+  }
+}
+
+export class AutomatedBreakoutPaperTradingEngine {
+  private readonly paperEngine: PaperTradingOperationsEngine;
+  private readonly riskEngine: CentralizedRiskManagementEngine;
+  private readonly storage: Phase15StorageAdapter;
+
+  private autoPaperTradingEnabled = true;
+  private entriesPaused = false;
+  private scannerStatus: "ACTIVE" | "PAUSED" | "STOPPED" | "COMPLETED" = "ACTIVE";
+  private lastScanTimeIso: string | null = "2026-11-28T09:15:00.000Z";
+  private nextScanTimeIso: string | null = "2026-11-28T13:15:00.000Z";
+
+  private readonly activeSignalsById = new Map<string, Phase15ActiveSignalRecord>();
+  private readonly tradeMetaByTradeId = new Map<
+    string,
+    Phase15TradeMetadataRecord
+  >();
+  private readonly closedJournalsByTradeId = new Map<
+    string,
+    Phase15ClosedTradeJournalRecord
+  >();
+  private readonly lifecycleEvents: Phase15LifecycleEventRecord[] = [];
+  private readonly inFlightSignalLocks = new Set<string>();
+  private readonly telegramDeliveriesByDedupKey = new Map<
+    string,
+    Phase23TelegramDeliveryRecord
+  >();
+  private readonly pendingTelegramDispatchPromises = new Set<
+    Promise<Phase23TelegramDeliveryRecord | null>
+  >();
+  private readonly inFlightTelegramDedupKeys = new Set<string>();
+
+  constructor(options?: {
+    paperEngine?: PaperTradingOperationsEngine;
+    riskEngine?: CentralizedRiskManagementEngine;
+    storage?: Phase15StorageAdapter;
+    autoPaperTradingEnabled?: boolean;
+    autoRecoverOnInit?: boolean;
+  }) {
+    this.paperEngine = options?.paperEngine ?? defaultPaperOpsEngine;
+    this.riskEngine = options?.riskEngine ?? defaultRiskEngine;
+    this.storage = options?.storage ?? new FilePhase15StorageAdapter();
+    if (options?.autoPaperTradingEnabled !== undefined) {
+      this.autoPaperTradingEnabled = options.autoPaperTradingEnabled;
+    }
+
+    if (options?.autoRecoverOnInit !== false) {
+      this.recoverFromRestart();
+    }
+  }
+
+  /**
+   * Asserts non-negotiable Phase 15 paper-only safety invariants.
+   */
+  public assertPaperOnlyInvariants(): void {
+    if (
+      PHASE15_LIVE_TRADING !== false ||
+      PHASE15_BROKER_EXECUTION !== false ||
+      PHASE15_REAL_BROKER_ORDERS !== 0 ||
+      PHASE15_PAPER_TRADING_ONLY !== true ||
+      PHASE15_FAIL_CLOSED_ON_RISK_FAILURE !== true
+    ) {
+      throw new Error(
+        "CRITICAL SAFETY VIOLATION: Phase 15 Automated Breakout Paper Trading Engine is strictly internal paper-only."
+      );
+    }
+    this.paperEngine.assertPaperSafetyInvariants();
+    this.riskEngine.assertPaperOnlySafety();
+  }
+
+  /**
+   * Restores persisted signals, trade metadata, closed journals, and open positions on restart.
+   */
+  public recoverFromRestart(): {
+    recoveredOpenPositionsCount: number;
+    recoveredClosedJournalsCount: number;
+    recoveredSignalsCount: number;
+  } {
+    this.assertPaperOnlyInvariants();
+    this.paperEngine.recoverFromRestart({ silentAlert: true });
+    this.riskEngine.recoverPersistedState();
+
+    const saved = this.storage.loadState();
+    if (saved) {
+      this.autoPaperTradingEnabled = saved.autoPaperTradingEnabled ?? true;
+      this.entriesPaused = saved.entriesPaused ?? false;
+      this.scannerStatus = saved.scannerStatus ?? "ACTIVE";
+      this.lastScanTimeIso = saved.lastScanTimeIso ?? this.lastScanTimeIso;
+      this.nextScanTimeIso = saved.nextScanTimeIso ?? this.nextScanTimeIso;
+
+      this.activeSignalsById.clear();
+      for (const sig of saved.activeSignals ?? []) {
+        this.activeSignalsById.set(sig.signalId, { ...sig });
+      }
+
+      this.tradeMetaByTradeId.clear();
+      for (const [tid, meta] of Object.entries(saved.tradeMetaByTradeId ?? {})) {
+        this.tradeMetaByTradeId.set(tid, { ...meta });
+      }
+
+      this.closedJournalsByTradeId.clear();
+      for (const j of saved.closedTradeJournals ?? []) {
+        this.closedJournalsByTradeId.set(j.tradeId, { ...j });
+      }
+
+      this.lifecycleEvents.length = 0;
+      for (const ev of saved.lifecycleEvents ?? []) {
+        this.lifecycleEvents.push(Object.freeze({ ...ev, metadata: Object.freeze({ ...ev.metadata }) }));
+      }
+
+      this.telegramDeliveriesByDedupKey.clear();
+      for (const rec of saved.telegramDeliveries ?? []) {
+        this.telegramDeliveriesByDedupKey.set(rec.dedupKey, { ...rec });
+      }
+    }
+
+    return {
+      recoveredOpenPositionsCount: this.paperEngine.getOpenPositions().length,
+      recoveredClosedJournalsCount: this.closedJournalsByTradeId.size,
+      recoveredSignalsCount: this.activeSignalsById.size,
+    };
+  }
+
+  private persistState(): void {
+    try {
+      const metaObj: Phase15PersistedState["tradeMetaByTradeId"] = {};
+      for (const [k, v] of this.tradeMetaByTradeId.entries()) {
+        metaObj[k] = v;
+      }
+      this.storage.saveState({
+        autoPaperTradingEnabled: this.autoPaperTradingEnabled,
+        entriesPaused: this.entriesPaused,
+        scannerStatus: this.scannerStatus,
+        lastScanTimeIso: this.lastScanTimeIso,
+        nextScanTimeIso: this.nextScanTimeIso,
+        activeSignals: Array.from(this.activeSignalsById.values()),
+        tradeMetaByTradeId: metaObj,
+        closedTradeJournals: Array.from(this.closedJournalsByTradeId.values()),
+        lifecycleEvents: this.lifecycleEvents,
+        telegramDeliveries: Array.from(this.telegramDeliveriesByDedupKey.values()),
+      });
+    } catch {
+      // Underlying PaperEngine & RiskEngine already track persistence errors in watchdog
+    }
+  }
+
+  private recordLifecycleEvent(params: {
+    signalId: string;
+    tradeId: string | null;
+    symbol: string;
+    stage: Phase15TradeLifecycleStage;
+    detail: string;
+    metadata?: Record<string, unknown>;
+    nowIso?: string;
+  }): Phase15LifecycleEventRecord {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const ev: Phase15LifecycleEventRecord = Object.freeze({
+      eventId: `P15-EV-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      signalId: params.signalId,
+      tradeId: params.tradeId,
+      symbol: params.symbol,
+      stage: params.stage,
+      timestampIso: nowIso,
+      detail: params.detail,
+      metadata: Object.freeze({ ...(params.metadata ?? {}) }),
+    });
+    this.lifecycleEvents.unshift(ev);
+    if (this.lifecycleEvents.length > 500) {
+      this.lifecycleEvents.length = 500;
+    }
+    return ev;
+  }
+
+  /**
+   * Section 3 — Automatically calculates structural Stop Loss for a breakout candidate.
+   * Uses the existing strategy's structural stop-loss hierarchy:
+   * 1. Explicit structuralStopLoss from strategy
+   * 2. supportZoneLow
+   * 3. consolidationLow
+   * Rejects the setup if no valid Stop Loss exists or if SL direction is invalid.
+   */
+  public calculateAutomaticStopLoss(params: {
+    side: "LONG" | "SHORT";
+    entryPrice: number;
+    structuralStopLoss?: number | null;
+    supportZoneLow?: number | null;
+    consolidationLow?: number | null;
+  }): {
+    valid: boolean;
+    stopLossPrice: number | null;
+    source: Phase15StopLossSource | null;
+    rejectionReason: string | null;
+  } {
+    const { side, entryPrice } = params;
+    let candidateSl: number | null = null;
+    let source: Phase15StopLossSource | null = null;
+
+    if (
+      params.structuralStopLoss !== null &&
+      params.structuralStopLoss !== undefined &&
+      Number.isFinite(params.structuralStopLoss) &&
+      params.structuralStopLoss > 0
+    ) {
+      candidateSl = round2(params.structuralStopLoss);
+      source = "STRATEGY_STRUCTURAL_STOP";
+    } else if (
+      params.supportZoneLow !== null &&
+      params.supportZoneLow !== undefined &&
+      Number.isFinite(params.supportZoneLow) &&
+      params.supportZoneLow > 0
+    ) {
+      candidateSl = round2(params.supportZoneLow);
+      source = "SUPPORT_ZONE_LOW";
+    } else if (
+      params.consolidationLow !== null &&
+      params.consolidationLow !== undefined &&
+      Number.isFinite(params.consolidationLow) &&
+      params.consolidationLow > 0
+    ) {
+      candidateSl = round2(params.consolidationLow);
+      source = "CONSOLIDATION_LOW";
+    }
+
+    if (candidateSl === null || !Number.isFinite(candidateSl) || candidateSl <= 0) {
+      return {
+        valid: false,
+        stopLossPrice: null,
+        source: null,
+        rejectionReason:
+          "MISSING_STRUCTURAL_STOP_LOSS: Setup does not provide a valid structural Stop Loss.",
+      };
+    }
+
+    if (side === "LONG" && candidateSl >= entryPrice) {
+      return {
+        valid: false,
+        stopLossPrice: null,
+        source: null,
+        rejectionReason: `INVALID_STOP_LOSS_DIRECTION: For LONG entry (₹${entryPrice}), Stop Loss (₹${candidateSl}) must be strictly below Entry Price.`,
+      };
+    }
+
+    if (side === "SHORT" && candidateSl <= entryPrice) {
+      return {
+        valid: false,
+        stopLossPrice: null,
+        source: null,
+        rejectionReason: `INVALID_STOP_LOSS_DIRECTION: For SHORT entry (₹${entryPrice}), Stop Loss (₹${candidateSl}) must be strictly above Entry Price.`,
+      };
+    }
+
+    return {
+      valid: true,
+      stopLossPrice: candidateSl,
+      source,
+      rejectionReason: null,
+    };
+  }
+
+  /**
+   * Section 4 — Automatically calculates the take-profit target using the required hierarchy:
+   * 1. Existing strategy-defined target, if available and valid for side.
+   * 2. Risk/Reward target of 1:2 when no strategy target is defined:
+   *    Entry = ₹100, Stop Loss = ₹98 -> Risk = ₹2 -> Target = ₹104.
+   */
+  public calculateAutomaticTarget(params: {
+    side: "LONG" | "SHORT";
+    entryPrice: number;
+    stopLossPrice: number;
+    strategyTargetPrice?: number | null;
+  }): {
+    targetPrice: number;
+    source: Phase15TargetSource;
+    riskPerShare: number;
+    rewardPerShare: number;
+    riskRewardRatio: number;
+  } {
+    const { side, entryPrice, stopLossPrice, strategyTargetPrice } = params;
+    const riskPerShare = round2(Math.abs(entryPrice - stopLossPrice));
+
+    if (
+      strategyTargetPrice !== null &&
+      strategyTargetPrice !== undefined &&
+      Number.isFinite(strategyTargetPrice) &&
+      strategyTargetPrice > 0
+    ) {
+      const validDirection =
+        side === "LONG"
+          ? strategyTargetPrice > entryPrice
+          : strategyTargetPrice < entryPrice;
+      if (validDirection) {
+        const target = round2(strategyTargetPrice);
+        const rewardPerShare = round2(Math.abs(target - entryPrice));
+        return {
+          targetPrice: target,
+          source: "STRATEGY_DEFINED_TARGET",
+          riskPerShare,
+          rewardPerShare,
+          riskRewardRatio:
+            riskPerShare > 0 ? round2(rewardPerShare / riskPerShare) : 2.0,
+        };
+      }
+    }
+
+    // Fallback Hierarchy #2: 1:2 Risk/Reward Target
+    const rewardPerShare = round2(riskPerShare * 2);
+    const targetPrice =
+      side === "LONG"
+        ? round2(entryPrice + rewardPerShare)
+        : round2(entryPrice - rewardPerShare);
+
+    return {
+      targetPrice,
+      source: "DEFAULT_1_TO_2_RISK_REWARD",
+      riskPerShare,
+      rewardPerShare,
+      riskRewardRatio: 2.0,
+    };
+  }
+
+  /**
+   * Section 5 — Calculates automatic position quantity constrained by all Phase 14 risk caps:
+   * - ₹2,500 per-trade risk cap (and maxRiskPerTradePct)
+   * - ₹5,000 total open risk cap
+   * - ₹1,00,000 single-symbol exposure cap
+   * - ₹1,50,000 sector exposure cap
+   * - ₹3,00,000 total portfolio exposure cap
+   * - Available paper capital
+   * Returns 0 if no positive integer share quantity can fit within the remaining risk/exposure budgets.
+   */
+  public calculateAutomaticPositionQuantity(params: {
+    symbol: string;
+    sector?: string | null;
+    entryPrice: number;
+    stopLossPrice: number;
+  }): {
+    quantity: number;
+    limitingFactor: string;
+  } {
+    const { entryPrice, stopLossPrice } = params;
+    const symbol = params.symbol.trim().toUpperCase();
+    const sector = (params.sector || "UNCLASSIFIED").trim().toUpperCase();
+
+    if (
+      !Number.isFinite(entryPrice) ||
+      entryPrice <= 0 ||
+      !Number.isFinite(stopLossPrice) ||
+      stopLossPrice <= 0
+    ) {
+      return { quantity: 0, limitingFactor: "INVALID_PRICE_OR_STOP" };
+    }
+
+    const riskPerShare = Math.abs(entryPrice - stopLossPrice);
+    if (riskPerShare <= 0) {
+      return { quantity: 0, limitingFactor: "ZERO_STOP_DISTANCE" };
+    }
+
+    const settings = this.riskEngine.getSettings();
+    const cap = this.riskEngine.getCapitalProtectionSnapshot();
+
+    if (cap.openPositionsCount >= settings.maxSimultaneousPositions) {
+      return { quantity: 0, limitingFactor: "MAX_SIMULTANEOUS_POSITIONS_REACHED" };
+    }
+
+    // 1. Per-trade risk cap (default ₹2,500)
+    const maxPerTradeRiskInr = Math.min(
+      settings.maxRiskPerTradeInr,
+      (cap.startingPaperCapitalInr * settings.maxRiskPerTradePct) / 100
+    );
+    const qtyByPerTradeRisk = Math.floor(maxPerTradeRiskInr / riskPerShare);
+
+    // 2. Remaining total open risk cap (default ₹5,000)
+    const maxTotalOpenRiskInr = Math.min(
+      settings.maxTotalOpenPositionRiskInr,
+      (cap.startingPaperCapitalInr * settings.maxTotalOpenPositionRiskPct) / 100
+    );
+    const remainingOpenRiskInr = Math.max(0, maxTotalOpenRiskInr - cap.riskAtStopInr);
+    const qtyByTotalOpenRisk = Math.floor(remainingOpenRiskInr / riskPerShare);
+
+    // 3. Remaining single-symbol exposure cap (Initial entry strictly capped at ₹1,00,000 per stock)
+    const maxSymbolExpInr = Math.min(
+      PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
+      settings.maxSingleSymbolExposureInr,
+      (cap.startingPaperCapitalInr * settings.maxSingleSymbolExposurePct) / 100
+    );
+    const currentSymbolExpInr = cap.exposureBySymbol[symbol]?.exposureInr ?? 0;
+    const remainingSymbolExpInr = Math.max(0, maxSymbolExpInr - currentSymbolExpInr);
+    const qtyBySingleSymbol = Math.floor(remainingSymbolExpInr / entryPrice);
+
+    // 4. Remaining sector exposure cap (default ₹1,50,000)
+    const maxSectorExpInr = Math.min(
+      settings.maxSectorExposureInr,
+      (cap.startingPaperCapitalInr * settings.maxSectorExposurePct) / 100
+    );
+    const currentSectorExpInr =
+      sector !== "UNCLASSIFIED"
+        ? cap.exposureBySector[sector]?.exposureInr ?? 0
+        : 0;
+    const remainingSectorExpInr =
+      sector !== "UNCLASSIFIED"
+        ? Math.max(0, maxSectorExpInr - currentSectorExpInr)
+        : Number.MAX_SAFE_INTEGER;
+    const qtyBySector =
+      sector !== "UNCLASSIFIED"
+        ? Math.floor(remainingSectorExpInr / entryPrice)
+        : Number.MAX_SAFE_INTEGER;
+
+    // 5. Remaining total portfolio exposure cap (default ₹3,00,000)
+    const maxPortfolioExpInr = Math.min(
+      settings.maxPortfolioExposureInr,
+      (cap.startingPaperCapitalInr * settings.maxPortfolioExposurePct) / 100
+    );
+    const remainingPortfolioExpInr = Math.max(
+      0,
+      maxPortfolioExpInr - cap.openPositionExposureInr
+    );
+    const qtyByPortfolioExp = Math.floor(remainingPortfolioExpInr / entryPrice);
+
+    // 6. Available cash capital
+    const qtyByAvailableCash = Math.floor(cap.availableCapitalInr / entryPrice);
+
+    const candidates: Array<{ qty: number; label: string }> = [
+      { qty: qtyByPerTradeRisk, label: "PER_TRADE_RISK_CAP" },
+      { qty: qtyByTotalOpenRisk, label: "TOTAL_OPEN_RISK_CAP" },
+      { qty: qtyBySingleSymbol, label: "SINGLE_SYMBOL_EXPOSURE_CAP" },
+      { qty: qtyBySector, label: "SECTOR_EXPOSURE_CAP" },
+      { qty: qtyByPortfolioExp, label: "PORTFOLIO_EXPOSURE_CAP" },
+      { qty: qtyByAvailableCash, label: "AVAILABLE_CAPITAL_CAP" },
+    ];
+
+    candidates.sort((a, b) => a.qty - b.qty);
+    const smallest = candidates[0];
+    return {
+      quantity: Math.max(0, smallest.qty),
+      limitingFactor: smallest.label,
+    };
+  }
+
+  /**
+   * Sections 1, 2, 3, 4, 5, 9 — Automatically processes a Breakout Scanner signal candidate
+   * through the full lifecycle:
+   * SIGNAL_DETECTED -> SIGNAL_VALIDATED -> RISK_CHECK -> PAPER_ENTRY_EXECUTED -> POSITION_MONITORED
+   */
+  public processBreakoutSignalAutomatically(
+    candidate: Phase15BreakoutSignalCandidate,
+    referenceNowIso = candidate.confirmationTimestampIso || new Date().toISOString()
+  ): {
+    executed: boolean;
+    stage: Phase15TradeLifecycleStage;
+    rejectionReason: string | null;
+    signalRecord: Phase15ActiveSignalRecord;
+    openPosition: Phase15EnrichedOpenPosition | null;
+  } {
+    this.assertPaperOnlyInvariants();
+
+    const signalId = (candidate.signalId || "").trim();
+    const symbol = (candidate.symbol || "").trim().toUpperCase();
+    const companyName = candidate.companyName ?? symbol;
+    const strategyName = candidate.strategyName ?? "AI Breakout 4H Automated";
+    const side = candidate.side ?? "LONG";
+    const sector = (candidate.sector || "UNCLASSIFIED").trim().toUpperCase();
+    const execPrice = round2(
+      candidate.executionPrice ?? candidate.currentMarketPrice
+    );
+
+    if (!signalId || !symbol) {
+      throw new Error("INVALID_SIGNAL_PAYLOAD: signalId and symbol are required.");
+    }
+
+    if (this.inFlightSignalLocks.has(signalId)) {
+      throw new Error(
+        `CONCURRENT_SIGNAL_LOCK: Signal ${signalId} is already being processed.`
+      );
+    }
+
+    this.inFlightSignalLocks.add(signalId);
+    try {
+      this.lastScanTimeIso = referenceNowIso;
+
+      // Stage 1: SIGNAL_DETECTED
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: null,
+        symbol,
+        stage: "SIGNAL_DETECTED",
+        detail: `Breakout candidate detected for ${symbol} (${strategyName}) at ₹${execPrice} (Trigger: ₹${candidate.breakoutTriggerPrice}).`,
+        metadata: {
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          currentMarketPrice: candidate.currentMarketPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+        },
+        nowIso: referenceNowIso,
+      });
+
+      const failSignal = (
+        stage: "SIGNAL_REJECTED" | "RISK_REJECTED",
+        reason: string,
+        sl: number | null = null,
+        slSource: Phase15StopLossSource | null = null,
+        tp: number | null = null,
+        tpSource: Phase15TargetSource | null = null,
+        qty = 0
+      ) => {
+        this.recordLifecycleEvent({
+          signalId,
+          tradeId: null,
+          symbol,
+          stage,
+          detail: reason,
+          metadata: { reason, sl, tp, qty },
+          nowIso: referenceNowIso,
+        });
+
+        const rec: Phase15ActiveSignalRecord = {
+          signalId,
+          symbol,
+          companyName,
+          strategyName,
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          confirmationPrice: execPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+          calculatedStopLoss: sl,
+          stopLossSource: slSource,
+          calculatedTarget: tp,
+          targetSource: tpSource,
+          calculatedQuantity: qty,
+          currentStage: stage,
+          statusReason: reason,
+          tradeId: null,
+          updatedAtIso: referenceNowIso,
+          aiConvictionScore: candidate.aiConvictionScore ?? null,
+          strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
+          breakoutSetupScore: candidate.breakoutSetupScore ?? null,
+          fundamentalResearchScore: candidate.fundamentalResearchScore ?? null,
+        };
+        this.activeSignalsById.set(signalId, rec);
+        this.persistState();
+        return {
+          executed: false,
+          stage,
+          rejectionReason: reason,
+          signalRecord: rec,
+          openPosition: null,
+        };
+      };
+
+      // Check engine automation toggle & pause controls
+      if (!this.autoPaperTradingEnabled) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          "AUTO_PAPER_TRADING_STOPPED: Automated paper trading is currently OFF."
+        );
+      }
+      if (this.entriesPaused) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          "NEW_ENTRIES_PAUSED: Operator paused new paper entries."
+        );
+      }
+
+      // Idempotency / duplicate signal check
+      const existingPaperSnap = this.paperEngine.getSnapshot();
+      if (existingPaperSnap.processedSignalIds.includes(signalId)) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `DUPLICATE_SIGNAL_REJECTED: Signal ${signalId} has already been processed.`
+        );
+      }
+
+      // Validate breakout confirmation rules (using existing scanner rules without modification)
+      if (candidate.isFalseBreakoutFlagged) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          "FALSE_BREAKOUT_REJECTED: Signal flagged as false breakout by scanner."
+        );
+      }
+      if (
+        candidate.signalExpiresAtIso &&
+        Date.parse(referenceNowIso) > Date.parse(candidate.signalExpiresAtIso)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `EXPIRED_SIGNAL_REJECTED: Signal expired at ${candidate.signalExpiresAtIso}.`
+        );
+      }
+      if (
+        candidate.dataFreshness !== "FRESH" ||
+        (candidate.dataAgeSeconds !== undefined &&
+          candidate.dataAgeSeconds !== null &&
+          candidate.dataAgeSeconds > 300)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `STALE_SIGNAL_DATA_REJECTED: Market data freshness is ${candidate.dataFreshness}.`
+        );
+      }
+      if (!candidate.candleCompleted) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          "INCOMPLETE_CANDLE_REJECTED: Breakout candle is not yet completed."
+        );
+      }
+      if (
+        !candidate.volumeConfirmed &&
+        (candidate.volumeRatio === null ||
+          candidate.volumeRatio === undefined ||
+          candidate.volumeRatio < 1.2)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          "INSUFFICIENT_VOLUME_REJECTED: Breakout volume confirmation failed."
+        );
+      }
+      if (
+        candidate.consolidationTier === "NONE" ||
+        (candidate.consolidationRangePct !== null &&
+          candidate.consolidationRangePct !== undefined &&
+          candidate.consolidationRangePct > 9.5)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `INVALID_CONSOLIDATION_REJECTED: Consolidation tier=${candidate.consolidationTier ?? "N/A"}, range=${candidate.consolidationRangePct ?? "N/A"}%.`
+        );
+      }
+      if (
+        !Number.isFinite(execPrice) ||
+        execPrice <= 0 ||
+        !Number.isFinite(candidate.breakoutTriggerPrice) ||
+        candidate.breakoutTriggerPrice <= 0 ||
+        (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
+        (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `BREAKOUT_PRICE_NOT_CONFIRMED: Execution price ₹${execPrice} did not clear trigger ₹${candidate.breakoutTriggerPrice}.`
+        );
+      }
+
+      // Phase 17 Verified Scanner Quality Preservation:
+      // 1. Trend & Market Regime Gate (block bearish/hostile regimes for LONG breakouts)
+      if (
+        side === "LONG" &&
+        candidate.marketRegime &&
+        (candidate.marketRegime === "BEARISH" ||
+          candidate.marketRegime === "STRONGLY_BEARISH" ||
+          candidate.marketRegime === "HIGH_VOLATILITY" ||
+          candidate.marketRegime === "EVENT_RISK")
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `MARKET_REGIME_BLOCK: Market regime ${candidate.marketRegime} is hostile for long breakout entry.`
+        );
+      }
+
+      // 2. Minimum Liquidity / Turnover Gate (when provided on scanner candidate)
+      if (
+        (candidate.marketCapCr !== undefined &&
+          candidate.marketCapCr !== null &&
+          candidate.marketCapCr < 100) ||
+        (candidate.avgDailyTurnoverCr !== undefined &&
+          candidate.avgDailyTurnoverCr !== null &&
+          candidate.avgDailyTurnoverCr < 0.25)
+      ) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `INSUFFICIENT_LIQUIDITY: Candidate failed minimum liquidity gate (marketCapCr=${candidate.marketCapCr ?? "N/A"}, avgDailyTurnoverCr=${candidate.avgDailyTurnoverCr ?? "N/A"}).`
+        );
+      }
+
+      // Section 3: Automatic Stop Loss Calculation
+      const slCalc = this.calculateAutomaticStopLoss({
+        side,
+        entryPrice: execPrice,
+        structuralStopLoss: candidate.structuralStopLoss,
+        supportZoneLow: candidate.supportZoneLow,
+        consolidationLow: candidate.consolidationLow,
+      });
+
+      if (!slCalc.valid || slCalc.stopLossPrice === null || slCalc.source === null) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          slCalc.rejectionReason ?? "MISSING_OR_INVALID_STOP_LOSS"
+        );
+      }
+
+      // 3. Overextension / Excessive Risk Distance Gate (default max 10.0% risk distance from entry to SL)
+      const riskDistancePct = round2(
+        (Math.abs(execPrice - slCalc.stopLossPrice) / execPrice) * 100
+      );
+      const maxAllowedRiskDistancePct =
+        candidate.maxAllowedRiskDistancePct ?? 10.0;
+      if (riskDistancePct > maxAllowedRiskDistancePct) {
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `EXCESSIVE_RISK_DISTANCE: Stop-loss distance ${riskDistancePct.toFixed(2)}% exceeds maximum allowed ${maxAllowedRiskDistancePct.toFixed(2)}% (overextended entry).`,
+          slCalc.stopLossPrice,
+          slCalc.source
+        );
+      }
+
+      // Section 4: Automatic Target Calculation (1. Strategy target -> 2. 1:2 Risk/Reward fallback)
+      const tpCalc = this.calculateAutomaticTarget({
+        side,
+        entryPrice: execPrice,
+        stopLossPrice: slCalc.stopLossPrice,
+        strategyTargetPrice: candidate.strategyTargetPrice,
+      });
+
+      // Stage 2: SIGNAL_VALIDATED
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: null,
+        symbol,
+        stage: "SIGNAL_VALIDATED",
+        detail: `Validated breakout confirmation for ${symbol}: Entry ₹${execPrice}, Auto SL ₹${slCalc.stopLossPrice} (${slCalc.source}), Auto Target ₹${tpCalc.targetPrice} (${tpCalc.source}, R:R 1:${tpCalc.riskRewardRatio}).`,
+        metadata: {
+          entryPrice: execPrice,
+          stopLossPrice: slCalc.stopLossPrice,
+          stopLossSource: slCalc.source,
+          targetPrice: tpCalc.targetPrice,
+          targetSource: tpCalc.source,
+        },
+        nowIso: referenceNowIso,
+      });
+
+      // Section 5: Automatic Position Sizing
+      const sizing = this.calculateAutomaticPositionQuantity({
+        symbol,
+        sector,
+        entryPrice: execPrice,
+        stopLossPrice: slCalc.stopLossPrice,
+      });
+
+      // Stage 3: RISK_CHECK via Phase 14 CentralizedRiskManagementEngine
+      // If sizing.quantity === 0 (because a cap was already reached), pass quantity=1 to evaluatePaperTradeEntryRisk so the centralized risk engine records the exact cap rejection reason!
+      const requestedQtyForRiskEval = Math.max(1, sizing.quantity);
+      const riskEval = this.riskEngine.evaluatePaperTradeEntryRisk({
+        signalId,
+        symbol,
+        companyName,
+        exchange: candidate.exchange ?? "NSE",
+        sector,
+        strategy: strategyName,
+        side,
+        entryPrice: execPrice,
+        stopLossPrice: slCalc.stopLossPrice,
+        targetPrice: tpCalc.targetPrice,
+        quantity: requestedQtyForRiskEval,
+        dataFreshness: candidate.dataFreshness,
+        dataAgeSeconds: candidate.dataAgeSeconds,
+        signalTimestampIso: referenceNowIso,
+        dataTimestampIso: candidate.confirmationTimestampIso,
+      });
+
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: null,
+        symbol,
+        stage: "RISK_CHECK",
+        detail: riskEval.allowed
+          ? `Phase 14 Centralized Risk Check PASSED: Qty ${sizing.quantity}, Risk-at-stop ₹${riskEval.proposedTradeRiskAtStopInr}, Exposure ₹${riskEval.proposedTradeExposureInr}.`
+          : `Phase 14 Centralized Risk Check REJECTED [${riskEval.rejectionCode}]: ${riskEval.rejectionReason}`,
+        metadata: {
+          allowed: riskEval.allowed,
+          rejectionCode: riskEval.rejectionCode,
+          proposedTradeRiskAtStopInr: riskEval.proposedTradeRiskAtStopInr,
+          proposedTradeExposureInr: riskEval.proposedTradeExposureInr,
+          auditEventId: riskEval.auditEventId,
+        },
+        nowIso: referenceNowIso,
+      });
+
+      if (!riskEval.allowed || sizing.quantity < 1) {
+        return failSignal(
+          "RISK_REJECTED",
+          riskEval.rejectionReason ??
+            `RISK_LIMIT_REACHED: Position sizing constrained to 0 by ${sizing.limitingFactor}.`,
+          slCalc.stopLossPrice,
+          slCalc.source,
+          tpCalc.targetPrice,
+          tpCalc.source,
+          0
+        );
+      }
+
+      // Stage 4: PAPER_ENTRY_EXECUTED
+      const execResult = this.riskEngine.validateAndExecutePaperTrade({
+        signalId,
+        symbol,
+        companyName,
+        exchange: candidate.exchange ?? "NSE",
+        sector,
+        strategy: strategyName,
+        side,
+        entryPrice: execPrice,
+        stopLossPrice: slCalc.stopLossPrice,
+        targetPrice: tpCalc.targetPrice,
+        quantity: sizing.quantity,
+        dataFreshness: candidate.dataFreshness,
+        dataAgeSeconds: candidate.dataAgeSeconds,
+        signalTimestampIso: referenceNowIso,
+        dataTimestampIso: candidate.confirmationTimestampIso,
+      });
+
+      if (!execResult.position) {
+        return failSignal(
+          "RISK_REJECTED",
+          execResult.evaluation.rejectionReason ?? "Risk check blocked execution.",
+          slCalc.stopLossPrice,
+          slCalc.source,
+          tpCalc.targetPrice,
+          tpCalc.source,
+          0
+        );
+      }
+
+      const pos = execResult.position;
+      this.tradeMetaByTradeId.set(pos.tradeId, {
+        sector,
+        stopLossSource: slCalc.source,
+        targetSource: tpCalc.source,
+        originalEntryPrice: pos.entryPrice,
+        originalQuantity: pos.quantity,
+        initialInvestedInr: pos.allocatedCapitalInr,
+        averagedCapitalInr: 0,
+        averagingCount: 0,
+        averagingHistory: [],
+      });
+
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: pos.tradeId,
+        symbol,
+        stage: "PAPER_ENTRY_EXECUTED",
+        detail: `Opened internal paper position ${pos.tradeId} for ${symbol}: ${pos.quantity} shares @ ₹${pos.entryPrice.toFixed(2)}, SL ₹${pos.stopLossPrice.toFixed(2)}, Target ₹${(pos.targetPrice ?? tpCalc.targetPrice).toFixed(2)}.`,
+        metadata: {
+          tradeId: pos.tradeId,
+          entryPrice: pos.entryPrice,
+          quantity: pos.quantity,
+          stopLossPrice: pos.stopLossPrice,
+          targetPrice: pos.targetPrice,
+        },
+        nowIso: referenceNowIso,
+      });
+
+      // Stage 5: POSITION_MONITORED
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: pos.tradeId,
+        symbol,
+        stage: "POSITION_MONITORED",
+        detail: `Position ${pos.tradeId} (${symbol}) entered active real-time price, SL, and Target monitoring.`,
+        metadata: { tradeId: pos.tradeId },
+        nowIso: referenceNowIso,
+      });
+
+      const signalRecord: Phase15ActiveSignalRecord = {
+        signalId,
+        symbol,
+        companyName,
+        strategyName,
+        breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+        confirmationPrice: execPrice,
+        confirmationTimestampIso: candidate.confirmationTimestampIso,
+        calculatedStopLoss: slCalc.stopLossPrice,
+        stopLossSource: slCalc.source,
+        calculatedTarget: tpCalc.targetPrice,
+        targetSource: tpCalc.source,
+        calculatedQuantity: pos.quantity,
+        currentStage: "POSITION_MONITORED",
+        statusReason: `Active paper trade ${pos.tradeId} opened and monitored.`,
+        tradeId: pos.tradeId,
+        updatedAtIso: referenceNowIso,
+        aiConvictionScore: candidate.aiConvictionScore ?? null,
+        strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
+        breakoutSetupScore: candidate.breakoutSetupScore ?? null,
+        fundamentalResearchScore: candidate.fundamentalResearchScore ?? null,
+      };
+      this.activeSignalsById.set(signalId, signalRecord);
+
+      this.persistState();
+      const enriched = this.enrichOpenPosition(pos);
+      const overview = this.paperEngine.getAccountOverview();
+      this.enqueuePaperTelegramAlert({
+        dedupKey: `OPEN::${pos.tradeId}`,
+        tradeId: pos.tradeId,
+        symbol: pos.symbol,
+        companyName: pos.companyName,
+        eventType: "PAPER_TRADE_OPENED",
+        messageText: formatPaperTradeOpenedTelegramMessage({
+          position: enriched,
+          paperAccountBalanceInr: overview.paperAccountBalanceInr,
+          signalLabel: "CONFIRMED BREAKOUT",
+        }),
+        nowIso: referenceNowIso,
+      });
+
+      return {
+        executed: true,
+        stage: "POSITION_MONITORED",
+        rejectionReason: null,
+        signalRecord,
+        openPosition: enriched,
+      };
+    } finally {
+      this.inFlightSignalLocks.delete(signalId);
+    }
+  }
+
+  /**
+   * Section 6 — Continuously monitors open paper positions on market price/candle updates
+   * and completes the lifecycle when an exit condition triggers:
+   * SL_TARGET_OR_EXIT_SIGNAL -> PAPER_EXIT_EXECUTED -> PNL_FINALIZED -> JOURNAL_SAVED
+   */
+  public monitorPositionMarketUpdate(params: {
+    symbol: string;
+    price?: number | null;
+    candle?: {
+      timestampIso: string;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      isComplete?: boolean;
+    } | null;
+    timestampIso?: string;
+    referenceNowIso?: string;
+    strategyExitSignal?: boolean;
+    strategyExitReason?: string;
+    sessionExitRequired?: boolean;
+  }): {
+    openPositions: Phase15EnrichedOpenPosition[];
+    newlyClosedJournals: Phase15ClosedTradeJournalRecord[];
+  } {
+    this.assertPaperOnlyInvariants();
+    const nowIso =
+      params.referenceNowIso ??
+      params.candle?.timestampIso ??
+      params.timestampIso ??
+      new Date().toISOString();
+
+    const symbol = params.symbol.trim().toUpperCase();
+    const openBeforeIds = new Set(
+      this.paperEngine
+        .getOpenPositions()
+        .filter((p) => p.symbol === symbol)
+        .map((p) => p.tradeId)
+    );
+
+    const exitSig = Boolean(params.strategyExitSignal || params.sessionExitRequired);
+    const exitReasonText = params.sessionExitRequired
+      ? "Market/session close exit rule triggered"
+      : params.strategyExitReason;
+
+    const updatedRaw = this.paperEngine.processMarketPriceUpdate({
+      symbol,
+      price: params.price,
+      candle: params.candle,
+      timestampIso: params.timestampIso,
+      referenceNowIso: nowIso,
+      strategyExitSignal: exitSig,
+      strategyExitReason: exitReasonText,
+    });
+
+    const newlyClosedJournals: Phase15ClosedTradeJournalRecord[] = [];
+    for (const pos of updatedRaw) {
+      if (openBeforeIds.has(pos.tradeId) && pos.status === "CLOSED") {
+        const journal = this.finalizeClosedPositionLifecycle(pos.tradeId, nowIso);
+        if (journal) {
+          newlyClosedJournals.push(journal);
+        }
+      }
+    }
+
+    this.persistState();
+    return {
+      openPositions: this.getEnrichedOpenPositions(),
+      newlyClosedJournals,
+    };
+  }
+
+  private finalizeClosedPositionLifecycle(
+    tradeId: string,
+    nowIso: string,
+    exitReasonOverride?: string
+  ): Phase15ClosedTradeJournalRecord | null {
+    // Ensure exit lifecycle is recorded exactly once per tradeId
+    const existingJournal = this.closedJournalsByTradeId.get(tradeId);
+    if (existingJournal) {
+      return existingJournal;
+    }
+
+    const pos = this.paperEngine.getPositionById(tradeId);
+    if (!pos || pos.status !== "CLOSED") return null;
+
+    const meta = this.tradeMetaByTradeId.get(tradeId) ?? {
+      sector: "UNCLASSIFIED",
+      stopLossSource: "STRATEGY_STRUCTURAL_STOP" as const,
+      targetSource: "DEFAULT_1_TO_2_RISK_REWARD" as const,
+    };
+
+    const exitPrice = pos.exitPrice ?? pos.lastReliablePrice;
+    const realizedPnlInr = pos.realizedPnlInr ?? 0;
+    const realizedPnlPct = pos.realizedPnlPct ?? 0;
+    const exitReason = exitReasonOverride ?? pos.exitReason ?? "MANUAL_CLOSE";
+
+    // Stage 6: SL_TARGET_OR_EXIT_SIGNAL
+    this.recordLifecycleEvent({
+      signalId: pos.originatingSignalId,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      stage: "SL_TARGET_OR_EXIT_SIGNAL",
+      detail: `Exit trigger ${exitReason} detected for ${pos.symbol} at ₹${exitPrice.toFixed(2)}.`,
+      metadata: { exitReason, exitPrice },
+      nowIso,
+    });
+
+    // Stage 7: PAPER_EXIT_EXECUTED
+    this.recordLifecycleEvent({
+      signalId: pos.originatingSignalId,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      stage: "PAPER_EXIT_EXECUTED",
+      detail: `Simulated paper exit executed for ${pos.tradeId} (${pos.symbol}): ${pos.quantity} shares closed @ ₹${exitPrice.toFixed(2)}.`,
+      metadata: { tradeId: pos.tradeId, exitPrice, quantity: pos.quantity },
+      nowIso,
+    });
+
+    // Stage 8: PNL_FINALIZED
+    this.recordLifecycleEvent({
+      signalId: pos.originatingSignalId,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      stage: "PNL_FINALIZED",
+      detail: `Finalized Realized P&L for ${pos.symbol}: ${realizedPnlInr >= 0 ? "+" : ""}₹${realizedPnlInr.toFixed(2)} (${realizedPnlPct >= 0 ? "+" : ""}${realizedPnlPct.toFixed(2)}%).`,
+      metadata: { realizedPnlInr, realizedPnlPct },
+      nowIso,
+    });
+
+    const outcome: Phase15ClosedTradeJournalRecord["outcome"] =
+      realizedPnlInr > 0 ? "WIN" : realizedPnlInr < 0 ? "LOSS" : "BREAKEVEN";
+
+    const origEntry = meta.originalEntryPrice ?? pos.entryPrice;
+    const origQty = meta.originalQuantity ?? pos.quantity;
+    const initInv = meta.initialInvestedInr ?? round2(origEntry * origQty);
+    const avgCap = meta.averagedCapitalInr ?? 0;
+
+    const journal: Phase15ClosedTradeJournalRecord = {
+      journalId: `P15-JRN-${pos.tradeId}`,
+      tradeId: pos.tradeId,
+      signalId: pos.originatingSignalId,
+      symbol: pos.symbol,
+      companyName: pos.companyName,
+      sector: meta.sector,
+      strategy: pos.strategy,
+      side: pos.side,
+      entryPrice: pos.entryPrice,
+      exitPrice,
+      stopLossPrice: pos.stopLossPrice,
+      stopLossSource: meta.stopLossSource,
+      targetPrice: pos.targetPrice ?? round2(pos.entryPrice + Math.abs(pos.entryPrice - pos.stopLossPrice) * 2),
+      targetSource: meta.targetSource,
+      quantity: pos.quantity,
+      allocatedCapitalInr: pos.allocatedCapitalInr,
+      realizedPnlInr,
+      realizedPnlPct,
+      outcome,
+      exitReason,
+      canonicalExitReasonLabel: mapToPhase22CanonicalDeskExitReason(exitReason),
+      openedAtIso: pos.entryTimestampIso,
+      closedAtIso: pos.exitTimestampIso ?? nowIso,
+      durationSeconds: pos.durationSeconds,
+      lifecycleCompleted: true,
+      originalEntryPrice: origEntry,
+      originalQuantity: origQty,
+      initialInvestedInr: initInv,
+      averagedCapitalInr: avgCap,
+      totalInvestedInr: pos.allocatedCapitalInr,
+      averageEntryPrice: pos.entryPrice,
+      averagingCount: meta.averagingCount ?? 0,
+      averagingHistory: [...(meta.averagingHistory ?? [])],
+    };
+
+    this.closedJournalsByTradeId.set(pos.tradeId, journal);
+
+    // Stage 9: JOURNAL_SAVED
+    this.recordLifecycleEvent({
+      signalId: pos.originatingSignalId,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      stage: "JOURNAL_SAVED",
+      detail: `Immutable trade journal ${journal.journalId} saved for ${pos.symbol}.`,
+      metadata: { journalId: journal.journalId, outcome },
+      nowIso,
+    });
+
+    const sigRec = this.activeSignalsById.get(pos.originatingSignalId);
+    if (sigRec) {
+      sigRec.currentStage = "JOURNAL_SAVED";
+      sigRec.statusReason = `Trade closed (${exitReason}) with Realized P&L ₹${realizedPnlInr.toFixed(2)}.`;
+      sigRec.updatedAtIso = nowIso;
+    }
+
+    const overview = this.paperEngine.getAccountOverview();
+    const formattedClose = formatPaperTradeClosedTelegramMessage({
+      journal,
+      paperAccountBalanceInr: overview.paperAccountBalanceInr,
+    });
+    this.enqueuePaperTelegramAlert({
+      dedupKey: `CLOSE::${pos.tradeId}`,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      companyName: pos.companyName,
+      eventType: formattedClose.eventType,
+      messageText: formattedClose.messageText,
+      nowIso: journal.closedAtIso,
+    });
+
+    return journal;
+  }
+
+  /**
+   * Section 11 — User Controls:
+   * - Start Auto Paper Trading
+   * - Stop Auto Paper Trading (prevents new entries without deleting existing positions)
+   * - Pause new entries
+   * - Resume scanning
+   * - Close paper position manually
+   * - Emergency Kill Switch (with optional position liquidation if requested)
+   */
+  public startAutoPaperTrading(nowIso = new Date().toISOString()): void {
+    this.autoPaperTradingEnabled = true;
+    this.entriesPaused = false;
+    this.scannerStatus = "ACTIVE";
+    this.paperEngine.setEngineRunning(true, "Auto Paper Trading Started", nowIso);
+    this.riskEngine.setManualEntryStop({
+      stopped: false,
+      reason: "Operator started Auto Paper Trading",
+      actor: "AUTO_PAPER_CONTROLLER",
+      nowIso,
+    });
+    this.persistState();
+  }
+
+  public stopAutoPaperTrading(nowIso = new Date().toISOString()): void {
+    // Prevents new entries but never deletes existing open positions
+    this.autoPaperTradingEnabled = false;
+    this.scannerStatus = "STOPPED";
+    this.persistState();
+  }
+
+  public pauseNewEntries(reason?: string, nowIso = new Date().toISOString()): void {
+    this.entriesPaused = true;
+    this.scannerStatus = "PAUSED";
+    this.riskEngine.setManualEntryStop({
+      stopped: true,
+      reason: reason ?? "Operator paused new paper entries",
+      actor: "AUTO_PAPER_CONTROLLER",
+      nowIso,
+    });
+    this.persistState();
+  }
+
+  public resumeScanning(nowIso = new Date().toISOString()): void {
+    this.entriesPaused = false;
+    this.scannerStatus = "ACTIVE";
+    this.riskEngine.setManualEntryStop({
+      stopped: false,
+      reason: "Operator resumed breakout scanning and paper entries",
+      actor: "AUTO_PAPER_CONTROLLER",
+      nowIso,
+    });
+    this.persistState();
+  }
+
+  public closePaperPositionManually(params: {
+    tradeId: string;
+    exitPrice?: number;
+    reason?: string;
+    nowIso?: string;
+  }): Phase15ClosedTradeJournalRecord {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const closed = this.paperEngine.closePositionManually({
+      tradeId: params.tradeId,
+      exitPrice: params.exitPrice,
+      reason: params.reason ?? "Manual position close from Auto Paper Dashboard",
+      nowIso,
+    });
+    const journal = this.finalizeClosedPositionLifecycle(closed.tradeId, nowIso);
+    this.persistState();
+    return journal!;
+  }
+
+  /**
+   * Phase 22 — Optional Manual Averaging ("AVERAGE / ADD ₹50,000") for an OPEN paper position.
+   * Rules enforced:
+   * - Never triggers automatically; only runs when explicitly called by the user.
+   * - Maximum total capital allocation per stock: ₹1,50,000 (Initial ₹1,00,000 + Optional ₹50,000).
+   * - Rejects if position is closed, SL hit, TP hit, already averaged, Kill Switch active,
+   *   entries paused, market data stale, or if resulting total position risk / portfolio exposure
+   *   / sector exposure / available capital would violate any Phase 14 risk limit.
+   * - Preserves original entry price, original quantity, and mandatory SL (never loosens SL).
+   * - Recalculates weighted average entry price, total quantity, total invested capital,
+   *   current market value, unrealized P&L, and P&L %.
+   */
+  public averageOpenPaperPosition(params: {
+    tradeId: string;
+    currentMarketPrice?: number | null;
+    additionalAllocationCapInr?: number;
+    nowIso?: string;
+  }): {
+    averaged: boolean;
+    rejectionCode: string | null;
+    rejectionReason: string | null;
+    transaction: Phase22AveragingTransactionRecord | null;
+    openPosition: Phase15EnrichedOpenPosition | null;
+  } {
+    this.assertPaperOnlyInvariants();
+    const nowIso = params.nowIso ?? new Date().toISOString();
+
+    const pos = this.paperEngine.getPositionById(params.tradeId);
+    if (!pos) {
+      return {
+        averaged: false,
+        rejectionCode: "POSITION_NOT_FOUND",
+        rejectionReason: `Open paper position ${params.tradeId} was not found.`,
+        transaction: null,
+        openPosition: null,
+      };
+    }
+
+    if (pos.status !== "OPEN") {
+      return {
+        averaged: false,
+        rejectionCode: "POSITION_NOT_OPEN",
+        rejectionReason: `Cannot average position ${pos.tradeId} (${pos.symbol}) because status is ${pos.status} (${pos.exitReason ?? "CLOSED"}).`,
+        transaction: null,
+        openPosition: null,
+      };
+    }
+
+    const meta: Phase15TradeMetadataRecord = this.tradeMetaByTradeId.get(
+      pos.tradeId
+    ) ?? {
+      sector: "UNCLASSIFIED",
+      stopLossSource: "STRATEGY_STRUCTURAL_STOP",
+      targetSource: "DEFAULT_1_TO_2_RISK_REWARD",
+      originalEntryPrice: pos.entryPrice,
+      originalQuantity: pos.quantity,
+      initialInvestedInr: pos.allocatedCapitalInr,
+      averagedCapitalInr: 0,
+      averagingCount: 0,
+      averagingHistory: [],
+    };
+
+    if ((meta.averagingCount ?? 0) >= 1) {
+      return {
+        averaged: false,
+        rejectionCode: "AVERAGING_ALREADY_USED",
+        rejectionReason: `Optional ₹50,000 averaging has already been used for ${pos.symbol}. Maximum 1 averaging addition per stock.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    if (pos.allocatedCapitalInr >= PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR) {
+      return {
+        averaged: false,
+        rejectionCode: "MAX_STOCK_ALLOCATION_REACHED",
+        rejectionReason: `Total invested capital on ${pos.symbol} (₹${pos.allocatedCapitalInr}) has already reached the ₹1,50,000 maximum per-stock allocation cap.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    // Check Kill Switch, manual entry stop, engine health, and DailyRiskController
+    const riskSnap = this.riskEngine.getSnapshot(nowIso);
+    if (riskSnap.killSwitch.isActive) {
+      return {
+        averaged: false,
+        rejectionCode: "KILL_SWITCH_ACTIVE",
+        rejectionReason: `Emergency Kill Switch is ACTIVE (${riskSnap.killSwitch.state}). Averaging is blocked.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    if (this.entriesPaused || riskSnap.killSwitch.entriesStoppedManually) {
+      return {
+        averaged: false,
+        rejectionCode: "ENTRIES_PAUSED",
+        rejectionReason:
+          riskSnap.killSwitch.manualStopReason ??
+          "New entries and position additions are currently paused.",
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const sysStatus = this.paperEngine.getSystemStatus();
+    if (sysStatus.paperEngineStatus !== "RUNNING") {
+      return {
+        averaged: false,
+        rejectionCode: "PAPER_ENGINE_STOPPED",
+        rejectionReason: `Paper Trading Engine is ${sysStatus.paperEngineStatus}. Averaging is blocked.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    if (
+      riskSnap.watchdog.failClosedActive ||
+      riskSnap.riskLockState === "SYSTEM_RISK_FAILURE"
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "SYSTEM_RISK_FAILURE",
+        rejectionReason: `Risk watchdog fail-closed active: ${riskSnap.riskStateReason}`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const acctOverview = this.paperEngine.getAccountOverview();
+    if (
+      acctOverview.dailyRisk.isDailyLossLocked ||
+      acctOverview.dailyRisk.isTradeLocked
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "DAILY_RISK_LOCKED",
+        rejectionReason:
+          acctOverview.dailyRisk.lockReason ??
+          "Daily risk controller has locked trading for today.",
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    if (pos.dataFreshness !== "FRESH") {
+      return {
+        averaged: false,
+        rejectionCode: "STALE_MARKET_DATA",
+        rejectionReason: `Market data for ${pos.symbol} is ${pos.dataFreshness}. Fresh price data is required before averaging.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const execPrice = round2(
+      params.currentMarketPrice !== undefined &&
+        params.currentMarketPrice !== null
+        ? params.currentMarketPrice
+        : pos.currentPrice ?? pos.lastReliablePrice
+    );
+
+    if (!Number.isFinite(execPrice) || execPrice <= 0) {
+      return {
+        averaged: false,
+        rejectionCode: "INVALID_PRICE",
+        rejectionReason: `Invalid current market price (${String(execPrice)}) for ${pos.symbol}.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    // Prevent averaging if SL or TP has already been reached/breached at execPrice
+    if (
+      (pos.side === "LONG" && execPrice <= pos.stopLossPrice) ||
+      (pos.side === "SHORT" && execPrice >= pos.stopLossPrice)
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "STOP_LOSS_BREACHED",
+        rejectionReason: `Current price ₹${execPrice} has already breached Stop Loss ₹${pos.stopLossPrice}. Averaging is blocked.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const targetPrice =
+      pos.targetPrice ??
+      round2(pos.entryPrice + Math.abs(pos.entryPrice - pos.stopLossPrice) * 2);
+
+    if (
+      (pos.side === "LONG" && execPrice >= targetPrice) ||
+      (pos.side === "SHORT" && execPrice <= targetPrice)
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "TAKE_PROFIT_REACHED",
+        rejectionReason: `Current price ₹${execPrice} has already reached Take Profit ₹${targetPrice}. Averaging is blocked.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    // Calculate additional shares within ₹50,000 optional averaging cap and ₹1,50,000 total per-stock cap
+    const requestedAddInr =
+      params.additionalAllocationCapInr !== undefined
+        ? params.additionalAllocationCapInr
+        : PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR;
+
+    if (
+      !Number.isFinite(requestedAddInr) ||
+      requestedAddInr <= 0 ||
+      requestedAddInr > PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "AVERAGING_CAP_EXCEEDED",
+        rejectionReason: `Requested averaging capital (₹${requestedAddInr}) exceeds the ₹${PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR} optional averaging limit.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const remainingToMaxCapInr = round2(
+      Math.max(
+        0,
+        PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR - pos.allocatedCapitalInr
+      )
+    );
+    const effectiveAddBudgetInr = Math.min(requestedAddInr, remainingToMaxCapInr);
+    const addedQuantity = Math.floor(effectiveAddBudgetInr / execPrice);
+
+    if (addedQuantity < 1) {
+      return {
+        averaged: false,
+        rejectionCode: "INSUFFICIENT_ALLOCATION_FOR_ONE_SHARE",
+        rejectionReason: `Remaining allocation budget (₹${effectiveAddBudgetInr}) is insufficient to buy 1 share of ${pos.symbol} at ₹${execPrice}.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const addedInvestedInr = round2(addedQuantity * execPrice);
+    const previousEntryPrice = pos.entryPrice;
+    const previousQuantity = pos.quantity;
+    const previousInvestedInr = pos.allocatedCapitalInr;
+
+    const newTotalQuantity = previousQuantity + addedQuantity;
+    const newTotalInvestedInr = round2(previousInvestedInr + addedInvestedInr);
+
+    if (newTotalInvestedInr > PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR) {
+      return {
+        averaged: false,
+        rejectionCode: "MAX_STOCK_ALLOCATION_150K_EXCEEDED",
+        rejectionReason: `Total invested capital after averaging (₹${newTotalInvestedInr}) would exceed the ₹1,50,000 maximum per-stock allocation cap.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    // Weighted average entry price calculation
+    const newAverageEntryPrice = round2(
+      (previousEntryPrice * previousQuantity + execPrice * addedQuantity) /
+        newTotalQuantity
+    );
+
+    // Existing mandatory Stop Loss is preserved (never loosened)
+    if (
+      (pos.side === "LONG" && pos.stopLossPrice >= newAverageEntryPrice) ||
+      (pos.side === "SHORT" && pos.stopLossPrice <= newAverageEntryPrice)
+    ) {
+      return {
+        averaged: false,
+        rejectionCode: "INVALID_STOP_LOSS_DIRECTION",
+        rejectionReason: `Preserved Stop Loss ₹${pos.stopLossPrice} is invalid for new average entry price ₹${newAverageEntryPrice}.`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    // Validate resulting total position risk and portfolio/sector/cash limits BEFORE accepting
+    const newRiskPerShare = Math.abs(newAverageEntryPrice - pos.stopLossPrice);
+    const newPositionRiskAtStopInr = round2(newRiskPerShare * newTotalQuantity);
+    const newPositionRiskPct = round2(
+      (newRiskPerShare / newAverageEntryPrice) * 100
+    );
+
+    const capBefore = riskSnap.capitalProtection;
+    const settings = riskSnap.settings;
+
+    if (addedInvestedInr > capBefore.availableCapitalInr) {
+      return {
+        averaged: false,
+        rejectionCode: "INSUFFICIENT_AVAILABLE_CAPITAL",
+        rejectionReason: `Additional averaging capital (₹${addedInvestedInr}) exceeds available paper capital (₹${capBefore.availableCapitalInr}).`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const maxAllowedPerTradeRiskInr = Math.min(
+      settings.maxRiskPerTradeInr,
+      round2(
+        (capBefore.startingPaperCapitalInr * settings.maxRiskPerTradePct) / 100
+      )
+    );
+    if (newPositionRiskAtStopInr > maxAllowedPerTradeRiskInr) {
+      return {
+        averaged: false,
+        rejectionCode: "PER_TRADE_RISK_EXCEEDED",
+        rejectionReason: `Resulting total position risk-at-stop (₹${newPositionRiskAtStopInr}) exceeds per-trade risk limit (₹${maxAllowedPerTradeRiskInr}).`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const maxAllowedTotalOpenRiskInr = Math.min(
+      settings.maxTotalOpenPositionRiskInr,
+      round2(
+        (capBefore.startingPaperCapitalInr *
+          settings.maxTotalOpenPositionRiskPct) /
+          100
+      )
+    );
+    const portfolioRiskAtStopAfterInr = round2(
+      capBefore.riskAtStopInr - pos.riskExposureInr + newPositionRiskAtStopInr
+    );
+    if (portfolioRiskAtStopAfterInr > maxAllowedTotalOpenRiskInr) {
+      return {
+        averaged: false,
+        rejectionCode: "TOTAL_OPEN_RISK_EXCEEDED",
+        rejectionReason: `Resulting portfolio open risk-at-stop (₹${portfolioRiskAtStopAfterInr}) exceeds total open risk limit (₹${maxAllowedTotalOpenRiskInr}).`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const maxAllowedPortfolioExpInr = Math.min(
+      settings.maxPortfolioExposureInr,
+      round2(
+        (capBefore.startingPaperCapitalInr *
+          settings.maxPortfolioExposurePct) /
+          100
+      )
+    );
+    const portfolioExposureAfterInr = round2(
+      capBefore.openPositionExposureInr + addedInvestedInr
+    );
+    if (portfolioExposureAfterInr > maxAllowedPortfolioExpInr) {
+      return {
+        averaged: false,
+        rejectionCode: "PORTFOLIO_EXPOSURE_EXCEEDED",
+        rejectionReason: `Resulting portfolio exposure (₹${portfolioExposureAfterInr}) exceeds max portfolio exposure limit (₹${maxAllowedPortfolioExpInr}).`,
+        transaction: null,
+        openPosition: this.enrichOpenPosition(pos),
+      };
+    }
+
+    const sector = (meta.sector || "UNCLASSIFIED").toUpperCase();
+    if (sector !== "UNCLASSIFIED") {
+      const existingSectorExp =
+        capBefore.exposureBySector[sector]?.exposureInr ?? 0;
+      const maxAllowedSectorExpInr = Math.min(
+        settings.maxSectorExposureInr,
+        round2(
+          (capBefore.startingPaperCapitalInr *
+            settings.maxSectorExposurePct) /
+            100
+        )
+      );
+      if (round2(existingSectorExp + addedInvestedInr) > maxAllowedSectorExpInr) {
+        return {
+          averaged: false,
+          rejectionCode: "SECTOR_CONCENTRATION_EXCEEDED",
+          rejectionReason: `Resulting ${sector} sector exposure (₹${round2(
+            existingSectorExp + addedInvestedInr
+          )}) exceeds sector concentration limit (₹${maxAllowedSectorExpInr}).`,
+          transaction: null,
+          openPosition: this.enrichOpenPosition(pos),
+        };
+      }
+    }
+
+    // Apply approved averaging update in PaperTradingOperationsEngine
+    const updatedRawPos = this.paperEngine.applyApprovedPositionAveraging({
+      tradeId: pos.tradeId,
+      addedPrice: execPrice,
+      addedQuantity,
+      newAverageEntryPrice,
+      newTotalQuantity,
+      newTotalInvestedInr,
+      newRiskExposureInr: newPositionRiskAtStopInr,
+      newRiskExposurePct: newPositionRiskPct,
+      nowIso,
+    });
+
+    const origEntry = meta.originalEntryPrice ?? previousEntryPrice;
+    const origQty = meta.originalQuantity ?? previousQuantity;
+    const initInvested =
+      meta.initialInvestedInr ?? round2(origEntry * origQty);
+    const newAveragedCapitalInr = round2(
+      (meta.averagedCapitalInr ?? 0) + addedInvestedInr
+    );
+    const remainingAllocationInr = round2(
+      Math.max(0, PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR - newTotalInvestedInr)
+    );
+
+    const txRecord: Phase22AveragingTransactionRecord = {
+      transactionId: `P22-AVG-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      timestampIso: nowIso,
+      addedPrice: execPrice,
+      addedQuantity,
+      addedInvestedInr,
+      previousEntryPrice,
+      previousQuantity,
+      previousInvestedInr,
+      newAverageEntryPrice,
+      newTotalQuantity,
+      newTotalInvestedInr,
+      remainingAllocationInr,
+      stopLossPricePreserved: updatedRawPos.stopLossPrice,
+      targetPricePreserved: targetPrice,
+      riskAtStopAfterInr: newPositionRiskAtStopInr,
+    };
+
+    const nextMeta: Phase15TradeMetadataRecord = {
+      ...meta,
+      originalEntryPrice: origEntry,
+      originalQuantity: origQty,
+      initialInvestedInr: initInvested,
+      averagedCapitalInr: newAveragedCapitalInr,
+      averagingCount: (meta.averagingCount ?? 0) + 1,
+      averagingHistory: [...(meta.averagingHistory ?? []), txRecord],
+    };
+    this.tradeMetaByTradeId.set(pos.tradeId, nextMeta);
+
+    this.recordLifecycleEvent({
+      signalId: pos.originatingSignalId,
+      tradeId: pos.tradeId,
+      symbol: pos.symbol,
+      stage: "POSITION_MONITORED",
+      detail: `Optional manual averaging (+₹${addedInvestedInr.toFixed(
+        2
+      )}) executed for ${pos.symbol}: Added ${addedQuantity} shares @ ₹${execPrice.toFixed(
+        2
+      )}. Weighted Avg Entry: ₹${newAverageEntryPrice.toFixed(
+        2
+      )}, Total Qty: ${newTotalQuantity}, Total Invested: ₹${newTotalInvestedInr.toFixed(
+        2
+      )} (SL ₹${updatedRawPos.stopLossPrice.toFixed(2)} preserved).`,
+      metadata: { ...txRecord },
+      nowIso,
+    });
+
+    this.persistState();
+    const enriched = this.enrichOpenPosition(updatedRawPos);
+    return {
+      averaged: true,
+      rejectionCode: null,
+      rejectionReason: null,
+      transaction: txRecord,
+      openPosition: enriched,
+    };
+  }
+
+  public triggerEmergencyKillSwitch(params: {
+    reason: string;
+    liquidateOpenPositions?: boolean;
+    actor?: string;
+    nowIso?: string;
+  }): {
+    liquidatedCount: number;
+  } {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    this.autoPaperTradingEnabled = false;
+    this.entriesPaused = true;
+    this.scannerStatus = "STOPPED";
+
+    this.riskEngine.triggerKillSwitch({
+      source: "MANUAL_EMERGENCY_BUTTON",
+      reason: params.reason,
+      actor: params.actor ?? "AUTO_PAPER_EMERGENCY_CONTROL",
+      nowIso,
+    });
+
+    let liquidatedCount = 0;
+    if (params.liquidateOpenPositions) {
+      const openList = this.paperEngine.getOpenPositions();
+      for (const pos of openList) {
+        this.paperEngine.closePositionManually({
+          tradeId: pos.tradeId,
+          exitPrice: pos.lastReliablePrice,
+          reason: `KILL_SWITCH_LIQUIDATION: ${params.reason}`,
+          nowIso,
+        });
+        this.finalizeClosedPositionLifecycle(
+          pos.tradeId,
+          nowIso,
+          `KILL_SWITCH_LIQUIDATION: ${params.reason}`
+        );
+        liquidatedCount += 1;
+      }
+    }
+
+    this.persistState();
+    return { liquidatedCount };
+  }
+
+  private enrichOpenPosition(
+    pos: ReturnType<PaperTradingOperationsEngine["getOpenPositions"]>[number]
+  ): Phase15EnrichedOpenPosition {
+    const meta: Phase15TradeMetadataRecord = this.tradeMetaByTradeId.get(
+      pos.tradeId
+    ) ?? {
+      sector: "UNCLASSIFIED",
+      stopLossSource: "STRATEGY_STRUCTURAL_STOP" as const,
+      targetSource: "DEFAULT_1_TO_2_RISK_REWARD" as const,
+    };
+    const ltp = pos.currentPrice ?? pos.lastReliablePrice;
+    const target =
+      pos.targetPrice ??
+      round2(pos.entryPrice + Math.abs(pos.entryPrice - pos.stopLossPrice) * 2);
+
+    const slDistInr = round2(Math.abs(ltp - pos.stopLossPrice));
+    const slDistPct = ltp > 0 ? round2((slDistInr / ltp) * 100) : 0;
+    const tpDistInr = round2(Math.abs(target - ltp));
+    const tpDistPct = ltp > 0 ? round2((tpDistInr / ltp) * 100) : 0;
+
+    const origEntryPrice = meta.originalEntryPrice ?? pos.entryPrice;
+    const origQty = meta.originalQuantity ?? pos.quantity;
+    const initialInvestedInr =
+      meta.initialInvestedInr ?? round2(origEntryPrice * origQty);
+    const averagedCapitalInr = meta.averagedCapitalInr ?? 0;
+    const totalInvestedInr = pos.allocatedCapitalInr;
+    const remainingAllocationInr = round2(
+      Math.max(0, PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR - totalInvestedInr)
+    );
+    const averagingCount = meta.averagingCount ?? 0;
+    const averagingHistory = [...(meta.averagingHistory ?? [])];
+    const currentMarketValueInr = round2(ltp * pos.quantity);
+
+    const riskSnap = this.riskEngine.getSnapshot();
+    let canAverage = true;
+    let averagingBlockReason: string | null = null;
+
+    if (averagingCount >= 1) {
+      canAverage = false;
+      averagingBlockReason = "Optional ₹50,000 averaging already used";
+    } else if (totalInvestedInr >= PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR) {
+      canAverage = false;
+      averagingBlockReason = "Maximum ₹1,50,000 stock allocation reached";
+    } else if (riskSnap.killSwitch.isActive) {
+      canAverage = false;
+      averagingBlockReason = "Emergency Kill Switch is ACTIVE";
+    } else if (this.entriesPaused || riskSnap.killSwitch.entriesStoppedManually) {
+      canAverage = false;
+      averagingBlockReason = "New entries / additions are paused";
+    } else if (pos.dataFreshness !== "FRESH") {
+      canAverage = false;
+      averagingBlockReason = `Market data is ${pos.dataFreshness}`;
+    } else if (remainingAllocationInr < ltp) {
+      canAverage = false;
+      averagingBlockReason = "Remaining allocation < 1 share price";
+    } else if (riskSnap.capitalProtection.availableCapitalInr < ltp) {
+      canAverage = false;
+      averagingBlockReason = "Insufficient available paper capital";
+    }
+
+    return {
+      tradeId: pos.tradeId,
+      signalId: pos.originatingSignalId,
+      symbol: pos.symbol,
+      companyName: pos.companyName,
+      sector: meta.sector,
+      strategy: pos.strategy,
+      side: pos.side,
+      entryPrice: pos.entryPrice,
+      currentMarketPrice: ltp,
+      lastReliablePrice: pos.lastReliablePrice,
+      stopLossPrice: pos.stopLossPrice,
+      stopLossSource: meta.stopLossSource,
+      targetPrice: target,
+      targetSource: meta.targetSource,
+      quantity: pos.quantity,
+      allocatedCapitalInr: pos.allocatedCapitalInr,
+      riskAtStopInr: pos.riskExposureInr,
+      riskAtStopPct: pos.riskExposurePct,
+      unrealizedPnlInr: pos.unrealizedPnlInr,
+      unrealizedPnlPct: pos.unrealizedPnlPct,
+      stopLossDistanceInr: slDistInr,
+      stopLossDistancePct: slDistPct,
+      targetDistanceInr: tpDistInr,
+      targetDistancePct: tpDistPct,
+      positionStatus: "OPEN",
+      dataFreshness: pos.dataFreshness,
+      openedAtIso: pos.entryTimestampIso,
+      lastUpdatedIso: pos.updatedAtIso,
+      initialCapitalAllocationTargetInr: PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
+      optionalAveragingAllocationTargetInr:
+        PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR,
+      maxStockAllocationCapInr: PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR,
+      originalEntryPrice: origEntryPrice,
+      originalQuantity: origQty,
+      initialInvestedInr,
+      averagedCapitalInr,
+      totalInvestedInr,
+      remainingAllocationInr,
+      averageEntryPrice: pos.entryPrice,
+      totalQuantity: pos.quantity,
+      currentMarketValueInr,
+      averagingCount,
+      averagingHistory,
+      canAverage,
+      averagingBlockReason,
+    };
+  }
+
+  public getEnrichedOpenPositions(): Phase15EnrichedOpenPosition[] {
+    return this.paperEngine
+      .getOpenPositions()
+      .map((p) => this.enrichOpenPosition(p));
+  }
+
+  /**
+   * Section 7 — Computes real-time Paper P&L, win rate, average profit/loss,
+   * profit factor, drawdown, and chronological equity curve strictly from actual paper trade records.
+   */
+  public getPerformanceMetrics(): Phase15PaperPerformanceMetrics {
+    // Sync any positions closed directly on paperEngine
+    for (const closedPos of this.paperEngine.getClosedPositions()) {
+      if (!this.closedJournalsByTradeId.has(closedPos.tradeId)) {
+        this.finalizeClosedPositionLifecycle(
+          closedPos.tradeId,
+          closedPos.exitTimestampIso ?? closedPos.updatedAtIso
+        );
+      }
+    }
+
+    const overview = this.paperEngine.getAccountOverview();
+    const cap = this.riskEngine.getCapitalProtectionSnapshot();
+    const settings = this.riskEngine.getSettings();
+
+    const journalsChronological = Array.from(this.closedJournalsByTradeId.values()).sort(
+      (a, b) => a.closedAtIso.localeCompare(b.closedAtIso)
+    );
+
+    const wins = journalsChronological.filter((j) => j.realizedPnlInr > 0);
+    const losses = journalsChronological.filter((j) => j.realizedPnlInr < 0);
+    const breakevens = journalsChronological.filter((j) => j.realizedPnlInr === 0);
+
+    const totalClosed = journalsChronological.length;
+    const winRatePct =
+      totalClosed > 0 ? round2((wins.length / totalClosed) * 100) : 0;
+
+    const grossProfitSum = round2(
+      wins.reduce((acc, j) => acc + j.realizedPnlInr, 0)
+    );
+    const grossLossAbsSum = round2(
+      Math.abs(losses.reduce((acc, j) => acc + j.realizedPnlInr, 0))
+    );
+
+    const averageProfitInr =
+      wins.length > 0 ? round2(grossProfitSum / wins.length) : 0;
+    const averageLossInr =
+      losses.length > 0
+        ? round2(losses.reduce((acc, j) => acc + j.realizedPnlInr, 0) / losses.length)
+        : 0;
+    const profitFactor =
+      grossLossAbsSum > 0
+        ? round2(grossProfitSum / grossLossAbsSum)
+        : grossProfitSum > 0
+        ? 99.99
+        : 0;
+
+    // Build chronological Equity Curve from actual closed trades + current live MTM point
+    const equityCurve: Phase15EquityCurvePoint[] = [];
+    let runningRealized = 0;
+    let runningPeak = overview.startingCapitalInr;
+    let maxCurveDrawdownInr = 0;
+    let maxCurveDrawdownPct = 0;
+
+    equityCurve.push({
+      pointIndex: 0,
+      timestampIso: "INITIAL_CAPITAL",
+      tradeId: null,
+      symbol: "INITIAL",
+      realizedPnlInr: 0,
+      cumulativeRealizedPnlInr: 0,
+      equityInr: overview.startingCapitalInr,
+      peakEquityInr: overview.startingCapitalInr,
+      drawdownInr: 0,
+      drawdownPct: 0,
+    });
+
+    journalsChronological.forEach((j, idx) => {
+      runningRealized = round2(runningRealized + j.realizedPnlInr);
+      const eq = round2(overview.startingCapitalInr + runningRealized);
+      if (eq > runningPeak) runningPeak = eq;
+      const ddInr = round2(Math.max(0, runningPeak - eq));
+      const ddPct = runningPeak > 0 ? round2((ddInr / runningPeak) * 100) : 0;
+      if (ddInr > maxCurveDrawdownInr) maxCurveDrawdownInr = ddInr;
+      if (ddPct > maxCurveDrawdownPct) maxCurveDrawdownPct = ddPct;
+
+      equityCurve.push({
+        pointIndex: idx + 1,
+        timestampIso: j.closedAtIso,
+        tradeId: j.tradeId,
+        symbol: j.symbol,
+        realizedPnlInr: j.realizedPnlInr,
+        cumulativeRealizedPnlInr: runningRealized,
+        equityInr: eq,
+        peakEquityInr: runningPeak,
+        drawdownInr: ddInr,
+        drawdownPct: ddPct,
+      });
+    });
+
+    const maxDrawdownInr = round2(
+      Math.max(cap.maxDrawdownInr, overview.drawdownInr, maxCurveDrawdownInr)
+    );
+    const maxDrawdownPct = round2(
+      Math.max(cap.maxDrawdownPct, overview.drawdownPct, maxCurveDrawdownPct)
+    );
+
+    const riskUtilizationPct =
+      settings.maxTotalOpenPositionRiskInr > 0
+        ? round2((cap.riskAtStopInr / settings.maxTotalOpenPositionRiskInr) * 100)
+        : 0;
+    const exposureUtilizationPct =
+      settings.maxPortfolioExposureInr > 0
+        ? round2(
+            (cap.openPositionExposureInr / settings.maxPortfolioExposureInr) * 100
+          )
+        : 0;
+
+    const overallPaperAccountPnlInr = overview.totalPnlInr;
+    const overallPaperAccountPnlPct =
+      overview.startingCapitalInr > 0
+        ? round2(
+            (overallPaperAccountPnlInr / overview.startingCapitalInr) * 100
+          )
+        : 0;
+
+    return {
+      startingCapitalInr: overview.startingCapitalInr,
+      accountBalanceInr: overview.paperAccountBalanceInr,
+      currentEquityInr: overview.currentEquityInr,
+      availableCapitalInr: cap.availableCapitalInr,
+      allocatedCapitalInr: cap.openPositionExposureInr,
+      openRiskAtStopInr: cap.riskAtStopInr,
+      riskUtilizationPct,
+      exposureUtilizationPct,
+      realizedPnlInr: overview.realizedPnlInr,
+      unrealizedPnlInr: overview.unrealizedPnlInr,
+      totalDailyPnlInr: cap.totalDailyPnlInr,
+      dailyRealizedPnlInr: cap.dailyRealizedPnlInr,
+      overallPaperAccountPnlInr,
+      overallPaperAccountPnlPct,
+      totalClosedTradesCount: totalClosed,
+      todaysTradesCount: cap.tradesCountToday,
+      openPositionsCount: cap.openPositionsCount,
+      winningTradesCount: wins.length,
+      losingTradesCount: losses.length,
+      breakevenTradesCount: breakevens.length,
+      winRatePct,
+      averageProfitInr,
+      averageLossInr,
+      profitFactor,
+      peakEquityInr: overview.peakEquityInr,
+      currentDrawdownInr: overview.drawdownInr,
+      currentDrawdownPct: overview.drawdownPct,
+      maxDrawdownInr,
+      maxDrawdownPct,
+      equityCurve,
+    };
+  }
+
+  /**
+   * Phase 23 — Enqueues an idempotent Telegram notification for an automatic paper trade event.
+   * Rules enforced:
+   * - Reuses existing TelegramClient (`sendTelegramMessage`, `isTelegramConfigured`).
+   * - Never resends if `dedupKey` already has `status === "SENT"` (including after restart).
+   * - Never throws or interferes with paper trading, SL/TP monitoring, risk engine, or persistence.
+   * - Supports bounded safe retry if delivery fails.
+   */
+  private enqueuePaperTelegramAlert(params: {
+    dedupKey: string;
+    tradeId: string;
+    symbol: string;
+    companyName: string;
+    eventType: Phase23TelegramAlertEventType;
+    messageText: string;
+    nowIso?: string;
+  }): Promise<Phase23TelegramDeliveryRecord | null> {
+    const existing = this.telegramDeliveriesByDedupKey.get(params.dedupKey);
+    if (existing && existing.status === "SENT") {
+      return Promise.resolve(existing);
+    }
+    if (this.inFlightTelegramDedupKeys.has(params.dedupKey)) {
+      return Promise.resolve(existing ?? null);
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    this.inFlightTelegramDedupKeys.add(params.dedupKey);
+
+    const task = (async (): Promise<Phase23TelegramDeliveryRecord | null> => {
+      try {
+        const current = this.telegramDeliveriesByDedupKey.get(params.dedupKey);
+        if (current && current.status === "SENT") {
+          return current;
+        }
+
+        const firstAttemptAtIso = current?.firstAttemptAtIso ?? nowIso;
+        let attemptCount = (current?.attemptCount ?? 0) + 1;
+
+        let sendRes = await sendTelegramMessage(params.messageText);
+
+        // Safe bounded immediate retry (1 retry) when configured but transient network/API failure occurs
+        if (!sendRes.sent && isTelegramConfigured() && attemptCount < 2) {
+          attemptCount += 1;
+          sendRes = await sendTelegramMessage(params.messageText);
+        }
+
+        const record: Phase23TelegramDeliveryRecord = {
+          dedupKey: params.dedupKey,
+          tradeId: params.tradeId,
+          symbol: params.symbol,
+          companyName: params.companyName,
+          eventType: params.eventType,
+          messageText: params.messageText,
+          status: sendRes.sent ? "SENT" : "FAILED",
+          attemptCount,
+          firstAttemptAtIso,
+          lastAttemptAtIso: nowIso,
+          deliveredAtIso: sendRes.sent ? nowIso : null,
+          lastError: sendRes.sent ? null : sendRes.error ?? "Telegram delivery failed",
+        };
+
+        this.telegramDeliveriesByDedupKey.set(params.dedupKey, record);
+        this.persistState();
+        return record;
+      } catch (err: unknown) {
+        const current = this.telegramDeliveriesByDedupKey.get(params.dedupKey);
+        const fallbackRecord: Phase23TelegramDeliveryRecord = {
+          dedupKey: params.dedupKey,
+          tradeId: params.tradeId,
+          symbol: params.symbol,
+          companyName: params.companyName,
+          eventType: params.eventType,
+          messageText: params.messageText,
+          status: "FAILED",
+          attemptCount: (current?.attemptCount ?? 0) + 1,
+          firstAttemptAtIso: current?.firstAttemptAtIso ?? nowIso,
+          lastAttemptAtIso: nowIso,
+          deliveredAtIso: null,
+          lastError:
+            err instanceof Error ? err.message : "Unexpected Telegram alert error",
+        };
+        this.telegramDeliveriesByDedupKey.set(params.dedupKey, fallbackRecord);
+        this.persistState();
+        return fallbackRecord;
+      } finally {
+        this.inFlightTelegramDedupKeys.delete(params.dedupKey);
+      }
+    })();
+
+    this.pendingTelegramDispatchPromises.add(task);
+    void task.finally(() => {
+      this.pendingTelegramDispatchPromises.delete(task);
+    });
+    return task;
+  }
+
+  /**
+   * Waits for any in-flight asynchronous Telegram dispatches to settle.
+   */
+  public async flushPendingTelegramAlerts(): Promise<void> {
+    if (this.pendingTelegramDispatchPromises.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingTelegramDispatchPromises));
+  }
+
+  /**
+   * Safe retry for previously failed Telegram notifications without resending any `SENT` record.
+   */
+  public async retryFailedTelegramAlerts(
+    nowIso = new Date().toISOString()
+  ): Promise<{
+    retriedCount: number;
+    newlySentCount: number;
+    stillFailedCount: number;
+  }> {
+    await this.flushPendingTelegramAlerts();
+    const failedList = Array.from(
+      this.telegramDeliveriesByDedupKey.values()
+    ).filter((r) => r.status === "FAILED");
+
+    let newlySentCount = 0;
+    let stillFailedCount = 0;
+
+    for (const failedRec of failedList) {
+      const updated = await this.enqueuePaperTelegramAlert({
+        dedupKey: failedRec.dedupKey,
+        tradeId: failedRec.tradeId,
+        symbol: failedRec.symbol,
+        companyName: failedRec.companyName,
+        eventType: failedRec.eventType,
+        messageText: failedRec.messageText,
+        nowIso,
+      });
+      if (updated?.status === "SENT") {
+        newlySentCount += 1;
+      } else {
+        stillFailedCount += 1;
+      }
+    }
+
+    return {
+      retriedCount: failedList.length,
+      newlySentCount,
+      stillFailedCount,
+    };
+  }
+
+  public getTelegramStatusSummary(): Phase23TelegramStatusSummary {
+    const configured = isTelegramConfigured();
+    const records = Array.from(this.telegramDeliveriesByDedupKey.values());
+    const sentRecords = records
+      .filter((r) => r.status === "SENT" && r.deliveredAtIso)
+      .sort((a, b) =>
+        (b.deliveredAtIso ?? "").localeCompare(a.deliveredAtIso ?? "")
+      );
+    const failedRecords = records
+      .filter((r) => r.status === "FAILED")
+      .sort((a, b) => b.lastAttemptAtIso.localeCompare(a.lastAttemptAtIso));
+    const allSortedByAttempt = [...records].sort((a, b) =>
+      b.lastAttemptAtIso.localeCompare(a.lastAttemptAtIso)
+    );
+
+    const latestAttempt = allSortedByAttempt[0] ?? null;
+    const latestError =
+      latestAttempt && latestAttempt.status === "FAILED"
+        ? latestAttempt.lastError
+        : failedRecords[0]?.lastError ?? null;
+
+    return {
+      status: configured ? "CONNECTED" : "DISCONNECTED",
+      configured,
+      lastAlertDeliveredAtIso: sentRecords[0]?.deliveredAtIso ?? null,
+      lastAttemptAtIso: latestAttempt?.lastAttemptAtIso ?? null,
+      lastDeliveryError: latestError,
+      totalSentCount: sentRecords.length,
+      totalFailedCount: failedRecords.length,
+    };
+  }
+
+  public getTelegramDeliveryHistory(): Phase23TelegramDeliveryRecord[] {
+    return Array.from(this.telegramDeliveriesByDedupKey.values()).sort((a, b) =>
+      b.lastAttemptAtIso.localeCompare(a.lastAttemptAtIso)
+    );
+  }
+
+  public getSnapshot(nowIso = new Date().toISOString()): Phase15AutomatedPaperSnapshot {
+    this.assertPaperOnlyInvariants();
+    const riskSnap = this.riskEngine.getSnapshot(nowIso);
+    const performance = this.getPerformanceMetrics();
+    const tradeHistory = Array.from(this.closedJournalsByTradeId.values()).sort(
+      (a, b) => b.closedAtIso.localeCompare(a.closedAtIso)
+    );
+
+    return {
+      version: "PHASE15_AUTO_BREAKOUT_PAPER_V1",
+      generatedAtIso: nowIso,
+      autoPaperTradingEnabled:
+        this.autoPaperTradingEnabled && !riskSnap.killSwitch.isActive,
+      entriesPaused:
+        this.entriesPaused || riskSnap.killSwitch.entriesStoppedManually,
+      scannerStatus: riskSnap.killSwitch.isActive
+        ? "STOPPED"
+        : this.entriesPaused
+        ? "PAUSED"
+        : this.scannerStatus,
+      lastScanTimeIso: this.lastScanTimeIso,
+      nextScanTimeIso: this.nextScanTimeIso,
+      killSwitchState: riskSnap.killSwitch.state,
+      killSwitchActive: riskSnap.killSwitch.isActive,
+      riskLockState: riskSnap.riskLockState,
+      dashboardRiskStatus: riskSnap.dashboardRiskStatus,
+      activeBreakoutSignals: Array.from(this.activeSignalsById.values()),
+      openPaperPositions: this.getEnrichedOpenPositions(),
+      tradeHistory,
+      lifecycleEvents: [...this.lifecycleEvents],
+      performance,
+      telegramStatus: this.getTelegramStatusSummary(),
+      telegramDeliveryHistory: this.getTelegramDeliveryHistory(),
+      safetyInvariants: {
+        liveTrading: false,
+        brokerExecution: false,
+        realBrokerOrders: 0,
+        paperTradingOnly: true,
+        failClosedOnRiskFailure: true,
+      },
+    };
+  }
+}
+
+export const automatedBreakoutPaperTradingEngine =
+  new AutomatedBreakoutPaperTradingEngine();
+
