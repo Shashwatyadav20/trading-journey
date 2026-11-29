@@ -9,6 +9,7 @@ import {
   paperPersistenceManager as defaultPaperPersistenceManager,
 } from "../indian/persistence/PaperPersistenceManager";
 import {
+  AI_BREAKOUT_AUTO_PAPER_ENABLED_DEFAULT,
   PHASE13_BROKER_EXECUTION_ENABLED,
   PHASE13_DEFAULT_STARTING_CAPITAL_INR,
   PHASE13_DEFAULT_STALE_PRICE_THRESHOLD_MS,
@@ -26,7 +27,6 @@ import {
   type PaperTradeExitReason,
   type PaperTradingOperationsSnapshot,
 } from "../../../lib/paper/paperTradingOperationsTypes";
-import { AI_BREAKOUT_AUTO_PAPER_ENABLED_DEFAULT } from "../ai/breakout/AIBreakoutLifecycleEngine";
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;

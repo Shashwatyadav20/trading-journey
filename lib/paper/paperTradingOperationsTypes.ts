@@ -12,6 +12,7 @@
 
 export const PHASE13_LIVE_TRADING_ENABLED = false as const;
 export const PHASE13_BROKER_EXECUTION_ENABLED = false as const;
+export const AI_BREAKOUT_AUTO_PAPER_ENABLED_DEFAULT = false as const;
 export const PHASE13_DEFAULT_STARTING_CAPITAL_INR = 500_000 as const;
 export const PHASE13_DEFAULT_STALE_PRICE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
 
