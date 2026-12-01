@@ -20,6 +20,16 @@ import { FlashValue } from "./fo/FOLiveCommandCenter";
 import { openAIResearchPanel } from "../ai/AIResearchCommandCenter";
 import { checkNseMarketHoursIST, type NseMarketStatus } from "@/hooks/useLiveFoTicker";
 import { LEDGER_SYNC_EVENT } from "@/lib/indian/ledgerSync";
+import {
+  AI_BREAKOUT_PIPELINE_SYNC_EVENT,
+  fetchBackendAIBreakoutPaperLedger,
+  loadAIBreakoutPaperLedger,
+  type AIBreakoutPaperPosition,
+} from "@/lib/ai/aiBreakoutPaperStore";
+import {
+  closeActivePaperTradeAction,
+  updateActiveTradeManualStopLossAction,
+} from "@/lib/ai/useAIScannerData";
 import { ActiveFOSpreadPosition } from "./fo/types";
 import {
   isGenuineUserTrade,
@@ -67,6 +77,11 @@ export default function IMOverviewView({
   const [intradayPositions, setIntradayPositions] = useState<any[]>([]);
   const [swingPositions, setSwingPositions] = useState<any[]>([]);
   const [foPositions, setFoPositions] = useState<ActiveFOSpreadPosition[]>([]);
+  const [aiBreakoutPaperPositions, setAiBreakoutPaperPositions] = useState<
+    AIBreakoutPaperPosition[]
+  >([]);
+  const [editingAiPaperId, setEditingAiPaperId] = useState<string | null>(null);
+  const [editingAiPaperSl, setEditingAiPaperSl] = useState<string>("");
 
   // Closed Historical Data for Performance Metrics
   const [closedTradesSummary, setClosedTradesSummary] = useState<{
@@ -132,6 +147,16 @@ export default function IMOverviewView({
       setFoPositions(Array.isArray(parsed) ? parsed.filter(isGenuineUserTrade) : []);
     } catch {
       setFoPositions([]);
+    }
+
+    // 3b. INDEPENDENT AI BREAKOUT PAPER (Read-only display; isolated ledger)
+    try {
+      setAiBreakoutPaperPositions(loadAIBreakoutPaperLedger().openPositions);
+      void fetchBackendAIBreakoutPaperLedger()
+        .then((ledger) => setAiBreakoutPaperPositions(ledger.openPositions))
+        .catch(() => {});
+    } catch {
+      setAiBreakoutPaperPositions([]);
     }
 
     // 4. CLOSED TRADES & WIN RATES
@@ -221,11 +246,18 @@ export default function IMOverviewView({
 
   useEffect(() => {
     loadTerminalData();
-    window.addEventListener("storage", loadTerminalData);
-    window.addEventListener(LEDGER_SYNC_EVENT, loadTerminalData);
+    const handleAsyncTerminalSync = () => {
+      setTimeout(() => {
+        loadTerminalData();
+      }, 0);
+    };
+    window.addEventListener("storage", handleAsyncTerminalSync);
+    window.addEventListener(LEDGER_SYNC_EVENT, handleAsyncTerminalSync);
+    window.addEventListener(AI_BREAKOUT_PIPELINE_SYNC_EVENT, handleAsyncTerminalSync);
     return () => {
-      window.removeEventListener("storage", loadTerminalData);
-      window.removeEventListener(LEDGER_SYNC_EVENT, loadTerminalData);
+      window.removeEventListener("storage", handleAsyncTerminalSync);
+      window.removeEventListener(LEDGER_SYNC_EVENT, handleAsyncTerminalSync);
+      window.removeEventListener(AI_BREAKOUT_PIPELINE_SYNC_EVENT, handleAsyncTerminalSync);
     };
   }, [loadTerminalData]);
 
@@ -875,7 +907,7 @@ export default function IMOverviewView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 text-slate-200">
-              {unifiedActivePositions.length === 0 ? (
+              {unifiedActivePositions.length === 0 && aiBreakoutPaperPositions.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-slate-500 font-mono">
                     <p className="text-slate-400 font-medium">No active positions currently running.</p>
@@ -984,6 +1016,101 @@ export default function IMOverviewView({
                   );
                 })
               )}
+              {aiBreakoutPaperPositions.map((pos) => {
+                const pnlVal = pos.pnlInr ?? 0;
+                const isPositive = pnlVal >= 0;
+                const isEditingSl = editingAiPaperId === pos.id;
+                return (
+                  <tr key={`ai-paper-${pos.id}`} className="hover:bg-slate-800/30 transition-colors">
+                    <td className="py-3 px-4">
+                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-semibold border bg-violet-500/15 text-violet-300 border-violet-500/30">
+                        {pos.label}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="font-bold text-slate-100">{pos.symbol} ({pos.quantity} Qty)</div>
+                      <div className="text-[10px] text-slate-400">{pos.companyName}</div>
+                    </td>
+                    <td className="py-3 px-4 text-slate-300">{pos.strategyName}</td>
+                    <td className="py-3 px-4 text-center">
+                      <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px]">
+                        {pos.status}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-right">₹{pos.entryPrice.toFixed(2)}</td>
+                    <td className="py-3 px-4 text-right">
+                      {pos.currentPrice !== null ? `₹${pos.currentPrice.toFixed(2)}` : "—"}
+                    </td>
+                    <td className="py-3 px-4 text-right text-[11px]">
+                      <div className="text-emerald-300">🎯 ₹{pos.targetPrice.toFixed(2)}</div>
+                      {isEditingSl ? (
+                        <div className="flex items-center justify-end gap-1 mt-1">
+                          <input
+                            type="number"
+                            step="0.05"
+                            value={editingAiPaperSl}
+                            onChange={(e) => setEditingAiPaperSl(e.target.value)}
+                            className="w-20 px-1.5 py-0.5 rounded bg-slate-950 border border-rose-500/50 text-rose-300 text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextSl = Number(editingAiPaperSl);
+                              if (Number.isFinite(nextSl) && nextSl > 0 && nextSl < pos.entryPrice) {
+                                await updateActiveTradeManualStopLossAction({
+                                  tradeId: pos.id,
+                                  newStopLoss: nextSl,
+                                  reason: "Updated from Active Positions table",
+                                  explicitUserWidenConfirmed: true,
+                                }).catch(() => {});
+                                setEditingAiPaperId(null);
+                                loadTerminalData();
+                              }
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-rose-300">🛑 ₹{pos.stopLoss.toFixed(2)}</div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right">Risk: ₹{pos.riskAmountInr.toFixed(2)}</td>
+                    <td className={`py-3 px-4 text-right font-bold ${isPositive ? "text-emerald-400" : "text-rose-400"}`}>
+                      {pos.pnlInr !== null ? `${isPositive ? "+" : ""}₹${pos.pnlInr.toFixed(2)}` : "—"}
+                    </td>
+                    <td className="py-3 px-4 text-center">
+                      <div className="flex items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingAiPaperId(pos.id);
+                            setEditingAiPaperSl(String(pos.stopLoss));
+                          }}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[10px] cursor-pointer"
+                        >
+                          Edit SL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await closeActivePaperTradeAction({
+                              tradeId: pos.id,
+                              exitPrice: pos.currentPrice ?? pos.entryPrice,
+                              reason: "Manual Close from Active Trades",
+                            }).catch(() => {});
+                            loadTerminalData();
+                          }}
+                          className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-[10px] cursor-pointer"
+                        >
+                          Close Trade
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

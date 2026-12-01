@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Fastify, { FastifyInstance } from "fastify";
 import fastifyWebsocket from "@fastify/websocket";
 import tradingRoutes from "../../routes/trading";
@@ -6,6 +6,7 @@ import healthRoutes from "../../routes/health";
 import { positionStore } from "../../trading/PositionStore";
 import { pendingOrderStore } from "../../trading/PendingOrderStore";
 import { priceStore } from "../../market/MarketPriceStore";
+import { dailyScanPersistenceService } from "../../db/DailyScanPersistenceService";
 
 import { tradeRepository } from "../../db/TradeRepository";
 import { pendingOrderRepository } from "../../db/PendingOrderRepository";
@@ -109,12 +110,23 @@ async function buildApp(): Promise<FastifyInstance> {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 describe("Step 3C-1: JWT Authentication & Authorization", () => {
   let app: FastifyInstance;
+  let isDatabaseConfiguredSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   beforeEach(async () => {
+    isDatabaseConfiguredSpy = vi
+      .spyOn(dailyScanPersistenceService, "isDatabaseConfigured")
+      .mockReturnValue(false);
     positionStore.clear();
     pendingOrderStore.clear();
     setMockPrice("BTC/USD", 50000);
     app = await buildApp();
+  });
+
+  afterEach(async () => {
+    isDatabaseConfiguredSpy?.mockRestore();
+    if (app) {
+      await app.close();
+    }
   });
 
   // ── 1. Missing Authorization header

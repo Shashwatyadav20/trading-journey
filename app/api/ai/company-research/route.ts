@@ -3,6 +3,7 @@ import {
   cleanNseSymbol,
   compileCompanyResearchReport,
   CompanyResearchReport,
+  resolveCanonicalNseSymbol,
   synthesizeGroundedResearchAnswer,
 } from "../../../../lib/ai/companyResearchEngine";
 
@@ -20,19 +21,27 @@ export async function GET(req: NextRequest) {
   try {
     const symbolParam = req.nextUrl.searchParams.get("symbol") || "RELIANCE";
     const force = req.nextUrl.searchParams.get("force") === "true";
-    const clean = cleanNseSymbol(symbolParam);
+    const clean = await resolveCanonicalNseSymbol(symbolParam);
 
     const existing = reportCache.get(clean);
     if (!force && existing && Date.now() - existing.cachedAt < CACHE_TTL_MS) {
       return NextResponse.json({
         success: true,
         cached: true,
-        report: existing.report,
+        report: {
+          ...existing.report,
+          dataTelemetry: {
+            ...existing.report.dataTelemetry,
+            feedStatus: "CACHED DATA",
+          },
+        },
       });
     }
 
-    const report = await compileCompanyResearchReport(clean);
-    reportCache.set(clean, { report, cachedAt: Date.now() });
+    const report = await compileCompanyResearchReport(clean, { forceRefresh: force });
+    if (report.dataTelemetry.feedStatus === "LIVE DATA") {
+      reportCache.set(clean, { report, cachedAt: Date.now() });
+    }
 
     return NextResponse.json({
       success: true,
@@ -63,7 +72,9 @@ export async function POST(req: NextRequest) {
         report = cached.report;
       } else {
         report = await compileCompanyResearchReport(symbol);
-        reportCache.set(symbol, { report, cachedAt: Date.now() });
+        if (report.dataTelemetry.feedStatus === "LIVE DATA") {
+          reportCache.set(symbol, { report, cachedAt: Date.now() });
+        }
       }
     }
 
@@ -72,7 +83,8 @@ export async function POST(req: NextRequest) {
       success: true,
       symbol,
       answer,
-      convictionScore: report.conviction.overallScore,
+      researchConclusion: report.conviction.conclusion ?? "INSUFFICIENT_EVIDENCE",
+      confidenceClassification: report.conviction.confidenceClassification ?? "INSUFFICIENT",
       fetchedAtIST: report.fetchedAtIST,
     });
   } catch (err) {
@@ -85,3 +97,4 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+

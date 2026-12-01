@@ -108,11 +108,52 @@ const SYNTHETIC_ID_PREFIXES = [
 ];
 
 /**
+ * Checks whether a calendar date (YYYY-MM-DD or parseable date string) is a
+ * valid NSE regular trading weekday (Monday–Friday). Saturday (6) and Sunday (0)
+ * are market-closed weekend days where no trade can be executed or booked.
+ */
+export function isNseTradingWeekdayDateKey(rawDate?: string): boolean {
+  if (!rawDate) return false;
+  const normalized = normalizeDateKey(rawDate);
+  const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return dow >= 1 && dow <= 5;
+}
+
+/**
+ * Returns the most recent NSE trading weekday (Monday–Friday) in IST YYYY-MM-DD.
+ * If the given date (or current IST date) is Saturday or Sunday, rolls back to Friday.
+ */
+export function getLastNseTradingWeekdayDateKey(
+  dateInput?: Date | number | string
+): string {
+  const baseKey = getISTDateKey(dateInput);
+  const match = baseKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return baseKey;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  const dow = utcDate.getUTCDay();
+  if (dow === 6) {
+    utcDate.setUTCDate(utcDate.getUTCDate() - 1);
+  } else if (dow === 0) {
+    utcDate.setUTCDate(utcDate.getUTCDate() - 2);
+  }
+  return utcDate.toISOString().slice(0, 10);
+}
+
+/**
  * Validates that a trade timestamp falls strictly within genuine NSE regular
  * market hours in IST: Monday–Friday, 09:15 AM to 03:30 PM IST (555–930 mins).
  */
 export function isTimestampWithinNseMarketHoursIST(
-  tsInput?: string | number | Date
+  tsInput?: string | number | Date,
+  fallbackDateKey?: string
 ): boolean {
   if (tsInput === undefined || tsInput === null || tsInput === "") return false;
 
@@ -153,6 +194,9 @@ export function isTimestampWithinNseMarketHoursIST(
   // 2. Time-only format: "09:46:00 IST" or "14:40:00 pm"
   const timeOnly = raw.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\s*(?:IST)?$/i);
   if (timeOnly) {
+    if (fallbackDateKey && !isNseTradingWeekdayDateKey(fallbackDateKey)) {
+      return false;
+    }
     let hour = Number(timeOnly[1]);
     const minute = Number(timeOnly[2]);
     const meridiem = (timeOnly[4] || "").toLowerCase();
@@ -180,7 +224,8 @@ export function isTimestampWithinNseMarketHoursIST(
  * - Must not be a synthetic/test/auto-seed ID
  * - Must carry explicit `userExecuted === true` (purges unverified test residue)
  * - Must have valid positive entry price
- * - Must have an execution or exit timestamp within NSE market hours (09:15–15:30 IST)
+ * - Any settled/booked dateKey (or exitDate / lockedDateKey) MUST be an NSE trading weekday (Mon–Fri; never Saturday/Sunday)
+ * - If settled (has exitTimestamp / exitTime), the exit itself must be within NSE market hours (09:15–15:30 IST Mon–Fri)
  */
 export function isVerifiedUserExecution(item: any): boolean {
   if (!item || typeof item !== "object") return false;
@@ -195,15 +240,40 @@ export function isVerifiedUserExecution(item: any): boolean {
   const entry = Number(item.entryPrice ?? item.entrySpotPrice ?? 0);
   if (!Number.isFinite(entry) || entry <= 0) return false;
 
-  const tsCandidates = [
-    item.exitTimestamp,
-    item.entryTimestamp,
-    item.exitTime,
-    item.executionTime,
-  ].filter(Boolean);
+  // Reject any trade whose settled dateKey or entry dateKey falls on Saturday or Sunday
+  const explicitDateKeys = [
+    item.dateKey,
+    item.exitDate,
+    item.lockedDateKey,
+    item.entryDateKey,
+  ].filter((d) => typeof d === "string" && d.trim().length > 0);
 
-  if (tsCandidates.length === 0) return false;
-  return tsCandidates.some((ts) => isTimestampWithinNseMarketHoursIST(ts));
+  for (const dk of explicitDateKeys) {
+    if (!isNseTradingWeekdayDateKey(dk)) {
+      return false;
+    }
+  }
+
+  const primaryDateKey = explicitDateKeys[0] as string | undefined;
+
+  // If the trade has exited/settled, the exit timestamp MUST be within NSE market hours on Mon–Fri
+  const exitTsCandidates = [item.exitTimestamp, item.exitTime].filter(Boolean);
+  if (exitTsCandidates.length > 0) {
+    const validExit = exitTsCandidates.every((ts) =>
+      isTimestampWithinNseMarketHoursIST(ts, primaryDateKey)
+    );
+    if (!validExit) return false;
+  }
+
+  const entryTsCandidates = [item.entryTimestamp, item.executionTime].filter(Boolean);
+  if (entryTsCandidates.length > 0) {
+    const validEntry = entryTsCandidates.some((ts) =>
+      isTimestampWithinNseMarketHoursIST(ts, primaryDateKey)
+    );
+    if (!validEntry) return false;
+  }
+
+  return exitTsCandidates.length > 0 || entryTsCandidates.length > 0;
 }
 
 export function emitLedgerSyncEvent(
@@ -211,14 +281,24 @@ export function emitLedgerSyncEvent(
   key?: string
 ): void {
   if (typeof window === "undefined") return;
-  try {
-    window.dispatchEvent(
-      new CustomEvent(LEDGER_SYNC_EVENT, {
-        detail: { desk, key, timestamp: Date.now() },
-      })
-    );
-  } catch {
-    // ignore in non-DOM test environments
+  const dispatch = () => {
+    try {
+      window.dispatchEvent(
+        new CustomEvent(LEDGER_SYNC_EVENT, {
+          detail: { desk, key, timestamp: Date.now() },
+        })
+      );
+    } catch {
+      // ignore in non-DOM test environments
+    }
+  };
+  // Defer dispatch to next macrotask so calling storage sync helpers inside
+  // a React state updater or render pass never triggers setState synchronously
+  // in another mounted component (e.g., IMOverviewView while rendering FOQuantDeskView).
+  if (typeof setTimeout === "function") {
+    setTimeout(dispatch, 0);
+  } else {
+    dispatch();
   }
 }
 
@@ -247,6 +327,18 @@ export function appendSettledTradesSync<T>(
   const merged: T[] = [];
 
   for (const item of [...settledTrades, ...existing]) {
+    if (item && typeof item === "object") {
+      const anyItem = item as Record<string, any>;
+      const rawDk =
+        anyItem.dateKey ||
+        anyItem.exitDate ||
+        anyItem.exitTimestamp ||
+        anyItem.exitTime ||
+        anyItem.lockedDateKey;
+      if (typeof rawDk === "string" && !isNseTradingWeekdayDateKey(rawDk)) {
+        continue;
+      }
+    }
     const id = getTradeUniqueId(item);
     if (id) {
       if (seenIds.has(id)) continue;

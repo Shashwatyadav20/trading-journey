@@ -152,6 +152,33 @@ export class TradingApiClient {
 
     return res.json();
   }
+
+  async checkAiHealth(ping = true): Promise<{
+    httpStatus: number;
+    body: {
+      ok?: boolean;
+      configured?: boolean;
+      apiKeyConfigured?: boolean;
+      livePing?: {
+        executed?: boolean;
+        reachable?: boolean;
+        tier?: string;
+        model?: string;
+        latencyMs?: number;
+        responseId?: string;
+        error?: string;
+      };
+      error?: string;
+    };
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/ai/health${ping ? "?ping=true" : ""}`,
+      { headers }
+    );
+    const body = await res.json().catch(() => ({}));
+    return { httpStatus: res.status, body };
+  }
 }
 
 export const tradingApi = new TradingApiClient();

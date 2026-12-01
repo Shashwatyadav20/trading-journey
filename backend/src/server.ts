@@ -17,7 +17,10 @@ import './trading/TradingEngine';
 import pineRoutes from './routes/pine';
 import indianTradingRoutes from './routes/indianTrading';
 import aiRoutes from './routes/ai';
+import aiBreakoutRoutes from './routes/aiBreakout';
+import experimentalPaperRoutes from './routes/experimentalPaper';
 import strategy03DataRoutes from './routes/strategy03Data';
+import { aiBreakoutLifecycleEngine } from './ai/breakout/AIBreakoutLifecycleEngine';
 import { pineLevelService } from './alerts/PineLevelService';
 import { scanScheduler } from './indian/swing/ScanScheduler';
 
@@ -84,6 +87,8 @@ server.register(websocketRoutes);
 server.register(pineRoutes);
 server.register(indianTradingRoutes);
 server.register(aiRoutes);
+server.register(aiBreakoutRoutes);
+server.register(experimentalPaperRoutes);
 server.register(strategy03DataRoutes);
 
 // Graceful shutdown
@@ -129,6 +134,10 @@ const start = async () => {
       const { positions, pendingOrders } = await tradingStateRecovery.recover();
       server.log.info(
         `[Recovery] Restored ${positions} open position(s) and ${pendingOrders} pending order(s).`
+      );
+      const aiBreakoutRecovery = await aiBreakoutLifecycleEngine.recoverStateOnRestart();
+      server.log.info(
+        `[Recovery] AI Breakout Paper Ledger recovered ${aiBreakoutRecovery.recoveredSetupsCount} setup(s) and ${aiBreakoutRecovery.recoveredOpenTradesCount} open paper position(s).`
       );
     } catch (recoveryErr: any) {
       if (!env.SUPABASE_SERVICE_ROLE_KEY || !env.SUPABASE_URL) {

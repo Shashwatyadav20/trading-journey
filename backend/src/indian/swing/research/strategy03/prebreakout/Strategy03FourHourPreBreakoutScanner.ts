@@ -2,6 +2,27 @@ import type { FourHourCandle } from "./Strategy03FourHourCandleProvider.js";
 
 export type FourHourPreBreakoutStatus = "READY" | "FORMING" | "BREAKOUT" | "INVALIDATED" | "WAIT";
 
+export type FourHourBreakoutRejectionReasonCode =
+  | "INVALID_CONSOLIDATION"
+  | "INCOMPLETE_CANDLE"
+  | "INSUFFICIENT_VOLUME"
+  | "STALE_DATA"
+  | "MISSING_STRUCTURE"
+  | "UNVERIFIED_DATA"
+  | "MARKET_REGIME_BLOCK"
+  | "EXCESSIVE_RISK_DISTANCE"
+  | "BREAKOUT_NOT_CONFIRMED";
+
+export type FourHourMarketRegimeInput =
+  | "BULLISH"
+  | "NEUTRAL"
+  | "RANGE"
+  | "BEARISH"
+  | "STRONGLY_BEARISH"
+  | "HIGH_VOLATILITY"
+  | "EVENT_RISK"
+  | "UNKNOWN";
+
 export interface FourHourSupportZone {
   detected: boolean;
   supportRelevance: "IMMEDIATE" | "DISTANT_HISTORICAL" | "NONE";
@@ -75,6 +96,7 @@ export interface FourHourPreBreakoutItem {
   sourceTimestampIst: string;
   independentVerificationStatus: "UNVERIFIED" | "VERIFIED" | "MISSING" | "CONFLICTED";
   reason: string;
+  rejectionReason?: FourHourBreakoutRejectionReasonCode | null;
   ohlcv4hDrilldownIst: Array<FourHourCandle & { timestampIst: string }>;
 }
 
@@ -97,6 +119,7 @@ export interface FourHourScannerConfig {
   longConsMaxRangePct: number;
   extendedBaseMaxRangePct: number;
   readyMaxBreakoutDistPct: number;
+  maxBreakoutRiskDistancePct?: number;
 }
 
 export const DEFAULT_4H_SCANNER_CONFIG: FourHourScannerConfig = {
@@ -118,6 +141,7 @@ export const DEFAULT_4H_SCANNER_CONFIG: FourHourScannerConfig = {
   longConsMaxRangePct: 8.0,
   extendedBaseMaxRangePct: 9.5,
   readyMaxBreakoutDistPct: 4.0,
+  maxBreakoutRiskDistancePct: 10.0,
 };
 
 function round2(v: number): number {
@@ -134,6 +158,7 @@ function makeWaitItem(params: {
   nseSymbol: string;
   companyName: string;
   reason: string;
+  rejectionReason?: FourHourBreakoutRejectionReasonCode | null;
   dataProvider: string;
   sourceReference: string;
   lastUpdatedIst?: string;
@@ -201,6 +226,7 @@ function makeWaitItem(params: {
     sourceTimestampIst: ts,
     independentVerificationStatus: params.missing ? "MISSING" : "UNVERIFIED",
     reason: params.reason,
+    rejectionReason: params.rejectionReason ?? null,
     ohlcv4hDrilldownIst: [],
   };
 }
@@ -217,6 +243,8 @@ export function evaluateFourHourPreBreakout(params: {
   dataProvider: string;
   sourceReference: string;
   config?: FourHourScannerConfig;
+  marketRegime?: FourHourMarketRegimeInput;
+  requireMarketRegime?: boolean;
 }): FourHourPreBreakoutItem {
   const cfg = params.config ?? DEFAULT_4H_SCANNER_CONFIG;
 
@@ -226,6 +254,7 @@ export function evaluateFourHourPreBreakout(params: {
       nseSymbol: params.nseSymbol,
       companyName: params.companyName,
       reason: "TIMEFRAME_VIOLATION_1H_NOT_ALLOWED_IN_SWING",
+      rejectionReason: "UNVERIFIED_DATA",
       dataProvider: params.dataProvider,
       sourceReference: params.sourceReference,
     });
@@ -234,13 +263,15 @@ export function evaluateFourHourPreBreakout(params: {
   // 2. Completed 4H candles only (drop/reject incomplete latest bar from confirmed detection)
   const completed = params.candles.filter((c) => c.isComplete === true);
   if (completed.length < cfg.minHistory4hBars) {
+    const isIncompleteOnly =
+      params.candles.length > completed.length && completed.length === 0;
     return makeWaitItem({
       nseSymbol: params.nseSymbol,
       companyName: params.companyName,
-      reason:
-        params.candles.length > completed.length && completed.length === 0
-          ? "INCOMPLETE_4H_CANDLE_ONLY"
-          : `MISSING_OR_INSUFFICIENT_4H_DATA_${completed.length}`,
+      reason: isIncompleteOnly
+        ? "INCOMPLETE_4H_CANDLE_ONLY"
+        : `MISSING_OR_INSUFFICIENT_4H_DATA_${completed.length}`,
+      rejectionReason: isIncompleteOnly ? "INCOMPLETE_CANDLE" : "MISSING_STRUCTURE",
       dataProvider: params.dataProvider,
       sourceReference: params.sourceReference,
       missing: completed.length === 0,
@@ -258,6 +289,7 @@ export function evaluateFourHourPreBreakout(params: {
         nseSymbol: params.nseSymbol,
         companyName: params.companyName,
         reason: `STALE_4H_DATA_${Math.round(ageHours)}H_OLD`,
+        rejectionReason: "STALE_DATA",
         dataProvider: params.dataProvider,
         sourceReference: params.sourceReference,
         lastUpdatedIst: lastIst,
@@ -319,6 +351,7 @@ export function evaluateFourHourPreBreakout(params: {
         nseSymbol: params.nseSymbol,
         companyName: params.companyName,
         reason: "NO_4H_BULLISH_IMPULSE",
+        rejectionReason: "MISSING_STRUCTURE",
         dataProvider: params.dataProvider,
         sourceReference: params.sourceReference,
         lastUpdatedIst: lastIst,
@@ -448,22 +481,81 @@ export function evaluateFourHourPreBreakout(params: {
     score += 5;
     reasons.push(`+5 Near breakout (${breakoutDistPct}% below high)`);
   }
-  const volumeConfirmed = impRvol >= cfg.minRvol;
+  const hasValidBreakoutBarVolume =
+    Number.isFinite(lastBar.volume) && lastBar.volume > 0;
+  const volumeConfirmed = impRvol >= cfg.minRvol && hasValidBreakoutBarVolume;
   if (volumeConfirmed) {
     score += 5;
     reasons.push(`+5 Volume confirmed (${impRvol}x)`);
   }
 
-  // 9. Status Classification
+  // 9. Status Classification with Phase 7 Consolidation Gate & Breakout Confirmation Gates (A–F)
   let status: FourHourPreBreakoutStatus = "FORMING";
   let reason = "4H_SETUP_DEVELOPING";
+  let rejectionReason: FourHourBreakoutRejectionReasonCode | null = null;
+
+  const rawLatestCandle = params.candles[params.candles.length - 1];
+  const hasTrailingIncompleteBreakoutAttempt =
+    rawLatestCandle &&
+    rawLatestCandle.isComplete === false &&
+    rawLatestCandle.close > consHigh * 1.001;
+
+  const maxRiskDistancePct = cfg.maxBreakoutRiskDistancePct ?? 10.0;
+  const riskDistancePct =
+    currentPrice > 0 && consLow > 0 && currentPrice >= consLow
+      ? round2(((currentPrice - consLow) / currentPrice) * 100)
+      : 99;
 
   if (obInvalidated || currentPrice < consLow || (supportDetected && currentPrice < supportLow)) {
     status = "INVALIDATED";
     reason = obInvalidated ? "4H_OB_INVALIDATED" : "4H_CONSOLIDATION_OR_SUPPORT_LOW_BROKEN";
+    rejectionReason = "MISSING_STRUCTURE";
   } else if (currentPrice > consHigh * 1.001) {
-    status = "BREAKOUT";
-    reason = "CONFIRMED_4H_BREAKOUT_ALREADY_OCCURRED";
+    // Phase 7 Critical Consolidation Gate & Confirmation Requirements (A-F):
+    // A breakout CANNOT be confirmed unless:
+    //  A. Valid consolidation exists (consTier !== "NONE", valid duration & max range)
+    //  B. Breakout candle is completed (already filtered to completed[] above)
+    //  C. Price closes above breakout threshold (currentPrice > consHigh * 1.001)
+    //  D. Required volume confirmation passes (volumeConfirmed === true, valid volume > 0)
+    //  E. Market regime allows bullish breakouts (not BEARISH / STRONGLY_BEARISH / EVENT_RISK / HIGH_VOLATILITY)
+    //  F. Structure is valid (supportDetected === true) & risk distance is reasonable (<= maxRiskDistancePct)
+    if (consTier === "NONE") {
+      status = "FORMING";
+      reason = "INVALID_CONSOLIDATION";
+      rejectionReason = "INVALID_CONSOLIDATION";
+    } else if (!supportDetected) {
+      status = "FORMING";
+      reason = "MISSING_STRUCTURE";
+      rejectionReason = "MISSING_STRUCTURE";
+    } else if (!volumeConfirmed) {
+      status = "FORMING";
+      reason = "INSUFFICIENT_VOLUME";
+      rejectionReason = "INSUFFICIENT_VOLUME";
+    } else if (riskDistancePct > maxRiskDistancePct) {
+      status = "FORMING";
+      reason = "EXCESSIVE_RISK_DISTANCE";
+      rejectionReason = "EXCESSIVE_RISK_DISTANCE";
+    } else if (
+      params.marketRegime === "BEARISH" ||
+      params.marketRegime === "STRONGLY_BEARISH" ||
+      params.marketRegime === "EVENT_RISK" ||
+      params.marketRegime === "HIGH_VOLATILITY"
+    ) {
+      status = "FORMING";
+      reason = "MARKET_REGIME_BLOCK";
+      rejectionReason = "MARKET_REGIME_BLOCK";
+    } else if (
+      params.requireMarketRegime &&
+      (!params.marketRegime || params.marketRegime === "UNKNOWN")
+    ) {
+      status = "WAIT";
+      reason = "UNVERIFIED_DATA";
+      rejectionReason = "UNVERIFIED_DATA";
+    } else {
+      status = "BREAKOUT";
+      reason = "CONFIRMED_4H_BREAKOUT_ALREADY_OCCURRED";
+      rejectionReason = null;
+    }
   } else if (
     consTier !== "NONE" &&
     supportDetected &&
@@ -473,6 +565,20 @@ export function evaluateFourHourPreBreakout(params: {
   ) {
     status = "READY";
     reason = `4H_PRE_BREAKOUT_READY_${consTier}_${breakoutDistPct}PCT`;
+    rejectionReason = hasTrailingIncompleteBreakoutAttempt
+      ? "INCOMPLETE_CANDLE"
+      : "BREAKOUT_NOT_CONFIRMED";
+  } else {
+    status = "FORMING";
+    if (consTier === "NONE") {
+      rejectionReason = "INVALID_CONSOLIDATION";
+    } else if (!supportDetected) {
+      rejectionReason = "MISSING_STRUCTURE";
+    } else if (hasTrailingIncompleteBreakoutAttempt) {
+      rejectionReason = "INCOMPLETE_CANDLE";
+    } else {
+      rejectionReason = "BREAKOUT_NOT_CONFIRMED";
+    }
   }
 
   const drillStart = Math.max(0, impStart - 6);
@@ -515,6 +621,7 @@ export function evaluateFourHourPreBreakout(params: {
     sourceTimestampIst: lastIst,
     independentVerificationStatus: "UNVERIFIED",
     reason,
+    rejectionReason,
     ohlcv4hDrilldownIst: completed.slice(drillStart).map((c) => ({ ...c, timestampIst: toIstIso(c.timestamp) })),
   };
 }

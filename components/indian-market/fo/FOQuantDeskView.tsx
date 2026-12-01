@@ -206,6 +206,9 @@ export default function FOQuantDeskView() {
             spotMap.set(s.cleanSymbol, s.spotPrice);
           });
 
+          let pendingClosedToSettle: ActiveFOSpreadPosition[] = [];
+          let pendingNextActiveToPersist: ActiveFOSpreadPosition[] | null = null;
+
           setActivePositions((prev) => {
             const nextActive: ActiveFOSpreadPosition[] = [];
             const newlyClosed: ActiveFOSpreadPosition[] = [];
@@ -247,9 +250,15 @@ export default function FOQuantDeskView() {
               }
             });
 
-            if (newlyClosed.length > 0) {
+            pendingClosedToSettle = newlyClosed;
+            pendingNextActiveToPersist = nextActive;
+            return nextActive;
+          });
+
+          setTimeout(() => {
+            if (pendingClosedToSettle.length > 0) {
               const exitDateKey = getISTDateKey();
-              const stampedClosed = newlyClosed.map((c) => ({
+              const stampedClosed = pendingClosedToSettle.map((c) => ({
                 ...c,
                 dateKey: exitDateKey,
               }));
@@ -260,13 +269,17 @@ export default function FOQuantDeskView() {
               );
               setClosedHistory(mergedClosed);
               showToast(
-                `🎯 F&O Auto-Exit: ${newlyClosed.map((c) => `${c.cleanSymbol} (${c.status.replace(/_/g, " ")})`).join(", ")} moved to Backtest Archive!`
+                `🎯 F&O Auto-Exit: ${pendingClosedToSettle.map((c) => `${c.cleanSymbol} (${c.status.replace(/_/g, " ")})`).join(", ")} moved to Backtest Archive!`
               );
             }
-            writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, nextActive, "FO");
-
-            return nextActive;
-          });
+            if (pendingNextActiveToPersist) {
+              writeActiveTradesSync(
+                STORAGE_KEY_FO_ACTIVE_SPREADS,
+                pendingNextActiveToPersist,
+                "FO"
+              );
+            }
+          }, 0);
         }
       }
     } catch {
@@ -394,7 +407,9 @@ export default function FOQuantDeskView() {
 
       setActivePositions((prev) => {
         const next = [newPosition, ...prev];
-        writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        setTimeout(() => {
+          writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        }, 0);
         return next;
       });
       showToast(
@@ -466,7 +481,9 @@ export default function FOQuantDeskView() {
           newPosition,
           ...prev.filter((p) => p.cleanSymbol !== setup.cleanSymbol),
         ];
-        writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        setTimeout(() => {
+          writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        }, 0);
         return next;
       });
       setIsPayoffModalOpen(false);
@@ -495,7 +512,9 @@ export default function FOQuantDeskView() {
 
       setActivePositions((prev) => {
         const next = prev.filter((p) => p.positionId !== pos.positionId);
-        writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        setTimeout(() => {
+          writeActiveTradesSync(STORAGE_KEY_FO_ACTIVE_SPREADS, next, "FO");
+        }, 0);
         return next;
       });
       const mergedClosed = appendSettledTradesSync(

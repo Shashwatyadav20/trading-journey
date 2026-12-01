@@ -31,6 +31,8 @@ import {
   emitLedgerSyncEvent,
   isVerifiedUserExecution,
   isTimestampWithinNseMarketHoursIST,
+  isNseTradingWeekdayDateKey,
+  getLastNseTradingWeekdayDateKey,
 } from "@/lib/indian/ledgerSync";
 
 // Re-export _v3 storage keys & validators for consumers & verification tests
@@ -43,6 +45,8 @@ export {
   formatCalendarDateKey,
   isVerifiedUserExecution,
   isTimestampWithinNseMarketHoursIST,
+  isNseTradingWeekdayDateKey,
+  getLastNseTradingWeekdayDateKey,
 };
 
 // All legacy keys that may hold cached synthetic/seed/auto-executed trades
@@ -185,6 +189,8 @@ export function parseAllDeskTrades(): UnifiedLedgerTrade[] {
   const seenTradeIds = new Set<string>();
 
   const pushUnique = (trade: UnifiedLedgerTrade) => {
+    // Never book or display realized P&L on Saturday or Sunday (NSE Market Closed)
+    if (!isNseTradingWeekdayDateKey(trade.dateKey)) return;
     if (seenTradeIds.has(trade.tradeId)) return;
     seenTradeIds.add(trade.tradeId);
     unified.push(trade);
@@ -441,11 +447,17 @@ export default function BacktestLedgerView({
   const [trades, setTrades] = useState<UnifiedLedgerTrade[]>([]);
   const [selectedExitAuditTrade, setSelectedExitAuditTrade] = useState<ClosedTradeExitAuditData | null>(null);
 
-  // Calendar State: Default to current IST year & month
+  // Calendar State: Default to most recent active NSE trading weekday (Mon-Fri)
   const today = useMemo(() => new Date(), []);
   const [currentYear, setCurrentYear] = useState<number>(() => today.getFullYear());
   const [currentMonth, setCurrentMonth] = useState<number>(() => today.getMonth());
-  const [selectedDateKey, setSelectedDateKey] = useState<string>(() => getISTDateKey());
+  const [selectedDateKey, setSelectedDateKey] = useState<string>(() =>
+    getLastNseTradingWeekdayDateKey()
+  );
+  const isSelectedDateWeekend = useMemo(
+    () => !isNseTradingWeekdayDateKey(selectedDateKey),
+    [selectedDateKey]
+  );
   const [filterDesk, setFilterDesk] = useState<"ALL" | DeskType>("ALL");
   const [filterStatus, setFilterStatus] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -850,8 +862,10 @@ export default function BacktestLedgerView({
             <div className="grid grid-cols-7 gap-1.5">
               {calendarGrid.map((cell, idx) => {
                 const isSelected = cell.dateKey === selectedDateKey;
-                const hasTrades = !!cell.stats && cell.stats.tradesCount > 0;
-                const pnl = cell.stats?.totalPnL ?? 0;
+                const isWeekendCell = !isNseTradingWeekdayDateKey(cell.dateKey);
+                const hasTrades =
+                  !isWeekendCell && !!cell.stats && cell.stats.tradesCount > 0;
+                const pnl = isWeekendCell ? 0 : cell.stats?.totalPnL ?? 0;
                 const isGreen = hasTrades && pnl > 0;
                 const isRed = hasTrades && pnl < 0;
 
@@ -868,6 +882,8 @@ export default function BacktestLedgerView({
                         ? "opacity-30 border-slate-900 bg-slate-950/20"
                         : isSelected
                         ? "bg-cyan-950/30 border-cyan-400 shadow-[0_0_20px_rgba(6,182,212,0.35)] ring-1 ring-cyan-400"
+                        : isWeekendCell
+                        ? "bg-slate-950/60 border-slate-900/80 opacity-60 hover:border-slate-800"
                         : isGreen
                         ? "bg-emerald-950/20 border-emerald-500/40 hover:border-emerald-400 hover:bg-emerald-950/30 shadow-[0_0_12px_rgba(16,185,129,0.15)]"
                         : isRed
@@ -880,6 +896,8 @@ export default function BacktestLedgerView({
                         className={`text-[11px] font-bold ${
                           isSelected
                             ? "text-cyan-300 font-black"
+                            : isWeekendCell
+                            ? "text-slate-500"
                             : cell.isCurrentMonth
                             ? "text-slate-300"
                             : "text-slate-600"
@@ -887,11 +905,15 @@ export default function BacktestLedgerView({
                       >
                         {cell.dayNumber}
                       </span>
-                      {hasTrades && (
+                      {hasTrades ? (
                         <span className="text-[9px] px-1 rounded bg-slate-800 text-slate-300 font-mono">
                           {cell.stats?.tradesCount}t
                         </span>
-                      )}
+                      ) : isWeekendCell && cell.isCurrentMonth ? (
+                        <span className="text-[8px] px-1 rounded bg-slate-900 text-slate-500 font-mono">
+                          CLOSED
+                        </span>
+                      ) : null}
                     </div>
 
                     {hasTrades ? (
@@ -948,14 +970,18 @@ export default function BacktestLedgerView({
                 <span>Consolidated Day Net P&amp;L</span>
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded font-black ${
-                    selectedDateStats.tradesCount === 0
+                    isSelectedDateWeekend
+                      ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                      : selectedDateStats.tradesCount === 0
                       ? "bg-slate-800 text-slate-400"
                       : selectedDateStats.totalPnL >= 0
                       ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                       : "bg-rose-500/20 text-rose-300 border border-rose-500/40"
                   }`}
                 >
-                  {selectedDateStats.tradesCount === 0
+                  {isSelectedDateWeekend
+                    ? "🔴 MARKET CLOSED (WEEKEND)"
+                    : selectedDateStats.tradesCount === 0
                     ? "⚪ NO EXECUTIONS"
                     : selectedDateStats.totalPnL >= 0
                     ? "🟢 PROFITABLE DAY"

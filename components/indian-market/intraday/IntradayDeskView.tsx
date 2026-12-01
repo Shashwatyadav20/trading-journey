@@ -31,6 +31,7 @@ import {
   checkIntradaySquareOffWindow,
 } from "../../../lib/indian/intradayEngine";
 import { useAiNewsReversalWorker } from "../../../hooks/useAiNewsReversalWorker";
+import { checkNseMarketHoursIST } from "../../../hooks/useLiveFoTicker";
 import IMTradeExitAuditModal, { ClosedTradeExitAuditData } from "../IMTradeExitAuditModal";
 import { DEFAULT_CLOSED_TRADE_AUDIT_SEEDS } from "../../../lib/indian/backtestSeeds";
 import {
@@ -186,9 +187,11 @@ export default function IntradayDeskView() {
       forceSquareOff315Now = false
     ) => {
       const currentList = activeTradesRef.current;
+      const isMarketOpen = checkNseMarketHoursIST().isOpen;
       const clock = checkIntradaySquareOffWindow();
       const is315SquareOffTriggered =
-        forceSquareOff315Now || (autoSquareOff315Enabled && clock.isAutoSquareOffWindow);
+        isMarketOpen &&
+        (forceSquareOff315Now || (autoSquareOff315Enabled && clock.isAutoSquareOffWindow));
 
       const syncStamp = new Date().toLocaleTimeString("en-IN", { hour12: false });
       const nowFullIst = new Date().toLocaleString("en-IN");
@@ -219,6 +222,17 @@ export default function IntradayDeskView() {
         const pnlPercent = Number(
           (((isLong ? liveLtp - entry : entry - liveLtp) / Math.max(1, entry)) * 100).toFixed(2)
         );
+
+        if (!isMarketOpen) {
+          stillActive.push({
+            ...tr,
+            currentMarketPrice: liveLtp,
+            peakPrice: updatedPeak,
+            pnlAmount,
+            pnlPercent,
+          });
+          return;
+        }
 
         const forcedCat =
           forcedCatalystForTrade && forcedCatalystForTrade.tradeId === tr.tradeId
@@ -328,6 +342,7 @@ export default function IntradayDeskView() {
       // Automatically activates top qualified ORB / VWAP setups into Active Trades (up to 8 positions)
       if (
         autoExecuteIntraday &&
+        isMarketOpen &&
         !is315SquareOffTriggered &&
         Array.isArray(incomingOpportunities) &&
         incomingOpportunities.length > 0 &&

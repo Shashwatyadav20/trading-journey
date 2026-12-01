@@ -22,7 +22,12 @@ import {
 } from "lucide-react";
 import { evaluateActiveTradeSmartShield } from "../../lib/indian/intradayEngine";
 import { useAiNewsReversalWorker } from "../../hooks/useAiNewsReversalWorker";
+import { checkNseMarketHoursIST } from "../../hooks/useLiveFoTicker";
 import IMTradeExitAuditModal, { ClosedTradeExitAuditData } from "./IMTradeExitAuditModal";
+import ExperimentalPaperTradesSection from "./ExperimentalPaperTradesSection";
+import Strategy03ResearchSection from "./Strategy03ResearchSection";
+import { AIStrategies85Panel } from "../ai/breakout-scanner/AIStrategies85Panel";
+import { AIBreakoutActiveTradesSection } from "../ai/breakout-scanner/AIBreakoutActiveTradesSection";
 import { DEFAULT_CLOSED_TRADE_AUDIT_SEEDS } from "../../lib/indian/backtestSeeds";
 import IMLive4HOrderBlockRetestTicker from "./IMLive4HOrderBlockRetestTicker";
 import {
@@ -227,6 +232,7 @@ export default function IMSwingTradingView() {
   }, [autoTrades]);
 
   const [strategyFilter, setStrategyFilter] = useState<InstitutionalStrategyCode>("ALL_STRATEGIES");
+  const [showAiStrategiesTab, setShowAiStrategiesTab] = useState<boolean>(false);
   const [searchFilter, setSearchFilter] = useState<string>("");
 
   const [editEntry, setEditEntry] = useState<string>("");
@@ -410,6 +416,7 @@ export default function IMSwingTradingView() {
       const currentActive = autoTradesRef.current;
       if (currentActive.length === 0 && (!autoExecuteEnabled || currentStocks.length === 0)) return;
 
+      const isMarketOpen = checkNseMarketHoursIST().isOpen;
       const syncStamp = new Date().toLocaleTimeString("en-IN", { hour12: false });
       const updatedActive: ActivePortfolioTrade[] = [];
       const newlyCompleted: ActivePortfolioTrade[] = [];
@@ -428,6 +435,22 @@ export default function IMSwingTradingView() {
         const peak = Math.max(liveLtp, trade.peakSimulatedPrice ?? entry);
         const diff = (liveLtp - entry) * qty;
         const pct = Number((((liveLtp - entry) / entry) * 100).toFixed(2));
+
+        // When NSE market is closed (e.g. Saturday, Sunday, or outside 09:15-15:30 IST),
+        // freeze active position P&L and NEVER auto-close or book profit on a closed market day.
+        if (!isMarketOpen) {
+          updatedActive.push({
+            ...trade,
+            cleanSymbol: cleanSym,
+            currentMarketPrice: liveLtp,
+            currentSimulatedPrice: liveLtp,
+            peakSimulatedPrice: peak,
+            pnlAmount: Math.round(diff),
+            pnlPercent: pct,
+            isLiveTick: false,
+          });
+          return;
+        }
 
         // Smart Reversal & News Shield + Automated Profit Locking (TSL to Cost at 70% Target Distance)
         const smartShield = evaluateActiveTradeSmartShield({
@@ -512,7 +535,7 @@ export default function IMSwingTradingView() {
         }
       });
 
-      if (autoExecuteEnabled) {
+      if (autoExecuteEnabled && isMarketOpen) {
         const todayKey = getTodayDateKey();
         currentStocks.forEach((st) => {
           const cleanSym = st.cleanSymbol.toUpperCase();
@@ -977,7 +1000,7 @@ export default function IMSwingTradingView() {
     );
   };
 
-  // AI News & Reversal Reader Background Worker Hook
+  // AI News & Reversal Reader Background Worker Hook (strictly gated by NSE market open hours)
   const {
     aiShieldReports,
     isScanningNews,
@@ -986,8 +1009,9 @@ export default function IMSwingTradingView() {
   } = useAiNewsReversalWorker({
     activeTrades: autoTrades,
     pollIntervalMs: 45_000,
-    enabled: true,
+    enabled: checkNseMarketHoursIST().isOpen,
     onAutoExitTriggered: (report) => {
+      if (!checkNseMarketHoursIST().isOpen) return;
       const exitStamp = new Date().toLocaleString("en-IN");
       setAutoTrades((prev) => {
         const targetTrade = prev.find((t) => {
@@ -1220,8 +1244,11 @@ export default function IMSwingTradingView() {
           <div className="flex items-center justify-between gap-3 flex-wrap bg-[#0d1322] p-4 rounded-2xl border border-slate-800">
             <div className="flex items-center gap-2 flex-wrap">
               <button
-                onClick={() => setStrategyFilter("ALL_STRATEGIES")}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${strategyFilter === "ALL_STRATEGIES"
+                onClick={() => {
+                  setShowAiStrategiesTab(false);
+                  setStrategyFilter("ALL_STRATEGIES");
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${!showAiStrategiesTab && strategyFilter === "ALL_STRATEGIES"
                     ? "bg-white/15 text-white border-white/40"
                     : "bg-slate-900 text-slate-400 border-slate-800"
                   }`}
@@ -1233,8 +1260,11 @@ export default function IMSwingTradingView() {
                 (key) => (
                   <button
                     key={key}
-                    onClick={() => setStrategyFilter(strategyFilter === key ? "ALL_STRATEGIES" : key)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${strategyFilter === key
+                    onClick={() => {
+                      setShowAiStrategiesTab(false);
+                      setStrategyFilter(strategyFilter === key ? "ALL_STRATEGIES" : key);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${!showAiStrategiesTab && strategyFilter === key
                         ? STRATEGY_METADATA[key].colorClass
                         : "bg-slate-900 text-slate-400 border-slate-800"
                       }`}
@@ -1243,6 +1273,17 @@ export default function IMSwingTradingView() {
                   </button>
                 )
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowAiStrategiesTab(true)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${showAiStrategiesTab
+                    ? "bg-cyan-500/20 text-cyan-300 border-cyan-500/40"
+                    : "bg-slate-900 text-slate-400 border-slate-800"
+                  }`}
+              >
+                03 AI Strategies
+              </button>
             </div>
 
             <input
@@ -1254,6 +1295,9 @@ export default function IMSwingTradingView() {
             />
           </div>
 
+          {showAiStrategiesTab ? (
+            <AIStrategies85Panel searchQuery={searchFilter} />
+          ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {displayedStocks.map((sig) => (
               <div
@@ -1333,6 +1377,8 @@ export default function IMSwingTradingView() {
               </div>
             ))}
           </div>
+          )}
+          <Strategy03ResearchSection />
         </div>
       )}
 
@@ -1549,6 +1595,8 @@ export default function IMSwingTradingView() {
               </table>
             </div>
           )}
+          <AIBreakoutActiveTradesSection />
+          <ExperimentalPaperTradesSection />
         </div>
       )}
 

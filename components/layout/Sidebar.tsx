@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
   BookOpen,
@@ -23,7 +24,10 @@ import {
   ShieldAlert,
   Layers3,
   Crosshair,
+  Bot,
+  Radar,
 } from "lucide-react";
+import { AI_SELECTED_SYMBOL_STORAGE_KEY } from "../ai/AIResearchCommandCenter";
 
 // ─── Market Mode ─────────────────────────────────────────────────────────────
 export type MarketMode = "indian" | "forex";
@@ -46,6 +50,8 @@ export type NavTabId =
   | "im-swing-trade"
   | "im-institutional-swing" // Naya 4-Strategy Institutional Swing Tab
   | "im-fo-quant-desk" // Dedicated Isolated F&O Quant Desk Tab
+  | "im-ai-breakout-scanner" // Independent AI Breakout Scanner (/ai-breakout-scanner)
+  | "im-ai-terminal" // Phase 9.6 Institutional AI Research Terminal (/ai)
   | "im-paper-trading"
   | "im-option-chain"
   | "im-strategy"
@@ -58,6 +64,7 @@ export interface NavItem {
   label: string;
   icon: React.ElementType;
   badge?: string;
+  href?: string;
 }
 
 // Forex / Global nav items
@@ -79,12 +86,85 @@ export const INDIAN_NAV_ITEMS: NavItem[] = [
   { id: "im-intraday-desk", label: "Intraday Desk", icon: Zap, badge: "ORB · VWAP" },
   { id: "im-institutional-swing", label: "Institutional Swing", icon: Crosshair, badge: "4H OB" },
   { id: "im-fo-quant-desk", label: "F&O Quant Desk", icon: Layers3, badge: "Spreads" },
+  { id: "im-ai-breakout-scanner", label: "AI Stocks", icon: Radar, badge: "AI", href: "/ai-breakout-scanner" },
+  { id: "im-paper-trading", label: "Paper Trading", icon: ShieldCheck, badge: "Desk" },
+  { id: "im-ai-terminal", label: "Institutional AI Terminal", icon: Bot, badge: "AI 9.6", href: "/ai?terminal=1" },
   { id: "im-backtest", label: "Backtest Ledger", icon: Calendar, badge: "Audit" },
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
 // Legacy export so Header.tsx can still call NAV_ITEMS.find()
 export const NAV_ITEMS: NavItem[] = [...FOREX_NAV_ITEMS, ...INDIAN_NAV_ITEMS];
+
+// All valid tab IDs per mode (used by MainLayout to validate persisted value)
+export const FOREX_TABS: NavTabId[] = [
+  "global-quant-desk",
+  "dashboard",
+  "journal",
+  "live-charts",
+  "strategies",
+  "analytics",
+  "calendar",
+  "monthly-review",
+  "settings",
+];
+
+export const INDIAN_TABS: NavTabId[] = [
+  "im-overview",
+  "im-intraday-desk",
+  "im-swing-trade",
+  "im-institutional-swing",
+  "im-fo-quant-desk",
+  "im-ai-breakout-scanner",
+  "im-ai-terminal",
+  "im-paper-trading",
+  "im-operations",
+  "im-option-chain",
+  "im-strategy",
+  "im-positions",
+  "im-backtest",
+  "settings",
+];
+
+export function buildSidebarNavigationHref(
+  item: Pick<NavItem, "id" | "href">,
+  savedSymbol?: string | null
+): string | null {
+  if (!item.href) return null;
+  const [basePath, existingQuery = ""] = item.href.split("?");
+  const params = new URLSearchParams(existingQuery);
+  if (basePath === "/ai" && !params.has("terminal")) {
+    params.set("terminal", "1");
+  }
+  const cleanSym = (savedSymbol ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/^NSE:/i, "")
+    .replace(/\.NS$/i, "")
+    .replace(/\.BO$/i, "");
+  if (cleanSym) {
+    params.set("symbol", cleanSym);
+  }
+  const queryString = params.toString();
+  return queryString ? `${basePath}?${queryString}` : basePath;
+}
+
+export function isSidebarItemActive(
+  item: Pick<NavItem, "id" | "href">,
+  activeTab: NavTabId,
+  pathname?: string | null
+): boolean {
+  if (item.href) {
+    const basePath = item.href.split("?")[0];
+    if (
+      pathname === basePath ||
+      (basePath && pathname?.startsWith(`${basePath}/`))
+    ) {
+      return true;
+    }
+  }
+  return activeTab === item.id;
+}
 
 interface SidebarProps {
   marketMode: MarketMode;
@@ -107,7 +187,35 @@ export default function Sidebar({
   collapsed,
   onToggleCollapse,
 }: SidebarProps) {
+  const router = useRouter();
+  const pathname = usePathname();
   const navItems = marketMode === "indian" ? INDIAN_NAV_ITEMS : FOREX_NAV_ITEMS;
+
+  const handleNavigateItem = (item: NavItem) => {
+    onCloseMobile();
+    // When already inside the main terminal ("/") and clicking AI Stocks,
+    // switch activeTab instantaneously inside MainLayout without waiting for
+    // a full-page Next.js route transition.
+    if (item.id === "im-ai-breakout-scanner" && (!pathname || pathname === "/")) {
+      onSelectTab(item.id);
+      return;
+    }
+    if (item.href) {
+      let savedSymbol: string | null = null;
+      if (typeof window !== "undefined") {
+        try {
+          savedSymbol = localStorage.getItem(AI_SELECTED_SYMBOL_STORAGE_KEY);
+          localStorage.setItem("tj-market-mode", "indian");
+        } catch {
+          // ignore storage errors
+        }
+      }
+      const targetUrl = buildSidebarNavigationHref(item, savedSymbol) ?? item.href;
+      router.push(targetUrl);
+      return;
+    }
+    onSelectTab(item.id);
+  };
 
   return (
     <>
@@ -258,15 +366,14 @@ export default function Sidebar({
 
           {navItems.map((item) => {
             const Icon = item.icon;
-            const isActive = activeTab === item.id;
+            const isActive = isSidebarItemActive(item, activeTab, pathname);
             return (
               <button
                 key={item.id}
                 id={`nav-${item.id}`}
-                onClick={() => {
-                  onSelectTab(item.id);
-                  onCloseMobile();
-                }}
+                data-testid={`nav-${item.id}`}
+                aria-current={isActive ? "page" : undefined}
+                onClick={() => handleNavigateItem(item)}
                 title={collapsed ? item.label : undefined}
                 className={`
                   w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-medium text-sm transition-all duration-200 group relative
@@ -310,7 +417,9 @@ export default function Sidebar({
                         ? "bg-amber-500/10 text-amber-400 border-amber-500/20"
                         : item.badge === "4-Strategy"
                           ? "bg-violet-500/10 text-violet-300 border-violet-500/30"
-                          : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                          : item.badge === "AI 9.6"
+                            ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                            : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
                       }`}
                   >
                     {item.badge}

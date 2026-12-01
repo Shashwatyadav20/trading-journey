@@ -286,19 +286,33 @@ export function DedicatedPaperTradingDeskView({
   const fetchPaperDeskSnapshot = async () => {
     setLoading(true);
     setError(null);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch("/api/paper/auto-breakout", {
         cache: "no-store",
+        signal: controller.signal,
       });
-      const json = (await res.json()) as {
+      let json: {
         ok?: boolean;
         error?: string;
         snapshot?: Phase15AutomatedPaperSnapshot;
         scannerControls?: Phase22ScannerMonitoringStatus;
-      };
-      if (!res.ok || !json.ok || !json.snapshot) {
+      } | null = null;
+      try {
+        json = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          snapshot?: Phase15AutomatedPaperSnapshot;
+          scannerControls?: Phase22ScannerMonitoringStatus;
+        };
+      } catch {
+        json = null;
+      }
+      if (!res.ok || !json?.ok || !json.snapshot) {
         throw new Error(
-          json.error ?? "Failed to load Paper Trading Desk snapshot"
+          json?.error ??
+            `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
       setSnapshot(json.snapshot);
@@ -349,12 +363,15 @@ export function DedicatedPaperTradingDeskView({
         });
       }
     } catch (err: unknown) {
-      setError(
-        err instanceof Error
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Paper Trading Desk request timed out. Click Refresh to retry."
+          : err instanceof Error
           ? err.message
-          : "Failed to load Paper Trading Desk data"
-      );
+          : "Failed to load Paper Trading Desk data";
+      setError(msg);
     } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   };

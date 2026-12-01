@@ -63,9 +63,10 @@ const strongConviction = computeInstitutionalConviction(
   false
 );
 
-assert(strongConviction.overallScore >= 75, `Strong setup achieves HIGH_CONVICTION_BUY (${strongConviction.overallScore}%)`);
-assert.strictEqual(strongConviction.grade, "HIGH_CONVICTION_BUY", "Grade is HIGH_CONVICTION_BUY");
-console.log(`  ✓ PASS: Institutional Conviction Score computed (${strongConviction.overallScore}% - ${strongConviction.grade}).`);
+assert((strongConviction.overallScore ?? 0) >= 75, `Strong setup achieves POSITIVE conclusion (${strongConviction.overallScore})`);
+assert.strictEqual(strongConviction.grade, "POSITIVE", "Grade is POSITIVE");
+assert.strictEqual(strongConviction.conclusion, "POSITIVE", "Conclusion is POSITIVE");
+console.log(`  ✓ PASS: Institutional Research Assessment computed (${strongConviction.conclusion} - ${strongConviction.confidenceClassification}).`);
 
 // 3. Zero-Mock Null Safety: When fundamentals are null (feed unavailable), answer states N/A instead of faking numbers
 const partialReport: CompanyResearchReport = {
@@ -186,3 +187,4 @@ console.log("  ✓ PASS: Zero-Mock null safety verified in grounded AI Q&A.");
 console.log("\n================================================================================");
 console.log("ALL TESTS PASSED! AI Research & Company Intelligence Engine verified.");
 console.log("================================================================================");
+

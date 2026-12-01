@@ -25,12 +25,26 @@ import type {
 } from "@/lib/ai/companyResearchEngine";
 
 export const AI_RESEARCH_OPEN_EVENT = "open-ai-research";
+export const AI_SELECTED_SYMBOL_STORAGE_KEY = "tj-ai-selected-symbol";
 
 export function openAIResearchPanel(symbol?: string) {
   if (typeof window === "undefined") return;
+  const cleanSym = (symbol || "RELIANCE")
+    .trim()
+    .toUpperCase()
+    .replace(/^NSE:/i, "")
+    .replace(/\.NS$/i, "")
+    .replace(/\.BO$/i, "");
+  if (cleanSym) {
+    try {
+      localStorage.setItem(AI_SELECTED_SYMBOL_STORAGE_KEY, cleanSym);
+    } catch {
+      // ignore storage errors
+    }
+  }
   window.dispatchEvent(
     new CustomEvent(AI_RESEARCH_OPEN_EVENT, {
-      detail: { symbol: symbol || "RELIANCE" },
+      detail: { symbol: cleanSym || "RELIANCE" },
     })
   );
 }
@@ -74,6 +88,10 @@ export default function AIResearchCommandCenter() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
+  const [briefSummary, setBriefSummary] = useState<{
+    conclusion: string;
+    confidence: string;
+  } | null>(null);
 
   const fetchResearch = useCallback(async (targetSym: string, force = false) => {
     const clean = targetSym
@@ -86,6 +104,11 @@ export default function AIResearchCommandCenter() {
 
     setSymbol(clean);
     setSearchInput(clean);
+    try {
+      localStorage.setItem(AI_SELECTED_SYMBOL_STORAGE_KEY, clean);
+    } catch {
+      // ignore storage errors
+    }
     setLoading(true);
     setError(null);
 
@@ -101,6 +124,45 @@ export default function AIResearchCommandCenter() {
       const nextReport: CompanyResearchReport = data.report;
       setReport(nextReport);
 
+      // Prefer Phase 9.4 InstitutionalResearchBrief conclusion & qualitative confidence when available
+      let phase94Brief: { conclusion: string; confidence: string } | null = null;
+      try {
+        const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+        if (token) {
+          const termRes = await fetch(
+            `/api/ai/terminal/company?symbol=${encodeURIComponent(clean)}`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: "no-store",
+            }
+          );
+          if (termRes.ok) {
+            const termJson = await termRes.json();
+            const brief = termJson?.data?.researchBrief;
+            if (brief?.finalConclusion) {
+              phase94Brief = {
+                conclusion: String(brief.finalConclusion),
+                confidence: String(brief.confidenceClassification ?? "INSUFFICIENT"),
+              };
+            }
+          }
+        }
+      } catch {
+        // Fallback to deterministic report conclusion
+      }
+      setBriefSummary(phase94Brief);
+
+      const resolvedConclusion =
+        phase94Brief?.conclusion ??
+        (nextReport.dataTelemetry.feedStatus === "LIVE DATA"
+          ? nextReport.conviction.conclusion ?? "INSUFFICIENT_EVIDENCE"
+          : "INSUFFICIENT_EVIDENCE");
+      const resolvedConfidence =
+        phase94Brief?.confidence ??
+        (nextReport.dataTelemetry.feedStatus === "LIVE DATA"
+          ? nextReport.conviction.confidenceClassification ?? "INSUFFICIENT"
+          : "INSUFFICIENT");
+
       const fmtVal = (v: number | null, sfx = "") =>
         v !== null ? `${v}${sfx}` : "N/A";
       setChatMessages([
@@ -110,7 +172,7 @@ export default function AIResearchCommandCenter() {
           timestamp: nextReport.fetchedAtIST,
           text:
             `Live Research Brief loaded for ${nextReport.cleanSymbol} (${nextReport.companyName}).\n` +
-            `• Institutional Conviction: ${nextReport.conviction.overallScore}% (${nextReport.conviction.grade.replace(/_/g, " ")})\n` +
+            `• Research Conclusion: ${resolvedConclusion} (Confidence: ${resolvedConfidence})\n` +
             `• Live LTP: ${nextReport.technicals.ltp !== null ? `₹${nextReport.technicals.ltp.toLocaleString("en-IN")}` : "N/A"} · VWAP: ${nextReport.technicals.vwapAlignment} · 4H OB: ${nextReport.technicals.orderBlock4H.direction}\n` +
             `• P/E: ${fmtVal(nextReport.fundamentals.trailingPE, "x")} · ROE: ${fmtVal(nextReport.fundamentals.roePct, "%")} · D/E: ${fmtVal(nextReport.fundamentals.debtToEquity, "x")} · FII/Inst: ${fmtVal(nextReport.institutionalHoldings.institutionsPercentHeld, "%")}`,
         },
@@ -196,12 +258,54 @@ export default function AIResearchCommandCenter() {
     return report.newsAndMacro.filter((n) => n.category === macroFilter);
   }, [report, macroFilter]);
 
+  const activeResearchConclusion = useMemo(() => {
+    if (briefSummary?.conclusion) return briefSummary.conclusion;
+    if (!report) return "INSUFFICIENT_EVIDENCE";
+    if (report.dataTelemetry.feedStatus !== "LIVE DATA") return "INSUFFICIENT_EVIDENCE";
+    return report.conviction.conclusion ?? "INSUFFICIENT_EVIDENCE";
+  }, [briefSummary, report]);
+
+  const activeConfidenceClassification = useMemo(() => {
+    if (briefSummary?.confidence) return briefSummary.confidence;
+    if (!report) return "INSUFFICIENT";
+    if (report.dataTelemetry.feedStatus !== "LIVE DATA") return "INSUFFICIENT";
+    return report.conviction.confidenceClassification ?? "INSUFFICIENT";
+  }, [briefSummary, report]);
+
   const convictionColor = useMemo(() => {
-    const score = report?.conviction.overallScore ?? 50;
-    if (score >= 75) return "text-emerald-400 border-emerald-500/40 bg-emerald-500/10";
-    if (score >= 60) return "text-cyan-300 border-cyan-500/40 bg-cyan-500/10";
-    if (score >= 42) return "text-amber-300 border-amber-500/40 bg-amber-500/10";
-    return "text-rose-400 border-rose-500/40 bg-rose-500/10";
+    if (activeResearchConclusion === "POSITIVE") {
+      return "text-emerald-400 border-emerald-500/40 bg-emerald-500/10";
+    }
+    if (activeResearchConclusion === "CAUTIOUSLY_POSITIVE") {
+      return "text-cyan-300 border-cyan-500/40 bg-cyan-500/10";
+    }
+    if (activeResearchConclusion === "NEUTRAL") {
+      return "text-amber-300 border-amber-500/40 bg-amber-500/10";
+    }
+    if (
+      activeResearchConclusion === "CAUTIOUSLY_NEGATIVE" ||
+      activeResearchConclusion === "NEGATIVE"
+    ) {
+      return "text-rose-400 border-rose-500/40 bg-rose-500/10";
+    }
+    return "text-slate-300 border-slate-600/50 bg-slate-800/40";
+  }, [activeResearchConclusion]);
+
+  const feedStatusBadge = useMemo(() => {
+    const status = report?.dataTelemetry?.feedStatus;
+    if (status === "LIVE DATA") {
+      return { text: "ZERO MOCK · LIVE DATA", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
+    }
+    if (status === "PARTIAL LIVE DATA") {
+      return { text: "PARTIAL LIVE DATA", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
+    }
+    if (status === "CACHED DATA") {
+      return { text: "CACHED DATA", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" };
+    }
+    if (status === "UNAVAILABLE") {
+      return { text: "UNAVAILABLE", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" };
+    }
+    return { text: "ZERO MOCK", cls: "bg-slate-800 text-slate-300 border-slate-700" };
   }, [report]);
 
   const fmtMetric = (val: number | null | undefined, suffix = "", prefix = "") =>
@@ -219,7 +323,7 @@ export default function AIResearchCommandCenter() {
         <span>AI Research Copilot</span>
         {report && (
           <span className="px-1.5 py-0.5 rounded-full bg-black/40 text-[10px] text-cyan-200">
-            {report.cleanSymbol} · {report.conviction.overallScore}%
+            {report.cleanSymbol} · {activeResearchConclusion}
           </span>
         )}
       </button>
@@ -239,8 +343,8 @@ export default function AIResearchCommandCenter() {
                     <h2 className="text-sm sm:text-base font-black text-white tracking-tight">
                       AI RESEARCH &amp; COMPANY INTELLIGENCE
                     </h2>
-                    <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      ZERO MOCK · LIVE FEED
+                    <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${feedStatusBadge.cls}`}>
+                      {feedStatusBadge.text}
                     </span>
                   </div>
                   <p className="text-[10px] text-slate-400">
@@ -365,35 +469,53 @@ export default function AIResearchCommandCenter() {
 
                       <div className={`px-3.5 py-2 rounded-xl border text-right ${convictionColor}`}>
                         <div className="text-[9px] uppercase tracking-wider opacity-80">
-                          Institutional Conviction
+                          Research Conclusion
                         </div>
-                        <div className="text-2xl font-black leading-tight">
-                          {report.conviction.overallScore}%
+                        <div className="text-sm sm:text-base font-black leading-tight mt-0.5">
+                          {activeResearchConclusion}
                         </div>
-                        <div className="text-[10px] font-bold">
-                          {report.conviction.grade.replace(/_/g, " ")}
+                        <div className="text-[10px] font-bold mt-0.5 opacity-90">
+                          Confidence: {activeConfidenceClassification}
                         </div>
                       </div>
                     </div>
 
-                    {/* 4-Pillar Score Bars */}
+                    {/* 4-Pillar Evidence Coverage Strip */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80">
                       {[
-                        { label: "Fundamentals", val: report.conviction.fundamentalScore },
-                        { label: "FII / Inst.", val: report.conviction.institutionalScore },
-                        { label: "4H OB + VWAP", val: report.conviction.technical4HObVwapScore },
-                        { label: "News & Macro", val: report.conviction.sentimentMacroScore },
+                        {
+                          label: "Fundamentals",
+                          status:
+                            report.conviction.fundamentalScore !== null
+                              ? "COLLECTED"
+                              : "INSUFFICIENT",
+                        },
+                        {
+                          label: "FII / Inst.",
+                          status:
+                            report.conviction.institutionalScore !== null
+                              ? "COLLECTED"
+                              : "INSUFFICIENT",
+                        },
+                        {
+                          label: "4H OB + VWAP",
+                          status:
+                            report.conviction.technical4HObVwapScore !== null
+                              ? "COLLECTED"
+                              : "INSUFFICIENT",
+                        },
+                        {
+                          label: "News & Macro",
+                          status:
+                            report.newsAndMacro.length > 0
+                              ? "COLLECTED"
+                              : "INSUFFICIENT",
+                        },
                       ].map((p) => (
                         <div key={p.label} className="p-2 rounded-lg bg-[#070b14]/80 border border-slate-800/80">
                           <div className="text-[9px] text-slate-400">{p.label}</div>
-                          <div className="text-xs font-bold text-white mt-0.5">
-                            {p.val !== null ? `${p.val}%` : "N/A"}
-                          </div>
-                          <div className="w-full h-1 bg-slate-800 rounded-full mt-1 overflow-hidden">
-                            <div
-                              className="h-full bg-cyan-400 rounded-full"
-                              style={{ width: `${p.val ?? 0}%` }}
-                            />
+                          <div className="text-[10px] font-bold text-white mt-0.5">
+                            {p.status}
                           </div>
                         </div>
                       ))}
@@ -646,3 +768,4 @@ export default function AIResearchCommandCenter() {
     </>
   );
 }
+

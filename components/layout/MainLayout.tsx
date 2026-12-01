@@ -1,7 +1,12 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import Sidebar, { NavTabId, MarketMode } from "./Sidebar";
+import Sidebar, {
+  NavTabId,
+  MarketMode,
+  FOREX_TABS,
+  INDIAN_TABS,
+} from "./Sidebar";
 import Header from "./Header";
 
 // ── Forex / Global views ──────────────────────────────────────────────────────
@@ -27,6 +32,7 @@ import IMPostPhase40OperationsDashboard from "../indian-market/IMPostPhase40Oper
 import IMSwingTradingView from "../indian-market/IMSwingTradingView"; // Legacy / Standard Swing
 import FOQuantDeskView from "../indian-market/fo/FOQuantDeskView"; // Dedicated Isolated F&O Quant Desk
 import IntradayDeskView from "../indian-market/intraday/IntradayDeskView"; // Dedicated Isolated Intraday Desk
+import { AIBreakoutScannerView } from "../ai/breakout-scanner/AIBreakoutScannerView";
 import AIResearchCommandCenter from "../ai/AIResearchCommandCenter";
 
 // ── Providers ─────────────────────────────────────────────────────────────────
@@ -45,13 +51,104 @@ const ACTIVE_TAB_KEY = "tj-active-tab";
 // ─── Helper: safely load persisted value from localStorage ───────────────────
 function loadPersisted<T extends string>(key: string, fallback: T, allowed: T[]): T {
   if (typeof window === "undefined") return fallback;
-  const saved = localStorage.getItem(key) as T | null;
-  return saved && allowed.includes(saved) ? saved : fallback;
+  try {
+    const saved = localStorage.getItem(key) as T | null;
+    return saved && allowed.includes(saved) ? saved : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
-// ─── All valid tab IDs per mode (used to validate persisted value) ────────────
-const FOREX_TABS: NavTabId[] = ["global-quant-desk", "dashboard", "journal", "live-charts", "strategies", "analytics", "calendar", "monthly-review", "settings"];
-const INDIAN_TABS: NavTabId[] = ["im-overview", "im-intraday-desk", "im-swing-trade", "im-institutional-swing", "im-fo-quant-desk", "im-paper-trading", "im-operations", "im-option-chain", "im-strategy", "im-positions", "im-backtest", "settings"];
+export function resolveValidActiveTab(
+  marketMode: MarketMode,
+  tab: NavTabId
+): NavTabId {
+  const allowed = marketMode === "indian" ? INDIAN_TABS : FOREX_TABS;
+  if (allowed.includes(tab)) {
+    return tab;
+  }
+  return marketMode === "indian" ? "im-overview" : "dashboard";
+}
+
+interface MainContentErrorBoundaryProps {
+  tabId: NavTabId;
+  onResetToDashboard: () => void;
+  children: React.ReactNode;
+}
+
+interface MainContentErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string | null;
+}
+
+class MainContentErrorBoundary extends React.Component<
+  MainContentErrorBoundaryProps,
+  MainContentErrorBoundaryState
+> {
+  constructor(props: MainContentErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMessage: null };
+  }
+
+  static getDerivedStateFromError(error: Error): MainContentErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error?.message || "Unexpected rendering error in this view.",
+    };
+  }
+
+  componentDidUpdate(prevProps: MainContentErrorBoundaryProps) {
+    if (prevProps.tabId !== this.props.tabId && this.state.hasError) {
+      this.setState({ hasError: false, errorMessage: null });
+    }
+  }
+
+  componentDidCatch(error: Error) {
+    console.error(`[MainLayout] View render error on tab "${this.props.tabId}":`, error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          data-testid="main-content-error-fallback"
+          className="p-6 rounded-2xl bg-[#0d1322] border border-rose-500/40 text-slate-100 space-y-4 max-w-2xl mx-auto my-6 shadow-xl"
+        >
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-rose-300 font-mono">
+              Unable to render this page
+            </h2>
+            <p className="text-xs text-slate-300 font-mono">
+              {this.state.errorMessage || "An unexpected client error occurred."}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, errorMessage: null })}
+              className="px-3.5 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-mono font-bold cursor-pointer"
+            >
+              Retry Page
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, errorMessage: null });
+                this.props.onResetToDashboard();
+              }}
+              className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono font-semibold cursor-pointer"
+            >
+              Return to Dashboard
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export { FOREX_TABS, INDIAN_TABS };
 
 function MainContent() {
   const { user, loading, approved, approvalLoading } = useAuth();
@@ -72,14 +169,36 @@ function MainContent() {
   const [mobileOpen, setMobileOpen] = useState<boolean>(false);
   const [collapsed, setCollapsed] = useState<boolean>(false);
 
+  const resolvedActiveTab = resolveValidActiveTab(marketMode, activeTab);
+
   // Persist selections whenever they change
   useEffect(() => {
-    localStorage.setItem(MARKET_MODE_KEY, marketMode);
+    try {
+      localStorage.setItem(MARKET_MODE_KEY, marketMode);
+    } catch {
+      // ignore storage errors
+    }
   }, [marketMode]);
 
   useEffect(() => {
-    localStorage.setItem(ACTIVE_TAB_KEY, activeTab);
-  }, [activeTab]);
+    try {
+      localStorage.setItem(ACTIVE_TAB_KEY, resolvedActiveTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [resolvedActiveTab]);
+
+  // Keep activeTab synchronized if marketMode changes externally or from storage
+  useEffect(() => {
+    if (activeTab !== resolvedActiveTab) {
+      setActiveTab(resolvedActiveTab);
+    }
+  }, [activeTab, resolvedActiveTab]);
+
+  const handleSelectMarketMode = (mode: MarketMode) => {
+    setMarketMode(mode);
+    setActiveTab((prev) => resolveValidActiveTab(mode, prev));
+  };
 
   // ── Auth guards ────────────────────────────────────────────────────────────
 
@@ -123,7 +242,69 @@ function MainContent() {
     return <PendingApprovalScreen />;
   }
 
-  const show = (tab: NavTabId) => ({ style: { display: activeTab === tab ? undefined : "none" } as React.CSSProperties });
+  const renderActiveView = (): React.ReactNode => {
+    switch (resolvedActiveTab) {
+      // ── Forex / Global views ────────────────────
+      case "global-quant-desk":
+        return <GlobalQuantDeskView />;
+      case "dashboard":
+        return <DashboardView />;
+      case "journal":
+        return <JournalView />;
+      case "live-charts":
+        return <LiveChartsView />;
+      case "strategies":
+        return <StrategiesView />;
+      case "analytics":
+        return <AnalyticsView />;
+      case "calendar":
+        return <CalendarView />;
+      case "monthly-review":
+        return <MonthlyReviewView />;
+
+      // ── Indian Market views ─────────────────────
+      case "im-overview":
+      case "im-ai-terminal":
+        return <IMOverviewView onSelectTab={setActiveTab} />;
+      case "im-intraday-desk":
+        return <IntradayDeskView />;
+      case "im-institutional-swing":
+      case "im-swing-trade":
+        return <IMSwingTradingView />;
+      case "im-fo-quant-desk":
+        return <FOQuantDeskView />;
+      case "im-ai-breakout-scanner":
+        return (
+          <div data-testid="main-layout-ai-stocks-view">
+            <AIBreakoutScannerView />
+          </div>
+        );
+      case "im-paper-trading":
+        return <IMPaperTradingView />;
+      case "im-operations":
+        return <IMPostPhase40OperationsDashboard />;
+      case "im-option-chain":
+        return <IMOptionChain />;
+      case "im-strategy":
+        return <IMStrategy />;
+      case "im-positions":
+        return <IMPositions />;
+      case "im-backtest":
+        return <BacktestLedgerView onSelectTab={setActiveTab} />;
+
+      // ── Shared across both modes ────────────────
+      case "settings":
+        return <SettingsView />;
+
+      // ── Safe fallback: main panel can never render blank ──
+      default:
+        return marketMode === "indian" ? (
+          <IMOverviewView onSelectTab={setActiveTab} />
+        ) : (
+          <DashboardView />
+        );
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col font-sans selection:bg-cyan-500/30 selection:text-cyan-200">
@@ -133,8 +314,8 @@ function MainContent() {
       {/* Sidebar Component */}
       <Sidebar
         marketMode={marketMode}
-        onSelectMarketMode={(mode) => setMarketMode(mode)}
-        activeTab={activeTab}
+        onSelectMarketMode={handleSelectMarketMode}
+        activeTab={resolvedActiveTab}
         onSelectTab={setActiveTab}
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
@@ -145,47 +326,32 @@ function MainContent() {
       {/* Main Content Area Wrapper */}
       <div
         className={`
-          flex-1 flex flex-col transition-all duration-300 ease-in-out
+          flex-1 flex flex-col min-w-0 transition-all duration-300 ease-in-out
           ${collapsed ? "lg:pl-20" : "lg:pl-64"}
         `}
       >
         {/* Header Top Bar Component */}
         <Header
           marketMode={marketMode}
-          activeTab={activeTab}
+          activeTab={resolvedActiveTab}
           onOpenMobileMenu={() => setMobileOpen(true)}
           collapsed={collapsed}
         />
 
-        {/* ── Main Content Views (persistently mounted) ── */}
-        <main className="flex-1 p-4 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6">
-
-          {/* ── Forex / Global views ──────────────────── */}
-          <div {...show("global-quant-desk")}><GlobalQuantDeskView /></div>
-          <div {...show("dashboard")}><DashboardView /></div>
-          <div {...show("journal")}><JournalView /></div>
-          <div {...show("live-charts")}><LiveChartsView /></div>
-          <div {...show("strategies")}><StrategiesView /></div>
-          <div {...show("analytics")}><AnalyticsView /></div>
-          <div {...show("calendar")}><CalendarView /></div>
-          <div {...show("monthly-review")}><MonthlyReviewView /></div>
-
-          {/* ── Indian Market views ───────────────────── */}
-          <div {...show("im-overview")}><IMOverviewView onSelectTab={setActiveTab} /></div>
-          <div {...show("im-intraday-desk")}><IntradayDeskView /></div>
-          <div {...show("im-institutional-swing")}><IMSwingTradingView /></div>
-          <div {...show("im-fo-quant-desk")}><FOQuantDeskView /></div>
-          <div {...show("im-swing-trade")}><IMSwingTradingView /></div>
-          <div {...show("im-paper-trading")}><IMPaperTradingView /></div>
-          <div {...show("im-operations")}><IMPostPhase40OperationsDashboard /></div>
-          <div {...show("im-option-chain")}><IMOptionChain /></div>
-          <div {...show("im-strategy")}><IMStrategy /></div>
-          <div {...show("im-positions")}><IMPositions /></div>
-          <div {...show("im-backtest")}><BacktestLedgerView onSelectTab={setActiveTab} /></div>
-
-          {/* Settings is shared across both modes */}
-          <div {...show("settings")}><SettingsView /></div>
-
+        {/* ── Main Content Views (active-tab isolated rendering + error boundary) ── */}
+        <main
+          data-testid="main-content-panel"
+          data-active-tab={resolvedActiveTab}
+          className="flex-1 min-w-0 p-4 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6"
+        >
+          <MainContentErrorBoundary
+            tabId={resolvedActiveTab}
+            onResetToDashboard={() =>
+              setActiveTab(marketMode === "indian" ? "im-overview" : "dashboard")
+            }
+          >
+            {renderActiveView()}
+          </MainContentErrorBoundary>
         </main>
 
         {/* Global AI Research & Company Intelligence Copilot Drawer */}
@@ -204,7 +370,7 @@ function MainContent() {
               {marketMode === "indian" ? "🇮🇳 Indian Market" : "🌐 Forex / Global"}
             </span>
             {" "}·{" "}
-            Tab: <span className="text-cyan-400 capitalize">{activeTab.replace("im-", "").replace(/-/g, " ")}</span>
+            Tab: <span className="text-cyan-400 capitalize">{resolvedActiveTab.replace("im-", "").replace(/-/g, " ")}</span>
           </div>
         </footer>
       </div>
