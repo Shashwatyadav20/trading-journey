@@ -7,7 +7,7 @@ export const env = {
   NODE_ENV: process.env.NODE_ENV || 'development',
   FRONTEND_URL: process.env.FRONTEND_URL || 'http://localhost:3000',
   // Supabase — server-side ONLY. Never expose to frontend.
-  SUPABASE_URL: process.env.SUPABASE_URL || '',
+  SUPABASE_URL: process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '',
   SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
   // Daily Stock Scanner Scheduler
   SCANNER_CRON_SECRET: process.env.SCANNER_CRON_SECRET || '',
