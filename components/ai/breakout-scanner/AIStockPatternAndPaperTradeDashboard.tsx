@@ -497,7 +497,31 @@ export function AIStockPatternAndPaperTradeDashboard({
     });
   }, [snapshot.breakoutWatchlist, watchlistSortBy, watchlistStatusFilter]);
 
-  const { controls, overviewCounts, paperPnlSummary } = snapshot;
+  const { controls, overviewCounts, paperPnlSummary, universeTelemetry } = snapshot;
+
+  const actualUniverseSize =
+    universeTelemetry?.totalUniverseSize ?? snapshot.totalEvaluatedUniverseCount;
+  const actualEvaluatedCount =
+    universeTelemetry?.totalSymbolsEvaluated ??
+    snapshot.totalEvaluatedUniverseCount;
+  const actualScanPct =
+    universeTelemetry && Number.isFinite(universeTelemetry.scanCompletionPct)
+      ? universeTelemetry.scanCompletionPct
+      : actualUniverseSize > 0
+      ? Math.min(
+          100,
+          Math.round((actualEvaluatedCount / actualUniverseSize) * 1000) / 10
+        )
+      : 0;
+  const isUniverseUnavailable =
+    !loading &&
+    (actualEvaluatedCount === 0 ||
+      universeTelemetry?.dataStatus === "UNAVAILABLE");
+  const isUniverseStale =
+    !loading &&
+    actualEvaluatedCount > 0 &&
+    (universeTelemetry?.dataStatus === "STALE" ||
+      (universeTelemetry?.validMarketDataCount ?? 0) === 0);
 
   return (
     <section
@@ -512,12 +536,24 @@ export function AIStockPatternAndPaperTradeDashboard({
             <h2 className="text-sm font-bold text-slate-100 uppercase tracking-wider">
               Phase 21 — All AI Stocks Consolidation Auto Detection &amp; Complete Paper Trade Lifecycle
             </h2>
-            <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-              ALL {snapshot.totalEvaluatedUniverseCount} STOCKS SCANNED · PAPER ONLY
+            <span
+              className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                actualEvaluatedCount > 0
+                  ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                  : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+              }`}
+              data-testid="phase23-universe-scanned-badge"
+            >
+              ALL {actualEvaluatedCount} STOCKS SCANNED ({actualScanPct.toFixed(1)}% of {actualUniverseSize}) · PAPER ONLY
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Continuously scans all {snapshot.totalEvaluatedUniverseCount} AI Stock universe symbols for stock-specific consolidation patterns, confirmed breakouts, mandatory SL &amp; TP (2R), and automatic position monitoring through the existing Phase 13/14/15 Paper Trading &amp; Risk Engine.
+            Continuously scans {actualUniverseSize > 0 ? actualUniverseSize : "available"} AI Stock universe symbols for stock-specific consolidation patterns, confirmed breakouts, mandatory SL &amp; TP (2R), and automatic position monitoring through the existing Phase 13/14/15 Paper Trading &amp; Risk Engine.
+            {universeTelemetry?.lastSuccessfulScanAtIso && (
+              <span className="ml-2 text-slate-300 font-mono">
+                Last Scan: {universeTelemetry.lastSuccessfulScanAtIso.slice(0, 19).replace("T", " ")} UTC
+              </span>
+            )}
           </p>
         </div>
 
@@ -639,8 +675,48 @@ export function AIStockPatternAndPaperTradeDashboard({
       </div>
 
       {error && (
-        <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-mono">
-          {error}
+        <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-mono flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void loadSnapshot()}
+            className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 shrink-0 cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {isUniverseUnavailable && (
+        <div
+          className="p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-mono flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          data-testid="phase23-universe-unavailable-banner"
+        >
+          <div className="space-y-1">
+            <div className="font-bold text-rose-100">
+              STOCK UNIVERSE DATA UNAVAILABLE ({actualScanPct.toFixed(1)}% Scanned)
+            </div>
+            <div className="text-[11px] text-rose-200/90">
+              {universeTelemetry?.lastError ||
+                "No persisted AI Stock universe OHLCV dataset is currently available on the backend. Refresh to recover from Supabase or NSE universe."}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSnapshot()}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-100 font-bold shrink-0 cursor-pointer"
+          >
+            Retry Universe Load
+          </button>
+        </div>
+      )}
+
+      {isUniverseStale && (
+        <div
+          className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs font-mono"
+          data-testid="phase23-universe-stale-banner"
+        >
+          STALE MARKET DATA: {universeTelemetry?.staleDataCount ?? 0} symbol(s) have stale candles (&gt;48h old). Last-known-good snapshots are shown for inspection; stale data is blocked from new breakout/paper trade entries.
         </div>
       )}
 
@@ -656,8 +732,15 @@ export function AIStockPatternAndPaperTradeDashboard({
           <div className="text-lg font-mono font-bold text-slate-100 mt-1">
             {overviewCounts.aiSelectedStocksCount}
           </div>
-          <div className="text-[10px] font-mono text-cyan-400">
-            100% Universe Scanned
+          <div
+            className={`text-[10px] font-mono ${
+              actualEvaluatedCount > 0 ? "text-cyan-400" : "text-rose-400"
+            }`}
+            data-testid="phase23-universe-coverage-pct"
+          >
+            {actualEvaluatedCount > 0
+              ? `${actualScanPct.toFixed(1)}% Universe Scanned (${universeTelemetry?.validMarketDataCount ?? actualEvaluatedCount} Valid)`
+              : "0.0% Universe Scanned (Unavailable)"}
           </div>
         </div>
 

@@ -62,7 +62,13 @@ import {
   type Phase21CanonicalExitReason,
   type Phase21ConsolidationLifecycleState,
   type Phase21PaperPnlSummary,
+  type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
+import {
+  AIUniverseProductionService,
+  aiUniverseProductionService,
+  type PersistedUniverseStockRow,
+} from "./AIUniverseProductionService";
 
 function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
@@ -1526,6 +1532,11 @@ export class AIStockPatternAndPaperTradeEngine {
     string,
     Phase20EvaluatedStockPatternRecord
   >();
+  private readonly persistedRowsBySymbol = new Map<
+    string,
+    PersistedUniverseStockRow
+  >();
+  private universeTelemetry: Phase23UniverseTelemetry | null = null;
   private readonly autoTradeRowsBySignalId = new Map<
     string,
     Phase20AutoTradeVisibilityRow
@@ -1588,6 +1599,261 @@ export class AIStockPatternAndPaperTradeEngine {
       this.hasAttemptedLazyPreload = true;
       this.loadPersistedAIUniverseStocks();
     }
+  }
+
+  public getPersistedRowsBySymbol(): Map<string, PersistedUniverseStockRow> {
+    return this.persistedRowsBySymbol;
+  }
+
+  public evaluatePersistedUniverseRows(
+    rows: PersistedUniverseStockRow[],
+    telemetry?: Phase23UniverseTelemetry | null,
+    referenceNowIso?: string
+  ): number {
+    this.invalidateSnapshotCache();
+    this.isPreloadingBulk = true;
+    let count = 0;
+    try {
+      for (const row of rows) {
+        const sym = row.symbol.trim().toUpperCase();
+        if (!sym) continue;
+        this.persistedRowsBySymbol.set(sym, row);
+        const evalNowIso =
+          referenceNowIso ??
+          (row.dataFreshness === "FRESH" && row.dataTimestampIso
+            ? new Date(Date.parse(row.dataTimestampIso)).toISOString()
+            : new Date().toISOString());
+
+        this.evaluateStockAndOptionallyTriggerPaperTrade(
+          {
+            symbol: sym,
+            companyName: row.companyName || sym,
+            exchange: row.exchange || "NSE",
+            sector: row.sector ?? null,
+            currentPrice:
+              row.currentPrice ??
+              row.candles[row.candles.length - 1]?.close ??
+              null,
+            dataTimestampIso: row.dataTimestampIso,
+            dataFreshness: row.dataFreshness,
+            aiStockScore: row.priorityScore,
+            aiConvictionScore: row.aiConvictionScore,
+            breakoutSetupScore: row.priorityScore,
+            fundamentalResearchScore: null,
+            candles: row.candles,
+          },
+          evalNowIso
+        );
+        count += 1;
+      }
+    } finally {
+      this.isPreloadingBulk = false;
+    }
+    if (telemetry) {
+      this.universeTelemetry = telemetry;
+    }
+    return count;
+  }
+
+  /**
+   * Phase 23.1 — Production Universe Hydration
+   * Priority:
+   * 1. Already-loaded in-memory universe (unless `forceReload === true`)
+   * 2. Supabase persisted `ai_universe_stock_snapshots` (survives restarts across Render & Vercel)
+   * 3. Local persisted `ai_universe_live_scan_results.json` (and seeds Supabase if configured)
+   * 4. Live controlled batch fetch from `market_universe_equities` / NSE EQUITY_L.csv
+   * Preserves last-known-good data on partial/full failures; never manufactures signals.
+   */
+  public async hydrateFromProductionSourcesAsync(options?: {
+    forceReload?: boolean;
+    referenceNowMs?: number;
+    productionService?: AIUniverseProductionService;
+    allowLiveBatchFallback?: boolean;
+    allowLocalFileFallback?: boolean;
+  }): Promise<Phase23UniverseTelemetry> {
+    const svc = options?.productionService ?? aiUniverseProductionService;
+    const refMs = options?.referenceNowMs ?? Date.now();
+    this.hasAttemptedLazyPreload = true;
+
+    if (this.evaluatedBySymbol.size > 0 && !options?.forceReload) {
+      return this.buildCurrentUniverseTelemetry();
+    }
+
+    // 1. Try Supabase persisted universe snapshots first
+    const sbResult = await svc.loadFromSupabase(refMs);
+    if (sbResult.rows.length > 0) {
+      this.evaluatePersistedUniverseRows(sbResult.rows, sbResult.metadata);
+      return this.buildCurrentUniverseTelemetry();
+    }
+
+    // 2. Try local persisted universe file (dev / initial seeding)
+    const localRows =
+      options?.allowLocalFileFallback === false
+        ? []
+        : svc.loadFromLocalPersistedFile(refMs);
+    if (localRows.length > 0) {
+      const validCount = localRows.filter(
+        (r) => r.dataFreshness === "FRESH"
+      ).length;
+      const staleCount = localRows.filter(
+        (r) => r.dataFreshness === "STALE"
+      ).length;
+      const missingCount = localRows.filter(
+        (r) => r.dataFreshness === "DATA_INVALID"
+      ).length;
+      const localTelemetry: Phase23UniverseTelemetry = {
+        totalUniverseSize: localRows.length,
+        totalSymbolsFetched: localRows.length,
+        totalSymbolsEvaluated: localRows.length,
+        validMarketDataCount: validCount,
+        missingDataCount: missingCount,
+        staleDataCount: staleCount,
+        failedSymbolCount: 0,
+        scanCompletionPct: 100,
+        dataStatus: validCount === 0 && staleCount > 0 ? "STALE" : "READY",
+        dataSource: "LOCAL_PERSISTED_UNIVERSE_FILE",
+        lastSuccessfulScanAtIso: new Date(refMs).toISOString(),
+        lastSuccessfulUniverseUpdateAtIso: new Date(refMs).toISOString(),
+        lastError: sbResult.error,
+      };
+      this.evaluatePersistedUniverseRows(localRows, localTelemetry);
+      // Seed Supabase in background if configured so future restarts & Vercel recover from DB
+      void svc.persistRowsToSupabase({
+        rows: localRows,
+        telemetry: localTelemetry,
+      });
+      return this.buildCurrentUniverseTelemetry();
+    }
+
+    // 3. Fallback: attempt live batch recovery from market_universe_equities / NSE CSV
+    if (options?.allowLiveBatchFallback !== false) {
+      const batchRes = await svc.refreshUniverseBatch({
+        existingRowsBySymbol: this.persistedRowsBySymbol,
+        batchSize: 40,
+        nowMs: refMs,
+      });
+      if (batchRes.updatedRows.length > 0) {
+        this.evaluatePersistedUniverseRows(
+          batchRes.updatedRows,
+          batchRes.telemetry
+        );
+        return this.buildCurrentUniverseTelemetry();
+      }
+      this.universeTelemetry = {
+        ...batchRes.telemetry,
+        lastError:
+          batchRes.telemetry.lastError ||
+          sbResult.error ||
+          "STOCK UNIVERSE DATA UNAVAILABLE: No persisted Supabase or local universe dataset found.",
+      };
+      return this.universeTelemetry;
+    }
+
+    const unavailableTelemetry: Phase23UniverseTelemetry = {
+      totalUniverseSize: 0,
+      totalSymbolsFetched: 0,
+      totalSymbolsEvaluated: this.evaluatedBySymbol.size,
+      validMarketDataCount: 0,
+      missingDataCount: 0,
+      staleDataCount: 0,
+      failedSymbolCount: 0,
+      scanCompletionPct: 0,
+      dataStatus: this.evaluatedBySymbol.size > 0 ? "STALE" : "UNAVAILABLE",
+      dataSource: "NONE",
+      lastSuccessfulScanAtIso: null,
+      lastSuccessfulUniverseUpdateAtIso: null,
+      lastError:
+        sbResult.error ||
+        "STOCK UNIVERSE DATA UNAVAILABLE: Persisted universe dataset is missing.",
+    };
+    this.universeTelemetry = unavailableTelemetry;
+    return unavailableTelemetry;
+  }
+
+  public async refreshProductionUniverseBatchAsync(options?: {
+    batchSize?: number;
+    nowMs?: number;
+    productionService?: AIUniverseProductionService;
+  }): Promise<{
+    executed: boolean;
+    skippedReason?: "LOCKED";
+    updatedCount: number;
+    failedSymbols: string[];
+    telemetry: Phase23UniverseTelemetry;
+  }> {
+    const svc = options?.productionService ?? aiUniverseProductionService;
+    const res = await svc.refreshUniverseBatch({
+      existingRowsBySymbol: this.persistedRowsBySymbol,
+      batchSize: options?.batchSize ?? 25,
+      nowMs: options?.nowMs,
+    });
+    if (res.executed && res.updatedRows.length > 0) {
+      this.evaluatePersistedUniverseRows(res.updatedRows, res.telemetry);
+    } else if (res.executed) {
+      this.universeTelemetry = res.telemetry;
+      this.invalidateSnapshotCache();
+    }
+    return {
+      executed: res.executed,
+      skippedReason: res.skippedReason,
+      updatedCount: res.updatedRows.length,
+      failedSymbols: res.failedSymbols,
+      telemetry: this.buildCurrentUniverseTelemetry(),
+    };
+  }
+
+  private buildCurrentUniverseTelemetry(): Phase23UniverseTelemetry {
+    const allRecords = Array.from(this.evaluatedBySymbol.values());
+    const validCount = allRecords.filter(
+      (r) => r.dataFreshness === "FRESH"
+    ).length;
+    const staleCount = allRecords.filter(
+      (r) => r.dataFreshness === "STALE"
+    ).length;
+    const missingCount = allRecords.filter(
+      (r) => r.dataFreshness === "DATA_INVALID"
+    ).length;
+    const base = this.universeTelemetry;
+    const totalUniverseSize = Math.max(
+      base?.totalUniverseSize ?? 0,
+      allRecords.length
+    );
+    const scanCompletionPct =
+      totalUniverseSize > 0
+        ? Math.min(
+            100,
+            Math.round((allRecords.length / totalUniverseSize) * 1000) / 10
+          )
+        : 0;
+
+    return {
+      totalUniverseSize,
+      totalSymbolsFetched: base?.totalSymbolsFetched ?? allRecords.length,
+      totalSymbolsEvaluated: allRecords.length,
+      validMarketDataCount: validCount,
+      missingDataCount: missingCount,
+      staleDataCount: staleCount,
+      failedSymbolCount: base?.failedSymbolCount ?? 0,
+      scanCompletionPct,
+      dataStatus:
+        allRecords.length === 0
+          ? "UNAVAILABLE"
+          : validCount === 0 && staleCount > 0
+          ? "STALE"
+          : scanCompletionPct < 95
+          ? "PARTIAL"
+          : "READY",
+      dataSource:
+        base?.dataSource ??
+        (allRecords.length > 0 ? "PERSISTED_AI_UNIVERSE" : "UNAVAILABLE"),
+      lastSuccessfulScanAtIso:
+        base?.lastSuccessfulScanAtIso ??
+        allRecords[0]?.dataTimestampIso ??
+        null,
+      lastSuccessfulUniverseUpdateAtIso:
+        base?.lastSuccessfulUniverseUpdateAtIso ?? null,
+      lastError: base?.lastError ?? null,
+    };
   }
 
   public assertSafetyInvariants(): void {
@@ -3039,6 +3305,7 @@ export class AIStockPatternAndPaperTradeEngine {
       overviewCounts,
       lifecycleDistributionCounts,
       paperPnlSummary,
+      universeTelemetry: this.buildCurrentUniverseTelemetry(),
       evaluatedStocks: sortedForUi,
       totalEvaluatedUniverseCount: allUniverseRecords.length,
       breakoutWatchlist,

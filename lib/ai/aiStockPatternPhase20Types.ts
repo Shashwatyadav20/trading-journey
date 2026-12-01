@@ -419,6 +419,22 @@ export interface Phase21PaperPnlSummary {
   accountBalanceInr: number;
 }
 
+export interface Phase23UniverseTelemetry {
+  totalUniverseSize: number;
+  totalSymbolsFetched: number;
+  totalSymbolsEvaluated: number;
+  validMarketDataCount: number;
+  missingDataCount: number;
+  staleDataCount: number;
+  failedSymbolCount: number;
+  scanCompletionPct: number;
+  dataStatus: "READY" | "REFRESHING" | "PARTIAL" | "STALE" | "UNAVAILABLE";
+  dataSource: string;
+  lastSuccessfulScanAtIso: string | null;
+  lastSuccessfulUniverseUpdateAtIso: string | null;
+  lastError: string | null;
+}
+
 export interface Phase20PatternScannerSnapshot {
   version: "PHASE20_AI_STOCK_PATTERN_SCANNER_V1";
   phase21Version: "PHASE21_FULL_UNIVERSE_CONSOLIDATION_PAPER_LIFECYCLE_V1";
@@ -427,6 +443,7 @@ export interface Phase20PatternScannerSnapshot {
   overviewCounts: Phase20TopOverviewCounts;
   lifecycleDistributionCounts: Record<Phase21ConsolidationLifecycleState, number>;
   paperPnlSummary: Phase21PaperPnlSummary;
+  universeTelemetry?: Phase23UniverseTelemetry;
   /** Returned stocks in current page/query (default includes active patterns + paginated universe) */
   evaluatedStocks: Phase20EvaluatedStockPatternRecord[];
   totalEvaluatedUniverseCount: number;

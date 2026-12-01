@@ -10,6 +10,7 @@ import {
   aiStocksDataBridgeService,
   type AIStocksBridgeQueryOptions,
 } from "../ai/breakout/AIStocksDataBridgeService";
+import { aiStockPatternAndPaperTradeEngine } from "../ai/breakout/AIStockPatternAndPaperTradeEngine";
 
 export function buildAIBreakoutRoutes(
   engine: AIBreakoutLifecycleEngine = aiBreakoutLifecycleEngine,
@@ -360,6 +361,45 @@ export function buildAIBreakoutRoutes(
             error: err instanceof Error ? err.message : "Paper automation config rejected.",
           });
         }
+      }
+    );
+
+    /**
+     * GET /api/ai/pattern-scanner
+     * Phase 20/21/23.1 Pattern Scanner & Paper Lifecycle Snapshot (hydrated from Supabase/persisted universe).
+     */
+    fastify.get(
+      "/api/ai/pattern-scanner",
+      { preHandler: [authenticateRequest] },
+      async (request, reply) => {
+        getVerifiedUser(request);
+        const q = (request.query || {}) as Record<string, string | undefined>;
+        const includeAll = q.all === "true";
+        const limitNum = Number(q.limit ?? 120);
+        const limit =
+          Number.isFinite(limitNum) && limitNum > 0
+            ? Math.min(limitNum, 2500)
+            : 120;
+
+        await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync(
+          { forceReload: q.refresh === "true" }
+        );
+        const snapshot = aiStockPatternAndPaperTradeEngine.getSnapshot(
+          new Date().toISOString(),
+          {
+            includeAllUniverseStocks: includeAll,
+            limit: includeAll ? undefined : limit,
+          }
+        );
+        return reply.send({
+          ok: true,
+          liveTrading: false,
+          brokerExecution: false,
+          realBrokerOrders: 0,
+          paperTradingOnly: true,
+          failClosedOnRiskFailure: true,
+          snapshot,
+        });
       }
     );
   };

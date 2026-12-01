@@ -1,0 +1,1060 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  getAdminSupabaseClient,
+  isSupabaseConfigured,
+} from "../../db/supabaseClient";
+import type {
+  Phase20OhlcvCandle,
+  Phase23UniverseTelemetry,
+} from "../../../../lib/ai/aiStockPatternPhase20Types";
+import { evaluateNseMarketSession } from "./AIUniverseScannerEngine";
+
+export interface PersistedUniverseStockRow {
+  symbol: string;
+  companyName: string;
+  exchange: "NSE" | "BSE";
+  sector: string | null;
+  currentPrice: number | null;
+  dataTimestampIso: string | null;
+  dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  priorityScore: number | null;
+  aiConvictionScore: number | null;
+  candles: Phase20OhlcvCandle[];
+  sourceProvider: string;
+  lastScannedAtIso: string;
+}
+
+export interface UniverseEquityDescriptor {
+  symbol: string;
+  companyName: string;
+  sector?: string | null;
+}
+
+const MAX_PERSISTED_4H_CANDLES = 25;
+const DEFAULT_MAX_FRESH_AGE_HOURS = 48;
+
+export function isValidPatternOhlcvCandle(
+  c: Phase20OhlcvCandle | null | undefined
+): boolean {
+  if (!c) return false;
+  if (
+    !Number.isFinite(c.open) ||
+    !Number.isFinite(c.high) ||
+    !Number.isFinite(c.low) ||
+    !Number.isFinite(c.close) ||
+    !Number.isFinite(c.volume)
+  ) {
+    return false;
+  }
+  if (c.open <= 0 || c.high <= 0 || c.low <= 0 || c.close <= 0 || c.volume < 0) {
+    return false;
+  }
+  if (c.high < Math.max(c.open, c.close) || c.low > Math.min(c.open, c.close)) {
+    return false;
+  }
+  const ts = c.timestampIso || c.timestampIst || "";
+  return Boolean(ts && Number.isFinite(Date.parse(ts)));
+}
+
+export function classifyUniverseRowFreshness(params: {
+  candles: Phase20OhlcvCandle[];
+  lastTimestampIso: string | null;
+  referenceNowMs?: number;
+  maxFreshAgeHours?: number;
+}): {
+  freshness: "FRESH" | "STALE" | "DATA_INVALID";
+  validCandles: Phase20OhlcvCandle[];
+  lastTimestampIso: string | null;
+} {
+  const validCandles = (params.candles ?? []).filter(isValidPatternOhlcvCandle);
+  if (validCandles.length < 6) {
+    return {
+      freshness: "DATA_INVALID",
+      validCandles,
+      lastTimestampIso: params.lastTimestampIso,
+    };
+  }
+
+  const lastCandle = validCandles[validCandles.length - 1];
+  const candidateTs =
+    params.lastTimestampIso ||
+    lastCandle.timestampIst ||
+    lastCandle.timestampIso ||
+    null;
+  const tsMs = candidateTs ? Date.parse(candidateTs) : NaN;
+  if (!Number.isFinite(tsMs)) {
+    return {
+      freshness: "DATA_INVALID",
+      validCandles,
+      lastTimestampIso: null,
+    };
+  }
+
+  const refMs = params.referenceNowMs ?? Date.now();
+  const maxAge = params.maxFreshAgeHours ?? DEFAULT_MAX_FRESH_AGE_HOURS;
+  const ageHours = (refMs - tsMs) / 3_600_000;
+
+  return {
+    freshness: ageHours <= maxAge ? "FRESH" : "STALE",
+    validCandles,
+    lastTimestampIso: candidateTs,
+  };
+}
+
+export function deduplicateUniverseSymbols<T extends { symbol: string }>(
+  rows: T[]
+): { unique: T[]; duplicatesRemoved: number } {
+  const seen = new Map<string, T>();
+  let duplicatesRemoved = 0;
+  for (const row of rows) {
+    const clean = String(row.symbol || "").trim().toUpperCase();
+    if (!clean || !/^[A-Z0-9._&-]+$/.test(clean)) continue;
+    if (seen.has(clean)) {
+      duplicatesRemoved += 1;
+    }
+    seen.set(clean, { ...row, symbol: clean });
+  }
+  return { unique: Array.from(seen.values()), duplicatesRemoved };
+}
+
+function toIstParts(ms: number): {
+  istDate: string;
+  minutesOfDay: number;
+  istIso: string;
+} {
+  const ist = new Date(ms + 330 * 60_000);
+  const istIso = ist.toISOString().replace("Z", "+05:30");
+  return {
+    istDate: istIso.slice(0, 10),
+    minutesOfDay: ist.getUTCHours() * 60 + ist.getUTCMinutes(),
+    istIso,
+  };
+}
+
+function buildCompleted4hBarsFrom1h(
+  raw1h: Array<{
+    timestamp: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }>
+): Phase20OhlcvCandle[] {
+  const groups = new Map<
+    string,
+    Array<{
+      timestamp: string;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>
+  >();
+  for (const bar of raw1h) {
+    const ms = Date.parse(bar.timestamp);
+    if (!Number.isFinite(ms)) continue;
+    const { istDate, minutesOfDay } = toIstParts(ms);
+    const block = minutesOfDay < 13 * 60 + 15 ? "AM" : "PM";
+    const key = `${istDate}_${block}`;
+    const arr = groups.get(key) ?? [];
+    arr.push(bar);
+    groups.set(key, arr);
+  }
+  const out: Phase20OhlcvCandle[] = [];
+  for (const key of [...groups.keys()].sort()) {
+    const bars = groups.get(key)!;
+    const isAm = key.endsWith("_AM");
+    const isComplete = bars.length >= (isAm ? 4 : 3);
+    const firstMs = Date.parse(bars[0].timestamp);
+    out.push({
+      timestampIso: bars[0].timestamp,
+      timestampIst: toIstParts(firstMs).istIso,
+      open: bars[0].open,
+      high: Math.max(...bars.map((b) => b.high)),
+      low: Math.min(...bars.map((b) => b.low)),
+      close: bars[bars.length - 1].close,
+      volume: bars.reduce((acc, b) => acc + b.volume, 0),
+      isComplete,
+      timeframe: "4H",
+    });
+  }
+  return out;
+}
+
+async function fetchNseEquityCsvUniverse(
+  fetchImpl: typeof fetch
+): Promise<UniverseEquityDescriptor[]> {
+  const urls = [
+    "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+    "https://archives.nseindia.com/content/equities/EQUITY_L.csv",
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetchImpl(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Accept: "text/csv,text/plain,*/*",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      const out: UniverseEquityDescriptor[] = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+        const sym = (cols[0] || "").toUpperCase();
+        const name = cols[1] || sym;
+        const series = (cols[2] || "").toUpperCase();
+        if (!sym || (series && series !== "EQ" && series !== "BE")) continue;
+        out.push({ symbol: sym, companyName: name, sector: null });
+      }
+      if (out.length > 0) return out;
+    } catch {
+      // try next URL
+    }
+  }
+  return [];
+}
+
+export async function fetchYahoo4hCandlesForSymbol(
+  symbol: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000
+): Promise<{
+  candles: Phase20OhlcvCandle[];
+  currentPrice: number | null;
+  lastTimestampIso: string | null;
+}> {
+  const clean = symbol.trim().toUpperCase();
+  const yahooSym = encodeURIComponent(`${clean}.NS`);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=20d&interval=60m&includePrePost=false`;
+
+  const res = await fetchImpl(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Yahoo Finance HTTP ${res.status} for ${clean}`);
+  }
+
+  const json = (await res.json()) as {
+    chart?: {
+      result?: Array<{
+        meta?: { regularMarketPrice?: number };
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
+    };
+  };
+
+  const result = json?.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const quote = result?.indicators?.quote?.[0];
+  if (!result || timestamps.length === 0 || !quote) {
+    throw new Error(`No 1H OHLCV chart data returned for ${clean}`);
+  }
+
+  const raw1h = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    const tSec = timestamps[i];
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    const v = quote.volume?.[i] ?? 0;
+    if (
+      typeof tSec === "number" &&
+      typeof o === "number" &&
+      typeof h === "number" &&
+      typeof l === "number" &&
+      typeof c === "number" &&
+      Number.isFinite(o) &&
+      Number.isFinite(h) &&
+      Number.isFinite(l) &&
+      Number.isFinite(c) &&
+      o > 0 &&
+      h > 0 &&
+      l > 0 &&
+      c > 0
+    ) {
+      raw1h.push({
+        timestamp: new Date(tSec * 1000).toISOString(),
+        open: o,
+        high: h,
+        low: l,
+        close: c,
+        volume: typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+  }
+
+  const candles = buildCompleted4hBarsFrom1h(raw1h).slice(
+    -MAX_PERSISTED_4H_CANDLES
+  );
+
+  const lastCandle = candles[candles.length - 1];
+  const currentPrice =
+    typeof result.meta?.regularMarketPrice === "number" &&
+    Number.isFinite(result.meta.regularMarketPrice)
+      ? result.meta.regularMarketPrice
+      : lastCandle?.close ?? null;
+
+  return {
+    candles,
+    currentPrice,
+    lastTimestampIso: lastCandle?.timestampIst ?? lastCandle?.timestampIso ?? null,
+  };
+}
+
+export class AIUniverseProductionService {
+  private readonly getSupabaseClient: () => SupabaseClient | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly fetchNseUniverseImpl: () => Promise<UniverseEquityDescriptor[]>;
+  private readonly fetch4hCandlesImpl: (
+    symbol: string
+  ) => Promise<{
+    candles: Phase20OhlcvCandle[];
+    currentPrice: number | null;
+    lastTimestampIso: string | null;
+  }>;
+
+  private isRefreshLocked = false;
+  private schedulerTimer: NodeJS.Timeout | null = null;
+  private refreshCursor = 0;
+
+  constructor(deps?: {
+    supabaseClient?: SupabaseClient | null;
+    fetchImpl?: typeof fetch;
+    fetchNseUniverseImpl?: () => Promise<UniverseEquityDescriptor[]>;
+    fetch4hCandlesImpl?: (symbol: string) => Promise<{
+      candles: Phase20OhlcvCandle[];
+      currentPrice: number | null;
+      lastTimestampIso: string | null;
+    }>;
+  }) {
+    this.fetchImpl = deps?.fetchImpl ?? fetch;
+    this.getSupabaseClient = () => {
+      if (deps && "supabaseClient" in deps) {
+        return deps.supabaseClient ?? null;
+      }
+      if (!isSupabaseConfigured()) return null;
+      try {
+        return getAdminSupabaseClient();
+      } catch {
+        return null;
+      }
+    };
+    this.fetchNseUniverseImpl =
+      deps?.fetchNseUniverseImpl ??
+      (() => fetchNseEquityCsvUniverse(this.fetchImpl));
+    this.fetch4hCandlesImpl =
+      deps?.fetch4hCandlesImpl ??
+      ((symbol) => fetchYahoo4hCandlesForSymbol(symbol, this.fetchImpl, 10_000));
+  }
+
+  /**
+   * Loads universe symbol list from Supabase `market_universe_equities`,
+   * falling back to NSE EQUITY_L.csv if Supabase is empty or unavailable.
+   */
+  public async resolveUniverseSymbols(): Promise<{
+    symbols: UniverseEquityDescriptor[];
+    source: string;
+  }> {
+    const sb = this.getSupabaseClient();
+    if (sb) {
+      try {
+        const allRows: UniverseEquityDescriptor[] = [];
+        const pageSize = 1000;
+        for (let offset = 0; offset < 10_000; offset += pageSize) {
+          const { data, error } = await sb
+            .from("market_universe_equities")
+            .select("nse_symbol, symbol, company_name, sector")
+            .eq("listing_status", "ACTIVE")
+            .range(offset, offset + pageSize - 1);
+          if (error) break;
+          const rows = Array.isArray(data) ? data : [];
+          for (const r of rows as Array<Record<string, unknown>>) {
+            const sym = String(r.nse_symbol || r.symbol || "")
+              .trim()
+              .toUpperCase();
+            if (!sym) continue;
+            allRows.push({
+              symbol: sym,
+              companyName: String(r.company_name || sym),
+              sector: r.sector ? String(r.sector) : null,
+            });
+          }
+          if (rows.length < pageSize) break;
+        }
+        if (allRows.length > 0) {
+          const { unique } = deduplicateUniverseSymbols(allRows);
+          return {
+            symbols: unique,
+            source: "SUPABASE_MARKET_UNIVERSE_EQUITIES",
+          };
+        }
+      } catch {
+        // Fall through to NSE CSV
+      }
+    }
+
+    try {
+      const nseList = await this.fetchNseUniverseImpl();
+      if (nseList.length > 0) {
+        const { unique } = deduplicateUniverseSymbols(nseList);
+        return {
+          symbols: unique,
+          source: "NSE_EQUITY_L_CSV",
+        };
+      }
+    } catch {
+      // Fall through
+    }
+
+    return { symbols: [], source: "UNAVAILABLE" };
+  }
+
+  /**
+   * Loads persisted universe stock snapshots and metadata from Supabase.
+   */
+  public async loadFromSupabase(referenceNowMs = Date.now()): Promise<{
+    rows: PersistedUniverseStockRow[];
+    metadata: Phase23UniverseTelemetry | null;
+    error: string | null;
+  }> {
+    const sb = this.getSupabaseClient();
+    if (!sb) {
+      return {
+        rows: [],
+        metadata: null,
+        error: "Supabase service credentials are not configured.",
+      };
+    }
+
+    try {
+      const allRows: PersistedUniverseStockRow[] = [];
+      const pageSize = 1000;
+      for (let offset = 0; offset < 10_000; offset += pageSize) {
+        const { data, error } = await sb
+          .from("ai_universe_stock_snapshots")
+          .select(
+            "symbol, company_name, exchange, sector, current_price, data_timestamp_iso, data_freshness, priority_score, ai_conviction_score, candles_4h, source_provider, last_scanned_at"
+          )
+          .order("symbol", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+
+        if (error) {
+          return {
+            rows: [],
+            metadata: null,
+            error: `Supabase snapshot load failed: ${error.message}`,
+          };
+        }
+
+        const page = Array.isArray(data) ? data : [];
+        for (const r of page as Array<Record<string, unknown>>) {
+          const rawCandles = Array.isArray(r.candles_4h)
+            ? (r.candles_4h as Phase20OhlcvCandle[])
+            : [];
+          const lastTs = r.data_timestamp_iso
+            ? String(r.data_timestamp_iso)
+            : null;
+          const classified = classifyUniverseRowFreshness({
+            candles: rawCandles,
+            lastTimestampIso: lastTs,
+            referenceNowMs,
+          });
+          allRows.push({
+            symbol: String(r.symbol || "").trim().toUpperCase(),
+            companyName: String(r.company_name || r.symbol || ""),
+            exchange: r.exchange === "BSE" ? "BSE" : "NSE",
+            sector: r.sector ? String(r.sector) : null,
+            currentPrice:
+              typeof r.current_price === "number"
+                ? r.current_price
+                : Number.isFinite(Number(r.current_price))
+                ? Number(r.current_price)
+                : null,
+            dataTimestampIso: classified.lastTimestampIso,
+            dataFreshness: classified.freshness,
+            priorityScore:
+              typeof r.priority_score === "number" ? r.priority_score : null,
+            aiConvictionScore:
+              typeof r.ai_conviction_score === "number"
+                ? r.ai_conviction_score
+                : null,
+            candles: classified.validCandles,
+            sourceProvider: String(r.source_provider || "SUPABASE_SNAPSHOT"),
+            lastScannedAtIso: String(
+              r.last_scanned_at || new Date(referenceNowMs).toISOString()
+            ),
+          });
+        }
+
+        if (page.length < pageSize) break;
+      }
+
+      const { data: metaRow } = await sb
+        .from("ai_universe_scan_metadata")
+        .select("*")
+        .eq("id", "AI_UNIVERSE_GLOBAL")
+        .maybeSingle();
+
+      const validCount = allRows.filter(
+        (r) => r.dataFreshness === "FRESH"
+      ).length;
+      const staleCount = allRows.filter(
+        (r) => r.dataFreshness === "STALE"
+      ).length;
+      const missingCount = allRows.filter(
+        (r) => r.dataFreshness === "DATA_INVALID"
+      ).length;
+      const totalUniverseSize = Math.max(
+        Number((metaRow as Record<string, unknown> | null)?.total_universe_symbols ?? 0),
+        allRows.length
+      );
+      const scanCompletionPct =
+        totalUniverseSize > 0
+          ? Math.min(100, Math.round((allRows.length / totalUniverseSize) * 1000) / 10)
+          : 0;
+
+      const metadata: Phase23UniverseTelemetry = {
+        totalUniverseSize,
+        totalSymbolsFetched: Number(
+          (metaRow as Record<string, unknown> | null)?.total_symbols_fetched ??
+            allRows.length
+        ),
+        totalSymbolsEvaluated: allRows.length,
+        validMarketDataCount: validCount,
+        missingDataCount: missingCount,
+        staleDataCount: staleCount,
+        failedSymbolCount: Number(
+          (metaRow as Record<string, unknown> | null)?.failed_symbol_count ?? 0
+        ),
+        scanCompletionPct,
+        dataStatus:
+          allRows.length === 0
+            ? "UNAVAILABLE"
+            : validCount === 0 && staleCount > 0
+            ? "STALE"
+            : scanCompletionPct < 95
+            ? "PARTIAL"
+            : "READY",
+        dataSource: String(
+          (metaRow as Record<string, unknown> | null)?.data_source ||
+            "SUPABASE_AI_UNIVERSE_SNAPSHOTS"
+        ),
+        lastSuccessfulScanAtIso: (metaRow as Record<string, unknown> | null)
+          ?.last_successful_scan_at
+          ? String(
+              (metaRow as Record<string, unknown>).last_successful_scan_at
+            )
+          : allRows[0]?.lastScannedAtIso ?? null,
+        lastSuccessfulUniverseUpdateAtIso: (
+          metaRow as Record<string, unknown> | null
+        )?.last_successful_universe_update_at
+          ? String(
+              (metaRow as Record<string, unknown>)
+                .last_successful_universe_update_at
+            )
+          : null,
+        lastError: (metaRow as Record<string, unknown> | null)?.last_error
+          ? String((metaRow as Record<string, unknown>).last_error)
+          : null,
+      };
+
+      return {
+        rows: deduplicateUniverseSymbols(allRows).unique,
+        metadata,
+        error: null,
+      };
+    } catch (err: unknown) {
+      return {
+        rows: [],
+        metadata: null,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Unknown Supabase snapshot load failure",
+      };
+    }
+  }
+
+  /**
+   * Persists a batch of universe stock snapshots and metadata to Supabase.
+   */
+  public async persistRowsToSupabase(params: {
+    rows: PersistedUniverseStockRow[];
+    telemetry: Phase23UniverseTelemetry;
+  }): Promise<{ ok: boolean; persistedCount: number; error: string | null }> {
+    const sb = this.getSupabaseClient();
+    if (!sb) {
+      return {
+        ok: false,
+        persistedCount: 0,
+        error: "Supabase service credentials are not configured.",
+      };
+    }
+
+    try {
+      const deduped = deduplicateUniverseSymbols(params.rows).unique;
+      const chunkSize = 200;
+      let persistedCount = 0;
+
+      for (let i = 0; i < deduped.length; i += chunkSize) {
+        const chunk = deduped.slice(i, i + chunkSize).map((r) => ({
+          symbol: r.symbol,
+          company_name: r.companyName,
+          exchange: r.exchange,
+          sector: r.sector,
+          current_price: r.currentPrice,
+          data_timestamp_iso: r.dataTimestampIso,
+          data_freshness: r.dataFreshness,
+          priority_score: r.priorityScore,
+          ai_conviction_score: r.aiConvictionScore,
+          candles_4h: r.candles.slice(-MAX_PERSISTED_4H_CANDLES),
+          source_provider: r.sourceProvider,
+          last_scanned_at: r.lastScannedAtIso,
+          updated_at: new Date().toISOString(),
+        }));
+
+        const { error } = await sb
+          .from("ai_universe_stock_snapshots")
+          .upsert(chunk, { onConflict: "symbol" });
+        if (error) {
+          return {
+            ok: false,
+            persistedCount,
+            error: `Supabase upsert failed: ${error.message}`,
+          };
+        }
+        persistedCount += chunk.length;
+      }
+
+      const { error: metaError } = await sb
+        .from("ai_universe_scan_metadata")
+        .upsert(
+          {
+            id: "AI_UNIVERSE_GLOBAL",
+            total_universe_symbols: params.telemetry.totalUniverseSize,
+            total_symbols_fetched: params.telemetry.totalSymbolsFetched,
+            total_symbols_evaluated: params.telemetry.totalSymbolsEvaluated,
+            valid_market_data_count: params.telemetry.validMarketDataCount,
+            missing_data_count: params.telemetry.missingDataCount,
+            stale_data_count: params.telemetry.staleDataCount,
+            failed_symbol_count: params.telemetry.failedSymbolCount,
+            scan_completion_pct: params.telemetry.scanCompletionPct,
+            scan_status:
+              params.telemetry.dataStatus === "REFRESHING"
+                ? "REFRESHING"
+                : params.telemetry.dataStatus,
+            last_successful_scan_at: params.telemetry.lastSuccessfulScanAtIso,
+            last_successful_universe_update_at:
+              params.telemetry.lastSuccessfulUniverseUpdateAtIso,
+            last_error: params.telemetry.lastError,
+            data_source: params.telemetry.dataSource,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "id" }
+        );
+
+      if (metaError) {
+        return {
+          ok: false,
+          persistedCount,
+          error: `Metadata upsert failed: ${metaError.message}`,
+        };
+      }
+
+      return { ok: true, persistedCount, error: null };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        persistedCount: 0,
+        error: err instanceof Error ? err.message : "Failed to persist snapshots",
+      };
+    }
+  }
+
+  /**
+   * Loads from local `ai_universe_live_scan_results.json` if present (dev/seed fallback).
+   */
+  public loadFromLocalPersistedFile(
+    referenceNowMs = Date.now()
+  ): PersistedUniverseStockRow[] {
+    const candidatesPaths = [
+      path.resolve(
+        process.cwd(),
+        "data/research/ai_universe_live_scan_results.json"
+      ),
+      path.resolve(
+        process.cwd(),
+        "backend/data/research/ai_universe_live_scan_results.json"
+      ),
+    ];
+
+    let scanFilePath: string | null = null;
+    for (const p of candidatesPaths) {
+      if (fs.existsSync(/*turbopackIgnore: true*/ p)) {
+        scanFilePath = p;
+        break;
+      }
+    }
+    if (!scanFilePath) return [];
+
+    try {
+      const raw = JSON.parse(
+        fs.readFileSync(/*turbopackIgnore: true*/ scanFilePath, "utf8")
+      ) as {
+        items?: Array<Record<string, unknown>>;
+      };
+      const items = raw.items ?? [];
+      const rows: PersistedUniverseStockRow[] = [];
+
+      for (const item of items) {
+        const symbol = String(item.nseSymbol || "").trim().toUpperCase();
+        if (!symbol) continue;
+        const rawCandles =
+          (item.ohlcv4hDrilldownIst as Array<Record<string, unknown>>) ?? [];
+        const candles: Phase20OhlcvCandle[] = rawCandles
+          .slice(-MAX_PERSISTED_4H_CANDLES)
+          .map((c) => ({
+            timestampIso: String(c.timestamp || c.timestampIst || ""),
+            timestampIst: String(c.timestampIst || c.timestamp || ""),
+            open: Number(c.open),
+            high: Number(c.high),
+            low: Number(c.low),
+            close: Number(c.close),
+            volume: Number(c.volume),
+            isComplete: Boolean(c.isComplete ?? true),
+            timeframe: "4H",
+          }));
+
+        const lastTs = String(
+          item.lastUpdatedIst ||
+            candles[candles.length - 1]?.timestampIst ||
+            candles[candles.length - 1]?.timestampIso ||
+            ""
+        );
+        const classified = classifyUniverseRowFreshness({
+          candles,
+          lastTimestampIso: lastTs || null,
+          referenceNowMs,
+        });
+        const priorityScore = Number(item.priorityScore ?? 0);
+
+        rows.push({
+          symbol,
+          companyName: String(item.companyName || symbol),
+          exchange: "NSE",
+          sector: null,
+          currentPrice: Number.isFinite(Number(item.currentPrice))
+            ? Number(item.currentPrice)
+            : classified.validCandles[classified.validCandles.length - 1]
+                ?.close ?? null,
+          dataTimestampIso: classified.lastTimestampIso,
+          dataFreshness: classified.freshness,
+          priorityScore: priorityScore > 0 ? priorityScore : null,
+          aiConvictionScore: null,
+          candles: classified.validCandles,
+          sourceProvider: "LOCAL_PERSISTED_UNIVERSE_FILE",
+          lastScannedAtIso: new Date(referenceNowMs).toISOString(),
+        });
+      }
+
+      return deduplicateUniverseSymbols(rows).unique;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Controlled batch refresh of live OHLCV data with scan lock, retry, timeout,
+   * and last-known-good preservation on partial/full failure.
+   */
+  public async refreshUniverseBatch(params: {
+    existingRowsBySymbol: Map<string, PersistedUniverseStockRow>;
+    batchSize?: number;
+    maxRetries?: number;
+    nowMs?: number;
+  }): Promise<{
+    executed: boolean;
+    skippedReason?: "LOCKED";
+    updatedRows: PersistedUniverseStockRow[];
+    failedSymbols: string[];
+    telemetry: Phase23UniverseTelemetry;
+  }> {
+    if (this.isRefreshLocked) {
+      const existingList = Array.from(params.existingRowsBySymbol.values());
+      const validCount = existingList.filter(
+        (r) => r.dataFreshness === "FRESH"
+      ).length;
+      const staleCount = existingList.filter(
+        (r) => r.dataFreshness === "STALE"
+      ).length;
+      const missingCount = existingList.filter(
+        (r) => r.dataFreshness === "DATA_INVALID"
+      ).length;
+      return {
+        executed: false,
+        skippedReason: "LOCKED",
+        updatedRows: [],
+        failedSymbols: [],
+        telemetry: {
+          totalUniverseSize: existingList.length,
+          totalSymbolsFetched: 0,
+          totalSymbolsEvaluated: existingList.length,
+          validMarketDataCount: validCount,
+          missingDataCount: missingCount,
+          staleDataCount: staleCount,
+          failedSymbolCount: 0,
+          scanCompletionPct: existingList.length > 0 ? 100 : 0,
+          dataStatus: existingList.length > 0 ? "REFRESHING" : "UNAVAILABLE",
+          dataSource: "IN_PROGRESS",
+          lastSuccessfulScanAtIso: null,
+          lastSuccessfulUniverseUpdateAtIso: null,
+          lastError: null,
+        },
+      };
+    }
+
+    this.isRefreshLocked = true;
+    const nowMs = params.nowMs ?? Date.now();
+    const batchSize = Math.max(1, Math.min(params.batchSize ?? 25, 100));
+    const maxRetries = Math.max(1, Math.min(params.maxRetries ?? 2, 3));
+
+    try {
+      const { symbols: universeList, source: universeSource } =
+        await this.resolveUniverseSymbols();
+      const targetSymbols: UniverseEquityDescriptor[] =
+        universeList.length > 0
+          ? universeList
+          : Array.from(params.existingRowsBySymbol.values()).map((r) => ({
+              symbol: r.symbol,
+              companyName: r.companyName,
+              sector: r.sector,
+            }));
+
+      const totalUniverseSize = targetSymbols.length;
+      if (totalUniverseSize === 0) {
+        return {
+          executed: true,
+          updatedRows: [],
+          failedSymbols: [],
+          telemetry: {
+            totalUniverseSize: 0,
+            totalSymbolsFetched: 0,
+            totalSymbolsEvaluated: 0,
+            validMarketDataCount: 0,
+            missingDataCount: 0,
+            staleDataCount: 0,
+            failedSymbolCount: 0,
+            scanCompletionPct: 0,
+            dataStatus: "UNAVAILABLE",
+            dataSource: universeSource,
+            lastSuccessfulScanAtIso: null,
+            lastSuccessfulUniverseUpdateAtIso: null,
+            lastError: "No universe symbols available from Supabase or NSE.",
+          },
+        };
+      }
+
+      if (this.refreshCursor >= totalUniverseSize) {
+        this.refreshCursor = 0;
+      }
+
+      const slice = targetSymbols.slice(
+        this.refreshCursor,
+        this.refreshCursor + batchSize
+      );
+      this.refreshCursor =
+        this.refreshCursor + slice.length >= totalUniverseSize
+          ? 0
+          : this.refreshCursor + slice.length;
+
+      const updatedRows: PersistedUniverseStockRow[] = [];
+      const failedSymbols: string[] = [];
+      let lastError: string | null = null;
+
+      for (const item of slice) {
+        let fetched: {
+          candles: Phase20OhlcvCandle[];
+          currentPrice: number | null;
+          lastTimestampIso: string | null;
+        } | null = null;
+
+        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+          try {
+            fetched = await this.fetch4hCandlesImpl(item.symbol);
+            break;
+          } catch (err: unknown) {
+            lastError =
+              err instanceof Error ? err.message : `Failed ${item.symbol}`;
+          }
+        }
+
+        if (fetched && fetched.candles.length > 0) {
+          const classified = classifyUniverseRowFreshness({
+            candles: fetched.candles,
+            lastTimestampIso: fetched.lastTimestampIso,
+            referenceNowMs: nowMs,
+          });
+          const existing = params.existingRowsBySymbol.get(item.symbol);
+          const row: PersistedUniverseStockRow = {
+            symbol: item.symbol,
+            companyName: item.companyName || existing?.companyName || item.symbol,
+            exchange: "NSE",
+            sector: item.sector ?? existing?.sector ?? null,
+            currentPrice: fetched.currentPrice ?? existing?.currentPrice ?? null,
+            dataTimestampIso: classified.lastTimestampIso,
+            dataFreshness: classified.freshness,
+            priorityScore: existing?.priorityScore ?? null,
+            aiConvictionScore: existing?.aiConvictionScore ?? null,
+            candles: classified.validCandles,
+            sourceProvider: "YAHOO_FINANCE_4H_LIVE",
+            lastScannedAtIso: new Date(nowMs).toISOString(),
+          };
+          updatedRows.push(row);
+          params.existingRowsBySymbol.set(item.symbol, row);
+        } else {
+          failedSymbols.push(item.symbol);
+          // Preserve last-known-good snapshot if one exists
+          const existing = params.existingRowsBySymbol.get(item.symbol);
+          if (existing) {
+            const rechecked = classifyUniverseRowFreshness({
+              candles: existing.candles,
+              lastTimestampIso: existing.dataTimestampIso,
+              referenceNowMs: nowMs,
+            });
+            params.existingRowsBySymbol.set(item.symbol, {
+              ...existing,
+              dataFreshness: rechecked.freshness,
+            });
+          }
+        }
+      }
+
+      const allAfter = Array.from(params.existingRowsBySymbol.values());
+      const validCount = allAfter.filter(
+        (r) => r.dataFreshness === "FRESH"
+      ).length;
+      const staleCount = allAfter.filter(
+        (r) => r.dataFreshness === "STALE"
+      ).length;
+      const missingCount = Math.max(
+        0,
+        totalUniverseSize - validCount - staleCount
+      );
+      const evaluatedCount = allAfter.length;
+      const scanCompletionPct =
+        totalUniverseSize > 0
+          ? Math.min(
+              100,
+              Math.round((evaluatedCount / totalUniverseSize) * 1000) / 10
+            )
+          : 0;
+      const nowIso = new Date(nowMs).toISOString();
+
+      const telemetry: Phase23UniverseTelemetry = {
+        totalUniverseSize,
+        totalSymbolsFetched: updatedRows.length,
+        totalSymbolsEvaluated: evaluatedCount,
+        validMarketDataCount: validCount,
+        missingDataCount: missingCount,
+        staleDataCount: staleCount,
+        failedSymbolCount: failedSymbols.length,
+        scanCompletionPct,
+        dataStatus:
+          evaluatedCount === 0
+            ? "UNAVAILABLE"
+            : validCount === 0 && staleCount > 0
+            ? "STALE"
+            : failedSymbols.length > 0 || scanCompletionPct < 100
+            ? "PARTIAL"
+            : "READY",
+        dataSource: `${universeSource}+YAHOO_FINANCE_4H`,
+        lastSuccessfulScanAtIso:
+          updatedRows.length > 0 ? nowIso : allAfter[0]?.lastScannedAtIso ?? null,
+        lastSuccessfulUniverseUpdateAtIso: nowIso,
+        lastError:
+          failedSymbols.length > 0
+            ? `${failedSymbols.length}/${slice.length} symbol(s) failed refresh (${lastError ?? "provider error"}); last-known-good data preserved.`
+            : null,
+      };
+
+      if (updatedRows.length > 0) {
+        await this.persistRowsToSupabase({ rows: updatedRows, telemetry });
+      }
+
+      return {
+        executed: true,
+        updatedRows,
+        failedSymbols,
+        telemetry,
+      };
+    } finally {
+      this.isRefreshLocked = false;
+    }
+  }
+
+  /**
+   * Starts a single guarded background refresh scheduler (used by Render server.ts).
+   */
+  public startBackgroundRefreshScheduler(params: {
+    onBatchRefreshed: (rows: PersistedUniverseStockRow[], telemetry: Phase23UniverseTelemetry) => void;
+    getExistingRowsBySymbol: () => Map<string, PersistedUniverseStockRow>;
+    intervalMs?: number;
+    batchSize?: number;
+  }): boolean {
+    if (this.schedulerTimer !== null) {
+      return false;
+    }
+    const interval = Math.max(15_000, params.intervalMs ?? 120_000);
+    this.schedulerTimer = setInterval(() => {
+      const session = evaluateNseMarketSession(new Date());
+      // Run during active market or if universe is incomplete
+      const existing = params.getExistingRowsBySymbol();
+      if (!session.isMarketOpen && existing.size >= 2000) {
+        return;
+      }
+      void this.refreshUniverseBatch({
+        existingRowsBySymbol: existing,
+        batchSize: params.batchSize ?? 25,
+      }).then((res) => {
+        if (res.executed && res.updatedRows.length > 0) {
+          params.onBatchRefreshed(res.updatedRows, res.telemetry);
+        }
+      });
+    }, interval);
+    this.schedulerTimer.unref?.();
+    return true;
+  }
+
+  public stopBackgroundRefreshScheduler(): void {
+    if (this.schedulerTimer !== null) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+  }
+}
+
+export const aiUniverseProductionService = new AIUniverseProductionService();

@@ -10,11 +10,16 @@ export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
     const includeAll = url.searchParams.get("all") === "true";
+    const forceReload = url.searchParams.get("refresh") === "true";
     const limitParam = Number(url.searchParams.get("limit") ?? 120);
     const limit =
       Number.isFinite(limitParam) && limitParam > 0
         ? Math.min(limitParam, 2500)
         : 120;
+
+    await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
+      forceReload,
+    });
 
     const snapshot = aiStockPatternAndPaperTradeEngine.getSnapshot(
       new Date().toISOString(),
@@ -135,9 +140,26 @@ export async function POST(req: NextRequest) {
       }
 
       case "RELOAD_PERSISTED_UNIVERSE": {
-        aiStockPatternAndPaperTradeEngine.loadPersistedAIUniverseStocks();
+        await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
+          forceReload: true,
+        });
         return NextResponse.json({
           ok: true,
+          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
+            new Date().toISOString(),
+            { includeAllUniverseStocks: false, limit: 120 }
+          ),
+        });
+      }
+
+      case "REFRESH_UNIVERSE": {
+        const refreshRes =
+          await aiStockPatternAndPaperTradeEngine.refreshProductionUniverseBatchAsync(
+            { batchSize: 25 }
+          );
+        return NextResponse.json({
+          ok: true,
+          refresh: refreshRes,
           snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
             new Date().toISOString(),
             { includeAllUniverseStocks: false, limit: 120 }

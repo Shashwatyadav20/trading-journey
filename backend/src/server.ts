@@ -113,6 +113,12 @@ closeListeners.forEach(signal => {
       strategy03FourHourMonitoringService.stop();
     } catch {}
     try {
+      const { aiUniverseProductionService } = await import(
+        "./ai/breakout/AIUniverseProductionService"
+      );
+      aiUniverseProductionService.stopBackgroundRefreshScheduler();
+    } catch {}
+    try {
       await server.close();
       server.log.info('HTTP server closed');
       process.exit(0);
@@ -201,6 +207,34 @@ const start = async () => {
       await strategy03FourHourMonitoringService.start({ logger: server.log });
     } catch (s034hErr) {
       server.log.warn(`[Scheduler] Failed to bootstrap Strategy03FourHourMonitoringService: ${s034hErr}`);
+    }
+
+    // ─── Step 2g: Hydrate AI Stock Universe & Start Controlled Batch Refresh ──
+    try {
+      const { aiStockPatternAndPaperTradeEngine } = await import(
+        "./ai/breakout/AIStockPatternAndPaperTradeEngine"
+      );
+      const { aiUniverseProductionService } = await import(
+        "./ai/breakout/AIUniverseProductionService"
+      );
+      const telemetry = await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync();
+      server.log.info(
+        `[AIUniverse] Hydrated ${telemetry.totalSymbolsEvaluated}/${telemetry.totalUniverseSize} symbols (status=${telemetry.dataStatus}, source=${telemetry.dataSource}).`
+      );
+      aiUniverseProductionService.startBackgroundRefreshScheduler({
+        getExistingRowsBySymbol: () =>
+          aiStockPatternAndPaperTradeEngine.getPersistedRowsBySymbol(),
+        onBatchRefreshed: (rows, updatedTelemetry) => {
+          aiStockPatternAndPaperTradeEngine.evaluatePersistedUniverseRows(
+            rows,
+            updatedTelemetry
+          );
+        },
+        intervalMs: 120_000,
+        batchSize: 25,
+      });
+    } catch (aiUnivErr) {
+      server.log.warn(`[AIUniverse] Failed to bootstrap production universe: ${aiUnivErr}`);
     }
 
     // ─── Step 3: Start HTTP server ────────────────────────────────────────────
