@@ -31,6 +31,13 @@ export async function handleAutoBreakoutGet(
       });
     }
     const snapshot = automatedBreakoutPaperTradingEngine.getSnapshot();
+    aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+      autoPaperTradeEnabled: snapshot.autoPaperTradingEnabled,
+      entriesPaused: snapshot.entriesPaused,
+      ...(snapshot.autoPaperTradingEnabled
+        ? { patternDetectionEnabled: true, breakoutMonitoringEnabled: true }
+        : {}),
+    });
     const scannerControls = aiStockPatternAndPaperTradeEngine.getControlState();
     return NextResponse.json({
       ok: true,

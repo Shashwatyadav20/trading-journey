@@ -297,7 +297,7 @@ export function DedicatedPaperTradingDeskView({
         "ARMED",
     });
 
-  const [loading, setLoading] = useState<boolean>(!initialSnapshot);
+  const [loading, setLoading] = useState<boolean>(false);
   const [fiveMinuteObservation, setFiveMinuteObservation] = useState<{
     observationOnly: boolean;
     paperTradeExecutionDisabled: boolean;
@@ -484,7 +484,7 @@ export function DedicatedPaperTradingDeskView({
       const endpoint =
         mode === "MARKET_DATA"
           ? "/api/paper/auto-breakout?live=1"
-          : "/api/paper/auto-breakout";
+          : "/api/paper/auto-breakout?live=0";
       const res = await authenticatedFetch(endpoint, {
         cache: "no-store",
         signal: controller.signal,
@@ -558,7 +558,7 @@ export function DedicatedPaperTradingDeskView({
               ? err.message
               : "Failed to load Paper Trading Desk data";
       setErrorOnce(msg);
-      setDataStatus("ERROR");
+      setDataStatus((prev) => (hasLoadedData ? prev : "ERROR"));
       setFeedConnection("DISCONNECTED");
     } finally {
       clearTimeout(timer);
