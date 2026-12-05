@@ -98,6 +98,8 @@ export interface Phase15BreakoutSignalCandidate {
   currentMarketPrice: number;
   /** Optional explicit execution price (defaults to currentMarketPrice) */
   executionPrice?: number | null;
+  /** Source of the simulated entry execution price (e.g. COMPLETED_BREAKOUT_CANDLE_CLOSE) */
+  entryPriceSource?: string | null;
   /** Completed confirmation candle timestamp */
   confirmationTimestampIso: string;
   candleCompleted: boolean;
@@ -194,6 +196,12 @@ export interface Phase15EnrichedOpenPosition {
   averagingHistory: Phase22AveragingTransactionRecord[];
   canAverage: boolean;
   averagingBlockReason: string | null;
+  /** Immutable breakout & consolidation snapshot captured at trade creation */
+  breakoutTriggerPrice?: number | null;
+  consolidationLow?: number | null;
+  consolidationHigh?: number | null;
+  breakoutTimestampIso?: string | null;
+  entryPriceSource?: string | null;
 }
 
 export interface Phase15ClosedTradeJournalRecord {
@@ -231,6 +239,11 @@ export interface Phase15ClosedTradeJournalRecord {
   averageEntryPrice?: number;
   averagingCount?: number;
   averagingHistory?: Phase22AveragingTransactionRecord[];
+  breakoutTriggerPrice?: number | null;
+  consolidationLow?: number | null;
+  consolidationHigh?: number | null;
+  breakoutTimestampIso?: string | null;
+  entryPriceSource?: string | null;
 }
 
 export interface Phase15EquityCurvePoint {
@@ -335,10 +348,22 @@ export interface Phase23TelegramStatusSummary {
   totalFailedCount: number;
 }
 
+export type Phase15PersistenceStatus =
+  | "VALID_PERSISTED"
+  | "MISSING_STATE"
+  | "CORRUPT_STATE"
+  | "INVALID_CONFIG"
+  | "READ_FAILED"
+  | "WRITE_FAILED"
+  | "EXPLICIT_OVERRIDE";
+
 export interface Phase15AutomatedPaperSnapshot {
   version: "PHASE15_AUTO_BREAKOUT_PAPER_V1";
   generatedAtIso: string;
   autoPaperTradingEnabled: boolean;
+  persistenceStatus?: Phase15PersistenceStatus;
+  persistenceError?: string | null;
+  persistenceHealthy?: boolean;
   entriesPaused: boolean;
   scannerStatus: "ACTIVE" | "PAUSED" | "STOPPED" | "COMPLETED";
   lastScanTimeIso: string | null;

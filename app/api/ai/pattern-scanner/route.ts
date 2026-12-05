@@ -3,11 +3,21 @@ import {
   aiStockPatternAndPaperTradeEngine,
   type Phase20StockEvaluationInput,
 } from "../../../../backend/src/ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { fiveMinuteObservationScheduler } from "../../../../backend/src/ai/breakout/FiveMinuteObservationScheduler";
+import {
+  authErrorToResponse,
+  verifyNextApiAuth,
+  type VerifyNextApiDeps,
+} from "../../../../lib/auth/verifyNextApiAuth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: NextRequest) {
+export async function handlePatternScannerGet(
+  req: NextRequest,
+  authDeps?: VerifyNextApiDeps
+) {
   try {
+    await verifyNextApiAuth(req, authDeps);
     const url = new URL(req.url);
     const includeAll = url.searchParams.get("all") === "true";
     const forceReload = url.searchParams.get("refresh") === "true";
@@ -35,9 +45,12 @@ export async function GET(req: NextRequest) {
       realBrokerOrders: 0,
       paperTradingOnly: true,
       failClosedOnRiskFailure: true,
+      fiveMinuteObservation: fiveMinuteObservationScheduler.getStatus(),
       snapshot,
     });
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -51,12 +64,28 @@ export async function GET(req: NextRequest) {
   }
 }
 
-export async function POST(req: NextRequest) {
+export async function GET(req: NextRequest) {
+  return handlePatternScannerGet(req);
+}
+
+export async function handlePatternScannerPost(
+  req: NextRequest,
+  authDeps?: VerifyNextApiDeps
+) {
   try {
-    const body = (await req.json()) as {
+    await verifyNextApiAuth(req, authDeps);
+    const rawBody: unknown = await req.json();
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return NextResponse.json(
+        { ok: false, error: "Request body must be a JSON object" },
+        { status: 400 }
+      );
+    }
+    const body = rawBody as {
       action?: string;
       stockInput?: Phase20StockEvaluationInput;
       symbol?: string;
+      symbols?: string[];
       price?: number;
       high?: number;
       low?: number;
@@ -167,6 +196,32 @@ export async function POST(req: NextRequest) {
         });
       }
 
+      case "REFRESH_SYMBOL": {
+        const targetSymbols = Array.isArray(body.symbols)
+          ? body.symbols
+          : body.symbol
+          ? [body.symbol]
+          : [];
+        if (targetSymbols.length === 0) {
+          return NextResponse.json(
+            { ok: false, error: "symbol or symbols array is required" },
+            { status: 400 }
+          );
+        }
+        const refreshRes =
+          await aiStockPatternAndPaperTradeEngine.refreshSymbolsAsync(
+            targetSymbols
+          );
+        return NextResponse.json({
+          ok: true,
+          refresh: refreshRes,
+          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
+            new Date().toISOString(),
+            { includeAllUniverseStocks: false, limit: 120 }
+          ),
+        });
+      }
+
       default:
         return NextResponse.json(
           {
@@ -177,6 +232,8 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -188,5 +245,9 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+export async function POST(req: NextRequest) {
+  return handlePatternScannerPost(req);
 }
 

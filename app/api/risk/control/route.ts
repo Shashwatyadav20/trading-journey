@@ -4,11 +4,16 @@ import {
   type CentralizedRiskEntryRequest,
 } from "../../../../backend/src/risk/CentralizedRiskManagementEngine";
 import type { KillSwitchTriggerSource } from "../../../../lib/risk/centralizedRiskTypes";
+import {
+  authErrorToResponse,
+  verifyNextApiAuth,
+} from "../../../../lib/auth/verifyNextApiAuth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    await verifyNextApiAuth(req);
     const snapshot = centralizedRiskManagementEngine.getSnapshot();
     return NextResponse.json({
       ok: true,
@@ -17,6 +22,8 @@ export async function GET() {
       snapshot,
     });
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -32,6 +39,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    await verifyNextApiAuth(req);
     const body = (await req.json()) as {
       action?: string;
       actor?: string;
@@ -162,6 +170,8 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,

@@ -1,10 +1,19 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { paperPerformanceValidationEngine } from "../../../../backend/src/paper/PaperPerformanceValidationEngine";
+import {
+  authErrorToResponse,
+  verifyNextApiAuth,
+  type VerifyNextApiDeps,
+} from "../../../../lib/auth/verifyNextApiAuth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function handlePerformanceValidationGet(
+  req: NextRequest,
+  authDeps?: VerifyNextApiDeps
+) {
   try {
+    await verifyNextApiAuth(req, authDeps);
     const report = paperPerformanceValidationEngine.generateValidationReport();
     return NextResponse.json({
       ok: true,
@@ -16,6 +25,8 @@ export async function GET() {
       report,
     });
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -27,5 +38,9 @@ export async function GET() {
       { status: 500 }
     );
   }
+}
+
+export async function GET(req: NextRequest) {
+  return handlePerformanceValidationGet(req);
 }
 

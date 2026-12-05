@@ -5,11 +5,16 @@ import {
   type PaperSignalEntryInput,
 } from "../../../../backend/src/paper/PaperTradingOperationsEngine";
 import type { PaperMarketDataIssueType } from "../../../../lib/paper/paperTradingOperationsTypes";
+import {
+  authErrorToResponse,
+  verifyNextApiAuth,
+} from "../../../../lib/auth/verifyNextApiAuth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    await verifyNextApiAuth(req);
     const snapshot = paperTradingOperationsEngine.getSnapshot();
     return NextResponse.json({
       ok: true,
@@ -18,6 +23,8 @@ export async function GET() {
       snapshot,
     });
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -33,6 +40,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    await verifyNextApiAuth(req);
     const body = (await req.json()) as {
       action?: string;
       entry?: PaperSignalEntryInput;
@@ -147,6 +155,8 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,

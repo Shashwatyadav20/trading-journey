@@ -1,12 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
 import { automatedBreakoutPaperTradingEngine } from "../../../../backend/src/paper/AutomatedBreakoutPaperTradingEngine";
 import { aiStockPatternAndPaperTradeEngine } from "../../../../backend/src/ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { livePaperMarketFeedService } from "../../../../backend/src/paper/LivePaperMarketFeedService";
+import { fiveMinuteObservationScheduler } from "../../../../backend/src/ai/breakout/FiveMinuteObservationScheduler";
+import {
+  authErrorToResponse,
+  verifyNextApiAuth,
+  type VerifyNextApiDeps,
+} from "../../../../lib/auth/verifyNextApiAuth";
 import type { Phase15BreakoutSignalCandidate } from "../../../../lib/paper/automatedBreakoutPaperTypes";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function handleAutoBreakoutGet(
+  req: NextRequest,
+  authDeps?: VerifyNextApiDeps
+) {
   try {
+    await verifyNextApiAuth(req, authDeps);
+    await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
+    const url = new URL(req.url);
+    const syncLive = url.searchParams.get("live") !== "0";
+    if (syncLive) {
+      await livePaperMarketFeedService.syncOpenPositionsLivePrices({
+        minIntervalMs: 3000,
+      });
+    }
     const snapshot = automatedBreakoutPaperTradingEngine.getSnapshot();
     const scannerControls = aiStockPatternAndPaperTradeEngine.getControlState();
     return NextResponse.json({
@@ -16,8 +35,13 @@ export async function GET() {
       realBrokerOrders: 0,
       snapshot,
       scannerControls,
+      fiveMinuteObservation: fiveMinuteObservationScheduler.getStatus(),
+      intradaySeriesBySymbol: livePaperMarketFeedService.getIntradaySeriesMap(),
+      feedStatus: livePaperMarketFeedService.getFeedStatus(),
     });
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -31,10 +55,28 @@ export async function GET() {
   }
 }
 
-export async function POST(req: NextRequest) {
+export async function GET(req: NextRequest) {
+  return handleAutoBreakoutGet(req);
+}
+
+export async function handleAutoBreakoutPost(
+  req: NextRequest,
+  authDeps?: VerifyNextApiDeps
+) {
   try {
-    const body = (await req.json()) as {
+    await verifyNextApiAuth(req, authDeps);
+    await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
+    const rawBody: unknown = await req.json();
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return NextResponse.json(
+        { ok: false, error: "Request body must be a JSON object" },
+        { status: 400 }
+      );
+    }
+    const body = rawBody as {
       action?: string;
+      serviceRoleKey?: unknown;
+      supabaseServiceRoleKey?: unknown;
       candidate?: Phase15BreakoutSignalCandidate;
       symbol?: string;
       price?: number | null;
@@ -56,6 +98,23 @@ export async function POST(req: NextRequest) {
       sessionExitRequired?: boolean;
     };
 
+    if (
+      body.serviceRoleKey !== undefined ||
+      body.supabaseServiceRoleKey !== undefined
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Client-provided service-role credentials are rejected" },
+        { status: 400 }
+      );
+    }
+
+    if (typeof body.action !== "string" || !body.action.trim()) {
+      return NextResponse.json(
+        { ok: false, error: "Valid action string is required" },
+        { status: 400 }
+      );
+    }
+
     switch (body.action) {
       case "PROCESS_BREAKOUT_SIGNAL": {
         if (!body.candidate) {
@@ -64,9 +123,19 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        const sym = body.candidate.symbol?.trim().toUpperCase();
+        const trustedSector = sym
+          ? aiStockPatternAndPaperTradeEngine
+              .getPersistedRowsBySymbol()
+              .get(sym)?.sector
+          : null;
+        const sanitizedCandidate: Phase15BreakoutSignalCandidate = {
+          ...body.candidate,
+          sector: trustedSector ?? body.candidate.sector,
+        };
         const result =
-          automatedBreakoutPaperTradingEngine.processBreakoutSignalAutomatically(
-            body.candidate
+          await automatedBreakoutPaperTradingEngine.processBreakoutSignalAutomaticallyAsync(
+            sanitizedCandidate
           );
         await automatedBreakoutPaperTradingEngine.flushPendingTelegramAlerts();
         return NextResponse.json({
@@ -84,7 +153,7 @@ export async function POST(req: NextRequest) {
           );
         }
         const result =
-          automatedBreakoutPaperTradingEngine.monitorPositionMarketUpdate({
+          await automatedBreakoutPaperTradingEngine.monitorPositionMarketUpdateAsync({
             symbol: body.symbol,
             price: body.price,
             candle: body.candle,
@@ -150,7 +219,7 @@ export async function POST(req: NextRequest) {
           );
         }
         const journal =
-          automatedBreakoutPaperTradingEngine.closePaperPositionManually({
+          await automatedBreakoutPaperTradingEngine.closePaperPositionManuallyAsync({
             tradeId: body.tradeId,
             exitPrice: body.exitPrice,
             reason: body.reason,
@@ -222,6 +291,8 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (err: unknown) {
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
     return NextResponse.json(
       {
         ok: false,
@@ -233,5 +304,9 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
+}
+
+export async function POST(req: NextRequest) {
+  return handleAutoBreakoutPost(req);
 }
 

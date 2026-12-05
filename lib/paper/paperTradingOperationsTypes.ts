@@ -112,6 +112,8 @@ export interface PaperMonitoredPosition {
   side: "LONG" | "SHORT";
   status: PaperPositionLifecycleStatus;
   entryPrice: number;
+  /** Immutable simulated execution price recorded when the paper trade was opened */
+  originalEntryPrice?: number;
   currentPrice: number | null;
   lastReliablePrice: number;
   lastReliablePriceTimestampIso: string;

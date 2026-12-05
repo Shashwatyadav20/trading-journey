@@ -58,8 +58,19 @@ export function PaperTradingPerformanceValidationDashboard({
     setLoading(true);
     setError(null);
     try {
+      let authHeaders: Record<string, string> = {};
+      try {
+        const { supabase } = await import("../../lib/supabase");
+        const { data } = await supabase.auth.getSession();
+        if (data?.session?.access_token) {
+          authHeaders = { Authorization: `Bearer ${data.session.access_token}` };
+        }
+      } catch {
+        // SSR / test fallback
+      }
       const res = await fetch("/api/paper/performance-validation", {
         cache: "no-store",
+        headers: authHeaders,
       });
       const json = (await res.json()) as {
         ok?: boolean;

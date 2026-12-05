@@ -40,9 +40,9 @@ function fmtPct(v: number | null | undefined): string {
 const DEFAULT_PHASE15_SNAPSHOT: Phase15AutomatedPaperSnapshot = {
   version: "PHASE15_AUTO_BREAKOUT_PAPER_V1",
   generatedAtIso: "2026-11-28T10:30:00.000Z",
-  autoPaperTradingEnabled: true,
+  autoPaperTradingEnabled: false,
   entriesPaused: false,
-  scannerStatus: "ACTIVE",
+  scannerStatus: "STOPPED",
   lastScanTimeIso: "2026-11-28T09:15:00.000Z",
   nextScanTimeIso: "2026-11-28T13:15:00.000Z",
   killSwitchState: "ARMED",

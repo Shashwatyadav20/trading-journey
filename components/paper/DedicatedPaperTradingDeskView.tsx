@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
@@ -9,15 +9,41 @@ import {
   Clock,
   Lock,
   PlusCircle,
+  Radio,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
+  WifiOff,
   X,
   XCircle,
 } from "lucide-react";
+import {
+  PaperTradeLivePriceChart,
+  type PaperChartPricePoint,
+} from "./PaperTradeLivePriceChart";
+import {
+  PaperTradeDetailsModal,
+  type PaperModalTradeSelection,
+} from "./PaperTradeDetailsModal";
+
+async function getPaperApiAuthHeaders(
+  extra?: Record<string, string>
+): Promise<Record<string, string>> {
+  try {
+    const { supabase } = await import("../../lib/supabase");
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    return {
+      ...(extra ?? {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  } catch {
+    return { ...(extra ?? {}) };
+  }
+}
 import {
   PHASE15_BROKER_EXECUTION,
   PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
@@ -224,6 +250,28 @@ const STOCK_FILTER_BUTTONS: Phase22PaperStockFilter[] = [
   "TP HIT",
 ];
 
+function formatDataFreshnessLabel(
+  freshness: string | null | undefined,
+  feedConn?: string
+): { label: "LIVE" | "STALE" | "DISCONNECTED"; cls: string } {
+  if (feedConn === "DISCONNECTED" || freshness === "DATA_UNAVAILABLE") {
+    return {
+      label: "DISCONNECTED",
+      cls: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+    };
+  }
+  if (freshness === "DATA_STALE") {
+    return {
+      label: "STALE",
+      cls: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+    };
+  }
+  return {
+    label: "LIVE",
+    cls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  };
+}
+
 export function DedicatedPaperTradingDeskView({
   initialSnapshot,
   initialScannerControls,
@@ -261,6 +309,15 @@ export function DedicatedPaperTradingDeskView({
     });
 
   const [loading, setLoading] = useState<boolean>(!initialSnapshot);
+  const [fiveMinuteObservation, setFiveMinuteObservation] = useState<{
+    observationOnly: boolean;
+    paperTradeExecutionDisabled: boolean;
+    schedulerExecutionEnabled: boolean;
+  }>({
+    observationOnly: true,
+    paperTradeExecutionDisabled: true,
+    schedulerExecutionEnabled: false,
+  });
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -282,15 +339,143 @@ export function DedicatedPaperTradingDeskView({
     }
     return null;
   });
+  const [isTradeModalOpen, setIsTradeModalOpen] = useState<boolean>(false);
 
-  const fetchPaperDeskSnapshot = async () => {
-    setLoading(true);
-    setError(null);
+  const [intradaySeriesBySymbol, setIntradaySeriesBySymbol] = useState<
+    Record<string, PaperChartPricePoint[]>
+  >({});
+  const [feedConnection, setFeedConnection] = useState<
+    "CONNECTED" | "RECONNECTING" | "DISCONNECTED"
+  >("CONNECTED");
+  const [lastLiveSyncIso, setLastLiveSyncIso] = useState<string | null>(null);
+  const [priceTickDirection, setPriceTickDirection] = useState<
+    Record<string, "UP" | "DOWN" | "FLAT">
+  >({});
+  const prevPriceBySymbolRef = useRef<Record<string, number>>({});
+  const selectedTradeRef = useRef(selectedTrade);
+  selectedTradeRef.current = selectedTrade;
+
+  const applyIncomingPayload = (payload: {
+    snapshot?: Phase15AutomatedPaperSnapshot;
+    scannerControls?: Phase22ScannerMonitoringStatus;
+    fiveMinuteObservation?: {
+      observationOnly?: boolean;
+      paperTradeExecutionDisabled?: boolean;
+      schedulerExecutionEnabled?: boolean;
+    };
+    intradaySeriesBySymbol?: Record<string, PaperChartPricePoint[]>;
+    feedStatus?: {
+      connectionStatus?: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+      lastSyncAtIso?: string | null;
+    };
+    serverTimestampIso?: string;
+  }) => {
+    if (!payload.snapshot) return;
+    const nextSnap = payload.snapshot;
+
+    // Detect subtle up/down tick direction per symbol
+    const dirs: Record<string, "UP" | "DOWN" | "FLAT"> = {};
+    for (const pos of nextSnap.openPaperPositions) {
+      const prev = prevPriceBySymbolRef.current[pos.symbol];
+      if (typeof prev === "number") {
+        dirs[pos.symbol] =
+          pos.currentMarketPrice > prev
+            ? "UP"
+            : pos.currentMarketPrice < prev
+            ? "DOWN"
+            : "FLAT";
+      } else {
+        dirs[pos.symbol] = "FLAT";
+      }
+      prevPriceBySymbolRef.current[pos.symbol] = pos.currentMarketPrice;
+    }
+    setPriceTickDirection((prev) => ({ ...prev, ...dirs }));
+    setSnapshot(nextSnap);
+
+    if (payload.intradaySeriesBySymbol) {
+      setIntradaySeriesBySymbol(payload.intradaySeriesBySymbol);
+    }
+    if (payload.feedStatus?.connectionStatus) {
+      setFeedConnection(payload.feedStatus.connectionStatus);
+    }
+    setLastLiveSyncIso(
+      payload.feedStatus?.lastSyncAtIso ??
+        payload.serverTimestampIso ??
+        nextSnap.generatedAtIso
+    );
+
+    if (payload.scannerControls) {
+      setScannerControls(payload.scannerControls);
+    } else {
+      setScannerControls((prev) => ({
+        ...prev,
+        autoPaperTradeEnabled: nextSnap.autoPaperTradingEnabled,
+        entriesPaused: nextSnap.entriesPaused,
+        killSwitchActive: nextSnap.killSwitchActive,
+        killSwitchState: nextSnap.killSwitchState,
+      }));
+    }
+
+    if (payload.fiveMinuteObservation) {
+      setFiveMinuteObservation({
+        observationOnly:
+          payload.fiveMinuteObservation.observationOnly !== false,
+        paperTradeExecutionDisabled:
+          payload.fiveMinuteObservation.paperTradeExecutionDisabled !== false,
+        schedulerExecutionEnabled:
+          payload.fiveMinuteObservation.schedulerExecutionEnabled === true,
+      });
+    }
+
+    const curSelected = selectedTradeRef.current;
+    if (curSelected) {
+      if (curSelected.kind === "OPEN") {
+        const refreshedOpen = nextSnap.openPaperPositions.find(
+          (p) => p.tradeId === curSelected.trade.tradeId
+        );
+        if (refreshedOpen) {
+          setSelectedTrade({ kind: "OPEN", trade: refreshedOpen });
+        } else {
+          const movedToClosed = nextSnap.tradeHistory.find(
+            (c) => c.tradeId === curSelected.trade.tradeId
+          );
+          if (movedToClosed) {
+            setSelectedTrade({ kind: "CLOSED", trade: movedToClosed });
+          }
+        }
+      } else {
+        const refreshedClosed = nextSnap.tradeHistory.find(
+          (c) => c.tradeId === curSelected.trade.tradeId
+        );
+        if (refreshedClosed) {
+          setSelectedTrade({ kind: "CLOSED", trade: refreshedClosed });
+        }
+      }
+    } else if (nextSnap.openPaperPositions.length > 0) {
+      setSelectedTrade({
+        kind: "OPEN",
+        trade: nextSnap.openPaperPositions[0],
+      });
+    } else if (nextSnap.tradeHistory.length > 0) {
+      setSelectedTrade({
+        kind: "CLOSED",
+        trade: nextSnap.tradeHistory[0],
+      });
+    }
+  };
+
+  const fetchPaperDeskSnapshot = async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const res = await fetch("/api/paper/auto-breakout", {
+      const headers = await getPaperApiAuthHeaders();
+      const res = await fetch("/api/paper/auto-breakout?live=1", {
         cache: "no-store",
+        headers,
         signal: controller.signal,
       });
       let json: {
@@ -298,6 +483,11 @@ export function DedicatedPaperTradingDeskView({
         error?: string;
         snapshot?: Phase15AutomatedPaperSnapshot;
         scannerControls?: Phase22ScannerMonitoringStatus;
+        intradaySeriesBySymbol?: Record<string, PaperChartPricePoint[]>;
+        feedStatus?: {
+          connectionStatus?: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+          lastSyncAtIso?: string | null;
+        };
       } | null = null;
       try {
         json = (await res.json()) as {
@@ -305,6 +495,16 @@ export function DedicatedPaperTradingDeskView({
           error?: string;
           snapshot?: Phase15AutomatedPaperSnapshot;
           scannerControls?: Phase22ScannerMonitoringStatus;
+          fiveMinuteObservation?: {
+            observationOnly?: boolean;
+            paperTradeExecutionDisabled?: boolean;
+            schedulerExecutionEnabled?: boolean;
+          };
+          intradaySeriesBySymbol?: Record<string, PaperChartPricePoint[]>;
+          feedStatus?: {
+            connectionStatus?: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+            lastSyncAtIso?: string | null;
+          };
         };
       } catch {
         json = null;
@@ -315,53 +515,7 @@ export function DedicatedPaperTradingDeskView({
             `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
-      setSnapshot(json.snapshot);
-      if (json.scannerControls) {
-        setScannerControls(json.scannerControls);
-      } else {
-        setScannerControls((prev) => ({
-          ...prev,
-          autoPaperTradeEnabled: json.snapshot!.autoPaperTradingEnabled,
-          entriesPaused: json.snapshot!.entriesPaused,
-          killSwitchActive: json.snapshot!.killSwitchActive,
-          killSwitchState: json.snapshot!.killSwitchState,
-        }));
-      }
-
-      if (selectedTrade) {
-        if (selectedTrade.kind === "OPEN") {
-          const refreshedOpen = json.snapshot.openPaperPositions.find(
-            (p) => p.tradeId === selectedTrade.trade.tradeId
-          );
-          if (refreshedOpen) {
-            setSelectedTrade({ kind: "OPEN", trade: refreshedOpen });
-          } else {
-            const movedToClosed = json.snapshot.tradeHistory.find(
-              (c) => c.tradeId === selectedTrade.trade.tradeId
-            );
-            if (movedToClosed) {
-              setSelectedTrade({ kind: "CLOSED", trade: movedToClosed });
-            }
-          }
-        } else {
-          const refreshedClosed = json.snapshot.tradeHistory.find(
-            (c) => c.tradeId === selectedTrade.trade.tradeId
-          );
-          if (refreshedClosed) {
-            setSelectedTrade({ kind: "CLOSED", trade: refreshedClosed });
-          }
-        }
-      } else if (json.snapshot.openPaperPositions.length > 0) {
-        setSelectedTrade({
-          kind: "OPEN",
-          trade: json.snapshot.openPaperPositions[0],
-        });
-      } else if (json.snapshot.tradeHistory.length > 0) {
-        setSelectedTrade({
-          kind: "CLOSED",
-          trade: json.snapshot.tradeHistory[0],
-        });
-      }
+      applyIncomingPayload(json);
     } catch (err: unknown) {
       const msg =
         err instanceof Error && err.name === "AbortError"
@@ -369,17 +523,88 @@ export function DedicatedPaperTradingDeskView({
           : err instanceof Error
           ? err.message
           : "Failed to load Paper Trading Desk data";
-      setError(msg);
+      if (!silent) setError(msg);
+      setFeedConnection("DISCONNECTED");
     } finally {
       clearTimeout(timer);
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!initialSnapshot) {
-      void fetchPaperDeskSnapshot();
-    }
+    if (initialSnapshot) return;
+
+    void fetchPaperDeskSnapshot(false);
+
+    // Subscribe to authenticated live SSE stream using fetch + Authorization header
+    const streamController = new AbortController();
+    const startAuthenticatedSse = async () => {
+      try {
+        const headers = await getPaperApiAuthHeaders();
+        const res = await fetch("/api/paper/live-stream", {
+          headers,
+          cache: "no-store",
+          signal: streamController.signal,
+        });
+        if (!res.ok || !res.body) {
+          setFeedConnection("RECONNECTING");
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!streamController.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("data: "));
+            if (!dataLine) continue;
+            try {
+              const parsed = JSON.parse(dataLine.slice(6)) as {
+                ok?: boolean;
+                snapshot?: Phase15AutomatedPaperSnapshot;
+                scannerControls?: Phase22ScannerMonitoringStatus;
+                intradaySeriesBySymbol?: Record<string, PaperChartPricePoint[]>;
+                feedStatus?: {
+                  connectionStatus?: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+                  lastSyncAtIso?: string | null;
+                };
+                serverTimestampIso?: string;
+              };
+              if (parsed?.ok && parsed.snapshot) {
+                applyIncomingPayload(parsed);
+                setLoading(false);
+              } else if (parsed?.ok === false) {
+                setFeedConnection("RECONNECTING");
+              }
+            } catch {
+              // ignore malformed SSE frame
+            }
+          }
+        }
+      } catch {
+        if (!streamController.signal.aborted) {
+          setFeedConnection("RECONNECTING");
+        }
+      }
+    };
+    void startAuthenticatedSse();
+
+    // Fallback safety poll every 10s in case SSE is buffered by an intermediate proxy
+    const fallbackTimer = setInterval(() => {
+      void fetchPaperDeskSnapshot(true);
+    }, 10_000);
+
+    return () => {
+      streamController.abort();
+      clearInterval(fallbackTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSnapshot]);
 
   const handleAverageOpenPosition = async (pos: Phase15EnrichedOpenPosition) => {
@@ -387,9 +612,12 @@ export function DedicatedPaperTradingDeskView({
     setError(null);
     setNotice(null);
     try {
+      const headers = await getPaperApiAuthHeaders({
+        "Content-Type": "application/json",
+      });
       const res = await fetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           action: "AVERAGE_OPEN_POSITION",
           tradeId: pos.tradeId,
@@ -445,9 +673,12 @@ export function DedicatedPaperTradingDeskView({
     const currentlyOn =
       snapshot.autoPaperTradingEnabled || scannerControls.autoPaperTradeEnabled;
     try {
+      const headers = await getPaperApiAuthHeaders({
+        "Content-Type": "application/json",
+      });
       const res = await fetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           action: currentlyOn
             ? "STOP_AUTO_PAPER_TRADING"
@@ -492,9 +723,12 @@ export function DedicatedPaperTradingDeskView({
     setError(null);
     setNotice(null);
     try {
+      const headers = await getPaperApiAuthHeaders({
+        "Content-Type": "application/json",
+      });
       const res = await fetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           action: "CLOSE_POSITION_MANUALLY",
           tradeId: pos.tradeId,
@@ -532,6 +766,18 @@ export function DedicatedPaperTradingDeskView({
       setActionLoading(false);
     }
   };
+
+  const allModalTrades = useMemo<PaperModalTradeSelection[]>(() => {
+    if (!snapshot) return [];
+    return [
+      ...snapshot.openPaperPositions.map(
+        (trade): PaperModalTradeSelection => ({ kind: "OPEN", trade })
+      ),
+      ...snapshot.tradeHistory.map(
+        (trade): PaperModalTradeSelection => ({ kind: "CLOSED", trade })
+      ),
+    ];
+  }, [snapshot]);
 
   const filteredOpenPositions = useMemo(() => {
     if (
@@ -637,22 +883,45 @@ export function DedicatedPaperTradingDeskView({
         >
           <button
             type="button"
-            disabled={actionLoading}
+            disabled={loading || actionLoading}
             onClick={() => void handleToggleAutoPaperTrading()}
             data-testid="phase22-auto-paper-toggle-btn"
             className={`px-2.5 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-50 ${
-              snapshot.autoPaperTradingEnabled ||
+              !loading &&
+              snapshot.autoPaperTradingEnabled &&
               scannerControls.autoPaperTradeEnabled
                 ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
                 : "bg-slate-900 text-amber-300 border-amber-500/30"
             }`}
           >
             Auto Paper Trading:{" "}
-            {snapshot.autoPaperTradingEnabled ||
-            scannerControls.autoPaperTradeEnabled
+            {loading
+              ? "OFF (SYNCING...)"
+              : snapshot.autoPaperTradingEnabled &&
+                scannerControls.autoPaperTradeEnabled
               ? "ON"
               : "OFF"}
           </button>
+
+          <span
+            data-testid="phase26212-scheduler-observation-badge"
+            className="px-2.5 py-1 rounded-lg border font-bold bg-amber-500/15 text-amber-300 border-amber-500/40"
+          >
+            5m Scheduler:{" "}
+            {fiveMinuteObservation.observationOnly ||
+            !fiveMinuteObservation.schedulerExecutionEnabled
+              ? "OBSERVATION ONLY"
+              : "EXECUTION ENABLED"}
+          </span>
+
+          {snapshot.persistenceHealthy === false && (
+            <span
+              data-testid="phase26212-persistence-warning"
+              className="px-2.5 py-1 rounded-lg border font-bold bg-rose-500/20 text-rose-200 border-rose-500/40"
+            >
+              Persistence Fail-Safe ({snapshot.persistenceStatus ?? "UNAVAILABLE"}): Auto Paper Trading Disabled
+            </span>
+          )}
 
           <span
             className={`px-2.5 py-1 rounded-lg border font-bold ${
@@ -718,9 +987,37 @@ export function DedicatedPaperTradingDeskView({
             )}
           </div>
 
+          {/* Phase 25 — Live Market Stream & Sync Timestamp Indicator */}
+          <div
+            data-testid="phase25-live-feed-status"
+            className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 font-bold ${
+              feedConnection === "CONNECTED"
+                ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                : feedConnection === "RECONNECTING"
+                ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+            }`}
+          >
+            {feedConnection === "DISCONNECTED" ? (
+              <WifiOff className="w-3 h-3" />
+            ) : (
+              <Radio className="w-3 h-3" />
+            )}
+            <span>
+              {feedConnection === "CONNECTED"
+                ? "LIVE STREAM"
+                : feedConnection}
+            </span>
+            {lastLiveSyncIso && (
+              <span className="text-[10px] font-normal text-slate-400">
+                ({fmtDateTime(lastLiveSyncIso)})
+              </span>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => void fetchPaperDeskSnapshot()}
+            onClick={() => void fetchPaperDeskSnapshot(false)}
             disabled={loading}
             className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
           >
@@ -731,137 +1028,138 @@ export function DedicatedPaperTradingDeskView({
       </div>
 
       {/* Section 2 & 6 — Compact Portfolio Overview & P&L Presentation Cards (8 Cards, 100% Backend Data) */}
-      <div
-        className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5"
-        data-testid="phase22-portfolio-overview-cards"
-      >
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Starting Balance
-          </div>
-          <div className="text-sm font-bold text-slate-100 mt-1">
-            {fmtInr(performance.startingCapitalInr)}
-          </div>
-          <div className="text-[10px] text-slate-500">
-            Avail: {fmtInr(performance.availableCapitalInr)}
-          </div>
-        </div>
-
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Current Equity
-          </div>
-          <div className="text-sm font-bold text-slate-100 mt-1">
-            {fmtInr(performance.currentEquityInr)}
-          </div>
-          <div className="text-[10px] text-slate-500">
-            Invested: {fmtInr(performance.allocatedCapitalInr)}
-          </div>
-        </div>
-
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Total Realized P&amp;L
-          </div>
+      {(() => {
+        const totalMarketValueInr = snapshot.openPaperPositions.reduce(
+          (acc, p) =>
+            acc +
+            (p.currentMarketValueInr ??
+              round2Local(p.currentMarketPrice * (p.totalQuantity ?? p.quantity))),
+          0
+        );
+        return (
           <div
-            className={`text-sm font-bold mt-1 ${pnlTextColor(
-              performance.realizedPnlInr
-            )}`}
+            className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5"
+            data-testid="phase22-portfolio-overview-cards"
           >
-            {fmtSignedInr(performance.realizedPnlInr)}
-          </div>
-          <div className="text-[10px] text-slate-500">
-            Today&apos;s P&amp;L:{" "}
-            <span className={pnlTextColor(performance.totalDailyPnlInr)}>
-              {fmtSignedInr(performance.totalDailyPnlInr)}
-            </span>
-          </div>
-        </div>
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Total Invested Capital
+              </div>
+              <div className="text-sm font-bold text-slate-100 mt-1">
+                {fmtInr(performance.allocatedCapitalInr)}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Starting Balance: {fmtInr(performance.startingCapitalInr)} · Avail:{" "}
+                {fmtInr(performance.availableCapitalInr)}
+              </div>
+            </div>
 
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Unrealized P&amp;L
-          </div>
-          <div
-            className={`text-sm font-bold mt-1 ${pnlTextColor(
-              performance.unrealizedPnlInr
-            )}`}
-          >
-            {fmtSignedInr(performance.unrealizedPnlInr)}
-          </div>
-          <div className="text-[10px] text-slate-500">
-            Open Risk: {fmtInr(performance.openRiskAtStopInr)}
-          </div>
-        </div>
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Current Market Value
+              </div>
+              <div className="text-sm font-bold text-slate-100 mt-1 transition-colors duration-300">
+                {fmtInr(totalMarketValueInr)}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Current Equity: {fmtInr(performance.currentEquityInr)}
+              </div>
+            </div>
 
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Total P&amp;L (Overall)
-          </div>
-          <div
-            className={`text-sm font-bold mt-1 ${pnlTextColor(
-              performance.overallPaperAccountPnlInr
-            )}`}
-          >
-            {fmtSignedInr(performance.overallPaperAccountPnlInr)}
-          </div>
-          <div
-            className={`text-[10px] ${pnlTextColor(
-              performance.overallPaperAccountPnlPct
-            )}`}
-          >
-            {fmtSignedPct(performance.overallPaperAccountPnlPct)}
-          </div>
-        </div>
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Total Unrealized P&amp;L
+              </div>
+              <div
+                className={`text-sm font-bold mt-1 transition-colors duration-300 ${pnlTextColor(
+                  performance.unrealizedPnlInr
+                )}`}
+              >
+                {fmtSignedInr(performance.unrealizedPnlInr)}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Open Risk: {fmtInr(performance.openRiskAtStopInr)}
+              </div>
+            </div>
 
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Open Positions
-          </div>
-          <div className="text-sm font-bold text-slate-100 mt-1">
-            {performance.openPositionsCount}
-          </div>
-          <div className="text-[10px] text-slate-500">
-            ₹1L Init / ₹1.5L Max
-          </div>
-        </div>
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Total Realized P&amp;L
+              </div>
+              <div
+                className={`text-sm font-bold mt-1 ${pnlTextColor(
+                  performance.realizedPnlInr
+                )}`}
+              >
+                {fmtSignedInr(performance.realizedPnlInr)}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Today&apos;s P&amp;L:{" "}
+                <span className={pnlTextColor(performance.totalDailyPnlInr)}>
+                  {fmtSignedInr(performance.totalDailyPnlInr)}
+                </span>
+              </div>
+            </div>
 
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">
-            Total Closed Trades
-          </div>
-          <div className="text-sm font-bold text-slate-100 mt-1">
-            {performance.totalClosedTradesCount}
-          </div>
-          <div className="text-[10px] text-slate-400">
-            <span className="text-emerald-400">
-              {performance.winningTradesCount}W
-            </span>{" "}
-            /{" "}
-            <span className="text-rose-400">
-              {performance.losingTradesCount}L
-            </span>
-          </div>
-        </div>
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Total P&amp;L (Overall)
+              </div>
+              <div
+                className={`text-sm font-bold mt-1 transition-colors duration-300 ${pnlTextColor(
+                  performance.overallPaperAccountPnlInr
+                )}`}
+              >
+                {fmtSignedInr(performance.overallPaperAccountPnlInr)}
+              </div>
+              <div
+                className={`text-[10px] ${pnlTextColor(
+                  performance.overallPaperAccountPnlPct
+                )}`}
+              >
+                {fmtSignedPct(performance.overallPaperAccountPnlPct)}
+              </div>
+            </div>
 
-        <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase">Win Rate</div>
-          <div
-            className={`text-sm font-bold mt-1 ${
-              performance.totalClosedTradesCount === 0
-                ? "text-slate-200"
-                : performance.winRatePct >= 50
-                ? "text-emerald-400"
-                : "text-rose-400"
-            }`}
-          >
-            {performance.winRatePct.toFixed(1)}%
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Open Positions
+              </div>
+              <div className="text-sm font-bold text-slate-100 mt-1">
+                {performance.openPositionsCount}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                ₹1L Init / ₹1.5L Max
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Winning Trades
+              </div>
+              <div className="text-sm font-bold text-emerald-400 mt-1">
+                {performance.winningTradesCount}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Win Rate: {performance.winRatePct.toFixed(1)}%
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#0d1322] border border-slate-800">
+              <div className="text-[10px] text-slate-400 uppercase">
+                Losing Trades
+              </div>
+              <div className="text-sm font-bold text-rose-400 mt-1">
+                {performance.losingTradesCount}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                Total Closed Trades: {performance.totalClosedTradesCount} · PF:{" "}
+                {performance.profitFactor.toFixed(2)}
+              </div>
+            </div>
           </div>
-          <div className="text-[10px] text-slate-500">
-            PF: {performance.profitFactor.toFixed(2)}
-          </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Feedback Banner */}
       {error && (
@@ -966,19 +1264,20 @@ export function DedicatedPaperTradingDeskView({
                   <table className="w-full text-left border-collapse text-[11px]">
                     <thead>
                       <tr className="bg-slate-900 text-slate-400 border-b border-slate-800 uppercase text-[10px]">
-                        <th className="py-2.5 px-2.5">Stock Symbol</th>
-                        <th className="py-2.5 px-2.5">Entry Date/Time</th>
-                        <th className="py-2.5 px-2.5">Orig / Avg Entry</th>
-                        <th className="py-2.5 px-2.5">Current Price</th>
-                        <th className="py-2.5 px-2.5">Quantity</th>
-                        <th className="py-2.5 px-2.5">
-                          Invested (Init / Avg / Total)
-                        </th>
-                        <th className="py-2.5 px-2.5">Stop Loss</th>
-                        <th className="py-2.5 px-2.5">Take Profit</th>
-                        <th className="py-2.5 px-2.5">Unrealized P&amp;L</th>
-                        <th className="py-2.5 px-2.5">P&amp;L %</th>
-                        <th className="py-2.5 px-2.5 text-right">Status</th>
+                        <th className="py-2.5 px-2">Symbol</th>
+                        <th className="py-2.5 px-2">Strategy</th>
+                        <th className="py-2.5 px-2">Direction</th>
+                        <th className="py-2.5 px-2">Entry Price</th>
+                        <th className="py-2.5 px-2">Live Price</th>
+                        <th className="py-2.5 px-2">Quantity</th>
+                        <th className="py-2.5 px-2">Invested</th>
+                        <th className="py-2.5 px-2">Market Value</th>
+                        <th className="py-2.5 px-2">Unrealized P&amp;L</th>
+                        <th className="py-2.5 px-2">P&amp;L %</th>
+                        <th className="py-2.5 px-2">Stop Loss</th>
+                        <th className="py-2.5 px-2">Target</th>
+                        <th className="py-2.5 px-2">Status</th>
+                        <th className="py-2.5 px-2 text-right">Data</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
@@ -996,13 +1295,22 @@ export function DedicatedPaperTradingDeskView({
                         const totalInv =
                           pos.totalInvestedInr ?? pos.allocatedCapitalInr;
                         const totalQty = pos.totalQuantity ?? pos.quantity;
+                        const mktVal =
+                          pos.currentMarketValueInr ??
+                          round2Local(pos.currentMarketPrice * totalQty);
+                        const tickDir = priceTickDirection[pos.symbol] ?? "FLAT";
+                        const freshnessBadge = formatDataFreshnessLabel(
+                          pos.dataFreshness,
+                          feedConnection
+                        );
 
                         return (
                           <tr
                             key={pos.tradeId}
-                            onClick={() =>
-                              setSelectedTrade({ kind: "OPEN", trade: pos })
-                            }
+                            onClick={() => {
+                              setSelectedTrade({ kind: "OPEN", trade: pos });
+                              setIsTradeModalOpen(true);
+                            }}
                             data-testid={`phase22-open-row-${pos.symbol}`}
                             className={`cursor-pointer transition ${
                               isSelected
@@ -1010,29 +1318,62 @@ export function DedicatedPaperTradingDeskView({
                                 : "hover:bg-slate-900/60"
                             }`}
                           >
-                            <td className="py-2.5 px-2.5">
+                            <td className="py-2.5 px-2">
                               <div className="font-bold text-slate-100">
                                 {pos.symbol}
                               </div>
-                              <div className="text-[10px] text-slate-400 truncate max-w-[120px]">
+                              <div className="text-[10px] text-slate-400 truncate max-w-[110px]">
                                 {pos.companyName}
                               </div>
                             </td>
-                            <td className="py-2.5 px-2.5 text-slate-300">
-                              {fmtDateTime(pos.openedAtIso)}
+                            <td className="py-2.5 px-2 text-slate-300 max-w-[130px] truncate">
+                              {pos.strategy}
                             </td>
-                            <td className="py-2.5 px-2.5">
+                            <td className="py-2.5 px-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                  pos.side === "LONG"
+                                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                    : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                                }`}
+                              >
+                                {pos.side}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-2">
                               <div className="text-slate-100 font-bold">
-                                Avg: {fmtInr(avgEntry)}
+                                {fmtInr(origEntry)}
                               </div>
-                              <div className="text-[10px] text-slate-400">
-                                Orig: {fmtInr(origEntry)}
+                              {avgCap > 0 && (
+                                <div className="text-[9px] text-cyan-300">
+                                  Avg: {fmtInr(avgEntry)}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2 font-bold">
+                              <div
+                                className={`flex items-center gap-1 transition-colors duration-300 ${
+                                  tickDir === "UP"
+                                    ? "text-emerald-300"
+                                    : tickDir === "DOWN"
+                                    ? "text-rose-300"
+                                    : "text-slate-100"
+                                }`}
+                              >
+                                <span>{fmtInr(pos.currentMarketPrice)}</span>
+                                {tickDir === "UP" && (
+                                  <span className="text-[9px] text-emerald-400">
+                                    ▲
+                                  </span>
+                                )}
+                                {tickDir === "DOWN" && (
+                                  <span className="text-[9px] text-rose-400">
+                                    ▼
+                                  </span>
+                                )}
                               </div>
                             </td>
-                            <td className="py-2.5 px-2.5 font-bold text-slate-100">
-                              {fmtInr(pos.currentMarketPrice)}
-                            </td>
-                            <td className="py-2.5 px-2.5 font-bold text-slate-200">
+                            <td className="py-2.5 px-2 font-bold text-slate-200">
                               <div>{totalQty}</div>
                               {(pos.averagingCount ?? 0) > 0 && (
                                 <div className="text-[9px] text-cyan-300">
@@ -1041,40 +1382,49 @@ export function DedicatedPaperTradingDeskView({
                                 </div>
                               )}
                             </td>
-                            <td className="py-2.5 px-2.5">
+                            <td className="py-2.5 px-2">
                               <div className="font-bold text-slate-100">
-                                {fmtInr(totalInv)}{" "}
-                                <span className="text-[9px] text-slate-400">
-                                  / ₹1.5L
-                                </span>
+                                {fmtInr(totalInv)}
                               </div>
                               <div className="text-[9px] text-slate-400">
-                                Init: {fmtInr(initInv)} · Avg: {fmtInr(avgCap)}
+                                Init: {fmtInr(initInv)}
+                                {avgCap > 0 ? ` · Avg: ${fmtInr(avgCap)}` : ""}
                               </div>
                             </td>
-                            <td className="py-2.5 px-2.5 text-rose-300 font-bold">
-                              {fmtInr(pos.stopLossPrice)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-emerald-300 font-bold">
-                              {fmtInr(pos.targetPrice)}
+                            <td className="py-2.5 px-2 font-bold text-slate-100 transition-colors duration-300">
+                              {fmtInr(mktVal)}
                             </td>
                             <td
-                              className={`py-2.5 px-2.5 font-bold ${pnlTextColor(
+                              className={`py-2.5 px-2 font-bold transition-colors duration-300 ${pnlTextColor(
                                 pos.unrealizedPnlInr
                               )}`}
                             >
                               {fmtSignedInr(pos.unrealizedPnlInr)}
                             </td>
                             <td
-                              className={`py-2.5 px-2.5 font-bold ${pnlTextColor(
+                              className={`py-2.5 px-2 font-bold transition-colors duration-300 ${pnlTextColor(
                                 pos.unrealizedPnlPct
                               )}`}
                             >
                               {fmtSignedPct(pos.unrealizedPnlPct)}
                             </td>
-                            <td className="py-2.5 px-2.5 text-right">
+                            <td className="py-2.5 px-2 text-rose-300 font-bold">
+                              {fmtInr(pos.stopLossPrice)}
+                            </td>
+                            <td className="py-2.5 px-2 text-emerald-300 font-bold">
+                              {fmtInr(pos.targetPrice)}
+                            </td>
+                            <td className="py-2.5 px-2">
                               <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                                 OPEN
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-2 text-right">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${freshnessBadge.cls}`}
+                                data-testid={`phase25-row-freshness-${pos.symbol}`}
+                              >
+                                {freshnessBadge.label}
                               </span>
                             </td>
                           </tr>
@@ -1137,9 +1487,10 @@ export function DedicatedPaperTradingDeskView({
                         return (
                           <tr
                             key={tr.tradeId}
-                            onClick={() =>
-                              setSelectedTrade({ kind: "CLOSED", trade: tr })
-                            }
+                            onClick={() => {
+                              setSelectedTrade({ kind: "CLOSED", trade: tr });
+                              setIsTradeModalOpen(true);
+                            }}
                             data-testid={`phase22-closed-row-${tr.symbol}`}
                             className={`cursor-pointer transition ${
                               isSelected
@@ -1267,6 +1618,29 @@ export function DedicatedPaperTradingDeskView({
                       <div className="text-[11px] text-slate-400">
                         {pos.companyName} · {pos.tradeId}
                       </div>
+                      {(pos.consolidationLow != null && pos.consolidationHigh != null) && (
+                        <div
+                          className="text-[10px] text-cyan-300/90 mt-0.5"
+                          data-testid="phase22-detail-consolidation-zone"
+                        >
+                          Consolidation Zone: {fmtInr(pos.consolidationLow)} – {fmtInr(pos.consolidationHigh)}
+                          {pos.breakoutTriggerPrice != null && (
+                            <span className="ml-2 text-amber-300">
+                              Trigger: {fmtInr(pos.breakoutTriggerPrice)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {pos.entryPriceSource && (
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          Entry Source: <span className="text-slate-200">{pos.entryPriceSource}</span>
+                          {pos.breakoutTimestampIso && (
+                            <span className="ml-2">
+                              ({fmtDateTime(pos.breakoutTimestampIso)})
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <span className="px-2.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                       OPEN POSITION
@@ -1381,7 +1755,58 @@ export function DedicatedPaperTradingDeskView({
                         {fmtSignedPct(pos.unrealizedPnlPct)}
                       </div>
                     </div>
+                    <div>
+                      <div className="text-slate-400">Risk Amount</div>
+                      <div className="font-bold text-amber-300">
+                        {fmtInr(pos.riskAtStopInr)} ({pos.riskAtStopPct.toFixed(2)}%)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Reward-to-Risk Ratio</div>
+                      <div className="font-bold text-cyan-300">
+                        1:
+                        {Math.abs(avgEntry - pos.stopLossPrice) > 0
+                          ? (
+                              Math.abs(pos.targetPrice - avgEntry) /
+                              Math.abs(avgEntry - pos.stopLossPrice)
+                            ).toFixed(2)
+                          : "2.00"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Data Freshness</div>
+                      <div className="font-bold text-slate-200">
+                        {formatDataFreshnessLabel(pos.dataFreshness, feedConnection).label}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Strategy</div>
+                      <div className="font-bold text-slate-200 truncate">
+                        {pos.strategy}
+                      </div>
+                    </div>
                   </div>
+
+                  {pos.dataFreshness !== "FRESH" && (
+                    <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200">
+                      P&amp;L is based on the last reliable price ({fmtInr(pos.lastReliablePrice)}) because live market data is currently {formatDataFreshnessLabel(pos.dataFreshness, feedConnection).label}.
+                    </div>
+                  )}
+
+                  {/* Phase 25 — Live Price Chart */}
+                  <PaperTradeLivePriceChart
+                    symbol={pos.symbol}
+                    side={pos.side}
+                    entryPrice={origEntry}
+                    currentPrice={pos.currentMarketPrice}
+                    stopLossPrice={pos.stopLossPrice}
+                    targetPrice={pos.targetPrice}
+                    unrealizedPnlInr={pos.unrealizedPnlInr}
+                    unrealizedPnlPct={pos.unrealizedPnlPct}
+                    openedAtIso={pos.openedAtIso}
+                    lastUpdatedIso={pos.lastUpdatedIso}
+                    points={intradaySeriesBySymbol[pos.symbol] ?? []}
+                  />
 
                   {/* Timestamps */}
                   <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-[10px] text-slate-400 space-y-1">
@@ -1589,6 +2014,22 @@ export function DedicatedPaperTradingDeskView({
           )}
         </div>
       </div>
+
+      {isTradeModalOpen && selectedTrade && (
+        <PaperTradeDetailsModal
+          selectedTrade={selectedTrade}
+          allTrades={allModalTrades}
+          feedConnection={feedConnection}
+          priceTickDirection={
+            priceTickDirection[selectedTrade.trade.symbol] ?? "FLAT"
+          }
+          actionLoading={actionLoading}
+          onSelectTrade={(nextTrade) => setSelectedTrade(nextTrade)}
+          onClose={() => setIsTradeModalOpen(false)}
+          onAveragePosition={(pos) => void handleAverageOpenPosition(pos)}
+          onClosePosition={(pos) => void handleClosePositionManually(pos)}
+        />
+      )}
     </div>
   );
 }
