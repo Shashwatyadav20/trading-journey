@@ -78,6 +78,7 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       renderServiceId: process.env.RENDER_SERVICE_ID ? 'CONFIGURED' : null,
       hydrated: snap.persistenceHealthy,
       persistenceStatus: snap.persistenceStatus,
+      persistenceError: snap.persistenceError ?? null,
       openPositionsCount: snap.openPaperPositions.length,
       autoPaperTradingEnabled: snap.autoPaperTradingEnabled,
       entriesPaused: snap.entriesPaused,
