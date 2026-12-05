@@ -349,7 +349,10 @@ export function AIStockPatternAndPaperTradeDashboard({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const res = await fetch("/api/ai/pattern-scanner", {
+      const { authenticatedFetch } = await import(
+        "../../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/ai/pattern-scanner", {
         cache: "no-store",
         signal: controller.signal,
       });
@@ -378,9 +381,15 @@ export function AIStockPatternAndPaperTradeDashboard({
         setSelectedDetailStock(json.snapshot.evaluatedStocks[0]);
       }
     } catch (err: unknown) {
+      const apiCode =
+        err instanceof Error && err.name === "ApiClientError"
+          ? (err as { code?: string }).code
+          : undefined;
       const msg =
         err instanceof Error && err.name === "AbortError"
           ? "AI Stock Pattern Scanner request timed out. Click Refresh to retry."
+          : apiCode
+          ? `[${apiCode}] ${err instanceof Error ? err.message : "Authentication error"}`
           : err instanceof Error
           ? err.message
           : "Failed to load Phase 20/21 AI Stock Pattern snapshot";
@@ -403,7 +412,10 @@ export function AIStockPatternAndPaperTradeDashboard({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/ai/pattern-scanner", {
+      const { authenticatedFetch } = await import(
+        "../../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/ai/pattern-scanner", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

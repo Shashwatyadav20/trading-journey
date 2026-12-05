@@ -140,19 +140,12 @@ export function PaperTradeDetailsModal({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
-      let authHeaders: Record<string, string> = {};
-      try {
-        const { supabase } = await import("../../lib/supabase");
-        const { data } = await supabase.auth.getSession();
-        if (data?.session?.access_token) {
-          authHeaders = { Authorization: `Bearer ${data.session.access_token}` };
-        }
-      } catch {
-        // SSR / test fallback
-      }
-      const res = await fetch(
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch(
         `/api/paper/candles?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}`,
-        { cache: "no-store", headers: authHeaders, signal: controller.signal }
+        { cache: "no-store", signal: controller.signal }
       );
       const json = (await res.json()) as {
         ok?: boolean;

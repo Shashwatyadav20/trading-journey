@@ -206,7 +206,12 @@ export function RiskEmergencyControlDashboard({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/risk/control", { cache: "no-store" });
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/risk/control", {
+        cache: "no-store",
+      });
       const json = await res.json();
       if (!res.ok || !json.ok) {
         throw new Error(json.error ?? "Failed to load Phase 14 Risk Control");
@@ -234,7 +239,10 @@ export function RiskEmergencyControlDashboard({
     setError(null);
     setFeedback(null);
     try {
-      const res = await fetch("/api/risk/control", {
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/risk/control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

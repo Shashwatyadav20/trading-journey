@@ -29,21 +29,10 @@ import {
   type PaperModalTradeSelection,
 } from "./PaperTradeDetailsModal";
 
-async function getPaperApiAuthHeaders(
-  extra?: Record<string, string>
-): Promise<Record<string, string>> {
-  try {
-    const { supabase } = await import("../../lib/supabase");
-    const { data } = await supabase.auth.getSession();
-    const token = data?.session?.access_token;
-    return {
-      ...(extra ?? {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    };
-  } catch {
-    return { ...(extra ?? {}) };
-  }
-}
+import {
+  authenticatedFetch,
+  ApiClientError,
+} from "../../lib/auth/authenticatedFetch";
 import {
   PHASE15_BROKER_EXECUTION,
   PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
@@ -472,10 +461,8 @@ export function DedicatedPaperTradingDeskView({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const headers = await getPaperApiAuthHeaders();
-      const res = await fetch("/api/paper/auto-breakout?live=1", {
+      const res = await authenticatedFetch("/api/paper/auto-breakout?live=1", {
         cache: "no-store",
-        headers,
         signal: controller.signal,
       });
       let json: {
@@ -520,10 +507,12 @@ export function DedicatedPaperTradingDeskView({
       const msg =
         err instanceof Error && err.name === "AbortError"
           ? "Paper Trading Desk request timed out. Click Refresh to retry."
+          : err instanceof ApiClientError
+          ? `[${err.code}] ${err.message}`
           : err instanceof Error
           ? err.message
           : "Failed to load Paper Trading Desk data";
-      if (!silent) setError(msg);
+      if (!silent || err instanceof ApiClientError) setError(msg);
       setFeedConnection("DISCONNECTED");
     } finally {
       clearTimeout(timer);
@@ -540,9 +529,7 @@ export function DedicatedPaperTradingDeskView({
     const streamController = new AbortController();
     const startAuthenticatedSse = async () => {
       try {
-        const headers = await getPaperApiAuthHeaders();
-        const res = await fetch("/api/paper/live-stream", {
-          headers,
+        const res = await authenticatedFetch("/api/paper/live-stream", {
           cache: "no-store",
           signal: streamController.signal,
         });
@@ -612,12 +599,9 @@ export function DedicatedPaperTradingDeskView({
     setError(null);
     setNotice(null);
     try {
-      const headers = await getPaperApiAuthHeaders({
-        "Content-Type": "application/json",
-      });
-      const res = await fetch("/api/paper/auto-breakout", {
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "AVERAGE_OPEN_POSITION",
           tradeId: pos.tradeId,
@@ -673,12 +657,9 @@ export function DedicatedPaperTradingDeskView({
     const currentlyOn =
       snapshot.autoPaperTradingEnabled || scannerControls.autoPaperTradeEnabled;
     try {
-      const headers = await getPaperApiAuthHeaders({
-        "Content-Type": "application/json",
-      });
-      const res = await fetch("/api/paper/auto-breakout", {
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: currentlyOn
             ? "STOP_AUTO_PAPER_TRADING"
@@ -723,12 +704,9 @@ export function DedicatedPaperTradingDeskView({
     setError(null);
     setNotice(null);
     try {
-      const headers = await getPaperApiAuthHeaders({
-        "Content-Type": "application/json",
-      });
-      const res = await fetch("/api/paper/auto-breakout", {
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "CLOSE_POSITION_MANUALLY",
           tradeId: pos.tradeId,

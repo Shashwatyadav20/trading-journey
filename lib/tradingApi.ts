@@ -1,4 +1,4 @@
-import { supabase } from "@/lib/supabase";
+import { getAuthenticatedHeaders } from "./auth/authenticatedFetch";
 
 export interface CreateOrderRequest {
   instrument: string;
@@ -30,17 +30,17 @@ export class TradingAuthError extends Error {
  */
 export class TradingApiClient {
   private async getAuthHeaders(): Promise<HeadersInit> {
-    const { data } = await supabase.auth.getSession();
-    const accessToken = data.session?.access_token;
-
-    if (!accessToken) {
-      throw new TradingAuthError("No active session. Please sign in before trading.");
+    try {
+      return await getAuthenticatedHeaders({
+        "Content-Type": "application/json",
+      });
+    } catch (err) {
+      throw new TradingAuthError(
+        err instanceof Error
+          ? err.message
+          : "No active session. Please sign in before trading."
+      );
     }
-
-    return {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${accessToken}`,
-    };
   }
 
   private getBaseUrl(): string {

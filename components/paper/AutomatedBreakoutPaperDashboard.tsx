@@ -123,7 +123,12 @@ export function AutomatedBreakoutPaperDashboard({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/paper/auto-breakout", { cache: "no-store" });
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
+        cache: "no-store",
+      });
       const json = await res.json();
       if (!res.ok || !json.ok) {
         throw new Error(json.error ?? "Failed to fetch Automated Breakout Paper snapshot");
@@ -153,7 +158,10 @@ export function AutomatedBreakoutPaperDashboard({
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch("/api/paper/auto-breakout", {
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

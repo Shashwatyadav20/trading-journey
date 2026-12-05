@@ -178,7 +178,12 @@ export function PaperTradingOperationsDashboard({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/paper/operations", { cache: "no-store" });
+      const { authenticatedFetch } = await import(
+        "../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/paper/operations", {
+        cache: "no-store",
+      });
       const json = await res.json();
       if (!res.ok || !json.ok) {
         throw new Error(json.error ?? "Failed to fetch Paper Operations status");
