@@ -49,6 +49,54 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       runtimeHealth,
     });
   });
+
+  /**
+   * Read-only AI Stock Swing Paper Trading & Background Worker Health Endpoint.
+   * Safe for monitoring: never exposes Telegram tokens, chat IDs, or DB keys.
+   */
+  fastify.get('/health/paper-trading', async (_request, reply) => {
+    const [
+      { automatedBreakoutPaperTradingEngine },
+      { aiUniverseProductionService },
+      { livePaperMarketFeedService },
+      { isTelegramConfigured },
+    ] = await Promise.all([
+      import('../paper/AutomatedBreakoutPaperTradingEngine'),
+      import('../ai/breakout/AIUniverseProductionService'),
+      import('../paper/LivePaperMarketFeedService'),
+      import('../alerts/telegram/TelegramClient'),
+    ]);
+
+    const snap = automatedBreakoutPaperTradingEngine.getSnapshot();
+    const universeTelemetry = aiUniverseProductionService.getRefreshCursorState();
+
+    return reply.send({
+      status: 'ok',
+      service: 'trading-backend',
+      timestamp: new Date().toISOString(),
+      gitCommitSha: process.env.RENDER_GIT_COMMIT ?? process.env.GIT_COMMIT_SHA ?? null,
+      renderServiceId: process.env.RENDER_SERVICE_ID ? 'CONFIGURED' : null,
+      hydrated: snap.persistenceHealthy,
+      persistenceStatus: snap.persistenceStatus,
+      openPositionsCount: snap.openPaperPositions.length,
+      autoPaperTradingEnabled: snap.autoPaperTradingEnabled,
+      entriesPaused: snap.entriesPaused,
+      scannerStatus: snap.scannerStatus,
+      killSwitchActive: snap.killSwitchActive,
+      killSwitchState: snap.killSwitchState,
+      telegramConfigured: isTelegramConfigured(),
+      telegramStatus: {
+        configured: snap.telegramStatus?.configured ?? isTelegramConfigured(),
+        lastAlertDeliveredAtIso: snap.telegramStatus?.lastAlertDeliveredAtIso ?? null,
+        lastDeliveryError: snap.telegramStatus?.lastDeliveryError ?? null,
+        totalSentCount: snap.telegramStatus?.totalSentCount ?? 0,
+        totalFailedCount: snap.telegramStatus?.totalFailedCount ?? 0,
+      },
+      schedulerRunning: universeTelemetry.schedulerRunning,
+      liveFeedRunning: livePaperMarketFeedService.isBackgroundMonitorRunning(),
+      safetyInvariants: snap.safetyInvariants,
+    });
+  });
 };
 
 export default healthRoutes;

@@ -371,8 +371,8 @@ export function DedicatedPaperTradingDeskView({
           pos.currentMarketPrice > prev
             ? "UP"
             : pos.currentMarketPrice < prev
-            ? "DOWN"
-            : "FLAT";
+              ? "DOWN"
+              : "FLAT";
       } else {
         dirs[pos.symbol] = "FLAT";
       }
@@ -389,8 +389,8 @@ export function DedicatedPaperTradingDeskView({
     }
     setLastLiveSyncIso(
       payload.feedStatus?.lastSyncAtIso ??
-        payload.serverTimestampIso ??
-        nextSnap.generatedAtIso
+      payload.serverTimestampIso ??
+      nextSnap.generatedAtIso
     );
 
     if (payload.scannerControls) {
@@ -537,7 +537,7 @@ export function DedicatedPaperTradingDeskView({
         }
         throw new Error(
           json?.error ??
-            `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
+          `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
       setErrorOnce(null);
@@ -553,10 +553,10 @@ export function DedicatedPaperTradingDeskView({
         err instanceof Error && err.name === "AbortError"
           ? "Paper Trading Desk request timed out. Click Refresh to retry."
           : err instanceof ApiClientError
-          ? `[${err.code}] ${err.message}`
-          : err instanceof Error
-          ? err.message
-          : "Failed to load Paper Trading Desk data";
+            ? `[${err.code}] ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : "Failed to load Paper Trading Desk data";
       setErrorOnce(msg);
       setDataStatus("ERROR");
       setFeedConnection("DISCONNECTED");
@@ -599,8 +599,8 @@ export function DedicatedPaperTradingDeskView({
       if (!res.ok || !json.ok || !json.averaged) {
         throw new Error(
           json.rejectionReason ??
-            json.error ??
-            "Averaging action rejected by risk validation."
+          json.error ??
+          "Averaging action rejected by risk validation."
         );
       }
       if (json.openPosition) {
@@ -658,8 +658,7 @@ export function DedicatedPaperTradingDeskView({
         setScannerControls(json.scannerControls);
       }
       setNotice(
-        `Auto Paper Trading is now ${
-          json.snapshot.autoPaperTradingEnabled ? "ON" : "OFF"
+        `Auto Paper Trading is now ${json.snapshot.autoPaperTradingEnabled ? "ON" : "OFF"
         }.`
       );
     } catch (err: unknown) {
@@ -715,6 +714,42 @@ export function DedicatedPaperTradingDeskView({
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : "Failed to close paper position"
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRetryFailedTelegramAlerts = async () => {
+    setActionLoading(true);
+    setErrorOnce(null);
+    setNotice(null);
+    try {
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "RETRY_FAILED_TELEGRAM_ALERTS" }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        retriedCount?: number;
+        newlySentCount?: number;
+        stillFailedCount?: number;
+        snapshot?: Phase15AutomatedPaperSnapshot;
+      };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error ?? "Failed to retry Telegram alerts");
+      }
+      if (json.snapshot) {
+        setSnapshot(json.snapshot);
+      }
+      setNotice(
+        `Telegram retry: retried ${json.retriedCount ?? 0}, sent ${json.newlySentCount ?? 0}, failed ${json.stillFailedCount ?? 0}.`
+      );
+    } catch (err: unknown) {
+      setErrorOnce(
+        err instanceof Error ? err.message : "Failed to retry Telegram alerts"
       );
     } finally {
       setActionLoading(false);
@@ -840,21 +875,20 @@ export function DedicatedPaperTradingDeskView({
             disabled={loading || actionLoading}
             onClick={() => void handleToggleAutoPaperTrading()}
             data-testid="phase22-auto-paper-toggle-btn"
-            className={`px-2.5 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-50 ${
-              !loading &&
-              snapshot.autoPaperTradingEnabled &&
-              scannerControls.autoPaperTradeEnabled
+            className={`px-2.5 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-50 ${!loading &&
+                snapshot.autoPaperTradingEnabled &&
+                scannerControls.autoPaperTradeEnabled
                 ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
                 : "bg-slate-900 text-amber-300 border-amber-500/30"
-            }`}
+              }`}
           >
             Auto Paper Trading:{" "}
             {loading
               ? "OFF (SYNCING...)"
               : snapshot.autoPaperTradingEnabled &&
                 scannerControls.autoPaperTradeEnabled
-              ? "ON"
-              : "OFF"}
+                ? "ON"
+                : "OFF"}
           </button>
 
           <span
@@ -863,7 +897,7 @@ export function DedicatedPaperTradingDeskView({
           >
             5m Scheduler:{" "}
             {fiveMinuteObservation.observationOnly ||
-            !fiveMinuteObservation.schedulerExecutionEnabled
+              !fiveMinuteObservation.schedulerExecutionEnabled
               ? "OBSERVATION ONLY"
               : "EXECUTION ENABLED"}
           </span>
@@ -878,33 +912,30 @@ export function DedicatedPaperTradingDeskView({
           )}
 
           <span
-            className={`px-2.5 py-1 rounded-lg border font-bold ${
-              scannerControls.patternDetectionEnabled
+            className={`px-2.5 py-1 rounded-lg border font-bold ${scannerControls.patternDetectionEnabled
                 ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
                 : "bg-slate-900 text-slate-400 border-slate-800"
-            }`}
+              }`}
           >
             Pattern Monitoring:{" "}
             {scannerControls.patternDetectionEnabled ? "ON" : "OFF"}
           </span>
 
           <span
-            className={`px-2.5 py-1 rounded-lg border font-bold ${
-              scannerControls.breakoutMonitoringEnabled
+            className={`px-2.5 py-1 rounded-lg border font-bold ${scannerControls.breakoutMonitoringEnabled
                 ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
                 : "bg-slate-900 text-slate-400 border-slate-800"
-            }`}
+              }`}
           >
             Breakout Monitoring:{" "}
             {scannerControls.breakoutMonitoringEnabled ? "ON" : "OFF"}
           </span>
 
           <span
-            className={`px-2.5 py-1 rounded-lg border font-bold ${
-              snapshot.killSwitchActive
+            className={`px-2.5 py-1 rounded-lg border font-bold ${snapshot.killSwitchActive
                 ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
                 : "bg-slate-900 text-emerald-300 border-slate-800"
-            }`}
+              }`}
           >
             Kill Switch:{" "}
             {snapshot.killSwitchActive
@@ -915,11 +946,10 @@ export function DedicatedPaperTradingDeskView({
           {/* Phase 23 Section 6 — Telegram Alert Delivery Status Indicator */}
           <div
             data-testid="phase23-telegram-status-indicator"
-            className={`px-2.5 py-1 rounded-lg border flex flex-wrap items-center gap-2 ${
-              snapshot.telegramStatus?.status === "CONNECTED"
+            className={`px-2.5 py-1 rounded-lg border flex flex-wrap items-center gap-2 ${snapshot.telegramStatus?.status === "CONNECTED"
                 ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
                 : "bg-slate-900 text-slate-300 border-slate-800"
-            }`}
+              }`}
           >
             <span className="font-bold">
               Telegram Alerts:{" "}
@@ -932,12 +962,23 @@ export function DedicatedPaperTradingDeskView({
                 : "None"}
             </span>
             {snapshot.telegramStatus?.lastDeliveryError && (
-              <span
-                data-testid="phase23-telegram-last-error"
-                className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-1.5 py-0.5 rounded"
-              >
-                Last delivery error: {snapshot.telegramStatus.lastDeliveryError}
-              </span>
+              <>
+                <span
+                  data-testid="phase23-telegram-last-error"
+                  className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-1.5 py-0.5 rounded"
+                >
+                  Last delivery error: {snapshot.telegramStatus.lastDeliveryError}
+                </span>
+                <button
+                  type="button"
+                  data-testid="phase26225-retry-telegram-btn"
+                  disabled={actionLoading}
+                  onClick={() => void handleRetryFailedTelegramAlerts()}
+                  className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  Retry Failed Alert
+                </button>
+              </>
             )}
           </div>
 
@@ -951,15 +992,14 @@ export function DedicatedPaperTradingDeskView({
 
           <div
             data-testid="phase25-live-feed-status"
-            className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 font-bold ${
-              dataStatus === "LOADED"
+            className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 font-bold ${dataStatus === "LOADED"
                 ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
                 : dataStatus === "STALE"
-                ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
-                : dataStatus === "ERROR"
-                ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
-                : "bg-slate-900 text-slate-300 border-slate-700"
-            }`}
+                  ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                  : dataStatus === "ERROR"
+                    ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                    : "bg-slate-900 text-slate-300 border-slate-700"
+              }`}
           >
             <WifiOff className="w-3 h-3" />
             <span>Status: {dataStatus}</span>
@@ -1134,7 +1174,7 @@ export function DedicatedPaperTradingDeskView({
               <div className="text-[10px] text-slate-500">
                 Total Closed Trades: {performance.totalClosedTradesCount} · PF:{" "}
                 {performance.profitFactor !== null &&
-                performance.profitFactor !== undefined
+                  performance.profitFactor !== undefined
                   ? performance.profitFactor.toFixed(2)
                   : "—"}
               </div>
@@ -1192,11 +1232,10 @@ export function DedicatedPaperTradingDeskView({
                 data-testid={`phase22-filter-${filterKey
                   .toLowerCase()
                   .replace(/\s+/g, "-")}`}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                  isSelected
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${isSelected
                     ? "bg-cyan-500/20 text-cyan-300 border-cyan-500/40"
                     : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
-                }`}
+                  }`}
               >
                 {filterKey}
               </button>
@@ -1294,11 +1333,10 @@ export function DedicatedPaperTradingDeskView({
                               setIsTradeModalOpen(true);
                             }}
                             data-testid={`phase22-open-row-${pos.symbol}`}
-                            className={`cursor-pointer transition ${
-                              isSelected
+                            className={`cursor-pointer transition ${isSelected
                                 ? "bg-cyan-500/10"
                                 : "hover:bg-slate-900/60"
-                            }`}
+                              }`}
                           >
                             <td className="py-2.5 px-2">
                               <div className="font-bold text-slate-100">
@@ -1313,11 +1351,10 @@ export function DedicatedPaperTradingDeskView({
                             </td>
                             <td className="py-2.5 px-2">
                               <span
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                                  pos.side === "LONG"
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${pos.side === "LONG"
                                     ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                                     : "bg-rose-500/15 text-rose-300 border-rose-500/30"
-                                }`}
+                                  }`}
                               >
                                 {pos.side}
                               </span>
@@ -1334,13 +1371,12 @@ export function DedicatedPaperTradingDeskView({
                             </td>
                             <td className="py-2.5 px-2 font-bold">
                               <div
-                                className={`flex items-center gap-1 transition-colors duration-300 ${
-                                  tickDir === "UP"
+                                className={`flex items-center gap-1 transition-colors duration-300 ${tickDir === "UP"
                                     ? "text-emerald-300"
                                     : tickDir === "DOWN"
-                                    ? "text-rose-300"
-                                    : "text-slate-100"
-                                }`}
+                                      ? "text-rose-300"
+                                      : "text-slate-100"
+                                  }`}
                               >
                                 <span>{fmtInr(pos.currentMarketPrice)}</span>
                                 {tickDir === "UP" && (
@@ -1474,11 +1510,10 @@ export function DedicatedPaperTradingDeskView({
                               setIsTradeModalOpen(true);
                             }}
                             data-testid={`phase22-closed-row-${tr.symbol}`}
-                            className={`cursor-pointer transition ${
-                              isSelected
+                            className={`cursor-pointer transition ${isSelected
                                 ? "bg-cyan-500/10"
                                 : "hover:bg-slate-900/60"
-                            }`}
+                              }`}
                           >
                             <td className="py-2.5 px-2.5">
                               <div className="font-bold text-slate-100">
@@ -1749,9 +1784,9 @@ export function DedicatedPaperTradingDeskView({
                         1:
                         {Math.abs(avgEntry - pos.stopLossPrice) > 0
                           ? (
-                              Math.abs(pos.targetPrice - avgEntry) /
-                              Math.abs(avgEntry - pos.stopLossPrice)
-                            ).toFixed(2)
+                            Math.abs(pos.targetPrice - avgEntry) /
+                            Math.abs(avgEntry - pos.stopLossPrice)
+                          ).toFixed(2)
                           : "2.00"}
                       </div>
                     </div>

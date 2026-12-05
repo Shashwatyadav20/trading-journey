@@ -4,6 +4,10 @@ import { aiStockPatternAndPaperTradeEngine } from "../../../../backend/src/ai/br
 import { livePaperMarketFeedService } from "../../../../backend/src/paper/LivePaperMarketFeedService";
 import { fiveMinuteObservationScheduler } from "../../../../backend/src/ai/breakout/FiveMinuteObservationScheduler";
 import {
+  isTelegramConfigured,
+  sendTelegramMessage,
+} from "../../../../backend/src/alerts/telegram/TelegramClient";
+import {
   authErrorToResponse,
   verifyNextApiAuth,
   type VerifyNextApiDeps,
@@ -282,6 +286,36 @@ export async function handleAutoBreakoutPost(
           ...retryRes,
           snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
         });
+      }
+
+      case "SEND_TELEGRAM_TEST_ALERT": {
+        const nowIso = new Date().toISOString();
+        const messageText = [
+          `[TEST] AI Stock Swing Paper Trading Connectivity Check`,
+          `Strategy: AI Stock Swing Trading`,
+          `Source: Controlled Test (No Paper Trade Created or Modified)`,
+          `Timestamp: ${nowIso}`,
+          `Status: PAPER_TRADING_ONLY (LIVE_TRADING=false)`,
+        ].join("\n");
+        const result = await sendTelegramMessage(messageText, {
+          source: "CONTROLLED_TEST",
+          strategy: "AI Stock Swing Trading",
+          symbol: "ADOR",
+          persistedTradeId: "TEST-CONNECTIVITY-ONLY",
+          eventType: "CONTROLLED_TEST_EVENT",
+        });
+        return NextResponse.json(
+          {
+            ok: result.sent,
+            configured: isTelegramConfigured(),
+            sent: result.sent,
+            blocked: Boolean(result.blocked),
+            reason: result.reason ?? null,
+            error: result.error ?? null,
+            noTradeCreated: true,
+          },
+          { status: result.sent ? 200 : result.blocked ? 403 : 503 }
+        );
       }
 
       default:

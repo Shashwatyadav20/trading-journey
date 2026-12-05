@@ -300,6 +300,10 @@ export class LivePaperMarketFeedService {
       this.monitorTimer = null;
     }
   }
+
+  public isBackgroundMonitorRunning(): boolean {
+    return this.monitorTimer !== null;
+  }
 }
 
 export const livePaperMarketFeedService = new LivePaperMarketFeedService();

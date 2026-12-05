@@ -92,9 +92,11 @@ export function formatPaperTradeOpenedTelegramMessage(params: {
 
   return [
     `🟢 PAPER TRADE OPENED`,
+    `Strategy: AI Stock Swing Trading`,
     `Stock: ${stockDisplay}`,
     `Trade Type: ${pos.side} PAPER TRADE`,
     `Signal: ${params.signalLabel ?? "CONFIRMED BREAKOUT"}`,
+    `Paper Trade ID: ${pos.tradeId}`,
     `Entry: ${fmtTelegramInr(pos.entryPrice)}`,
     `Average Entry: ${fmtTelegramInr(pos.averageEntryPrice ?? pos.entryPrice)}`,
     `Quantity: ${pos.quantity}`,
@@ -145,7 +147,9 @@ export function formatPaperTradeClosedTelegramMessage(params: {
 
   const lines: string[] = [
     header,
+    `Strategy: AI Stock Swing Trading`,
     `Stock: ${stockDisplay}`,
+    `Paper Trade ID: ${j.tradeId}`,
     `Entry: ${fmtTelegramInr(j.entryPrice)}`,
   ];
 
@@ -2857,12 +2861,19 @@ export class AutomatedBreakoutPaperTradingEngine {
         const firstAttemptAtIso = current?.firstAttemptAtIso ?? nowIso;
         let attemptCount = (current?.attemptCount ?? 0) + 1;
 
-        let sendRes = await sendTelegramMessage(params.messageText);
+        const alertCtx = {
+          source: "AI_STOCK_SWING_PAPER" as const,
+          strategy: "AI Stock Swing Trading",
+          symbol: params.symbol,
+          persistedTradeId: params.tradeId,
+          eventType: params.eventType,
+        };
+        let sendRes = await sendTelegramMessage(params.messageText, alertCtx);
 
         // Safe bounded immediate retry (1 retry) when configured but transient network/API failure occurs
-        if (!sendRes.sent && isTelegramConfigured() && attemptCount < 2) {
+        if (!sendRes.sent && !sendRes.blocked && isTelegramConfigured() && attemptCount < 2) {
           attemptCount += 1;
-          sendRes = await sendTelegramMessage(params.messageText);
+          sendRes = await sendTelegramMessage(params.messageText, alertCtx);
         }
 
         const record: Phase23TelegramDeliveryRecord = {

@@ -221,6 +221,24 @@ const start = async () => {
       server.log.warn(`[Scheduler] Failed to bootstrap Strategy03FourHourMonitoringService: ${s034hErr}`);
     }
 
+    // ─── Step 2f: Hydrate Paper Trading Engine from Supabase ──────────────────
+    let hydratedPaperAutoEnabled = false;
+    let hydratedPaperEntriesPaused = false;
+    try {
+      const { automatedBreakoutPaperTradingEngine } = await import(
+        "./paper/AutomatedBreakoutPaperTradingEngine"
+      );
+      await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
+      const paperSnap = automatedBreakoutPaperTradingEngine.getSnapshot();
+      hydratedPaperAutoEnabled = Boolean(paperSnap.autoPaperTradingEnabled);
+      hydratedPaperEntriesPaused = Boolean(paperSnap.entriesPaused);
+      server.log.info(
+        `[PaperEngine] Hydrated from production storage (openPositions=${paperSnap.openPaperPositions.length}, autoPaperTradingEnabled=${hydratedPaperAutoEnabled}, entriesPaused=${hydratedPaperEntriesPaused}, killSwitchActive=${paperSnap.killSwitchActive}).`
+      );
+    } catch (paperHydrateErr) {
+      server.log.warn(`[PaperEngine] Failed to hydrate from production storage: ${paperHydrateErr}`);
+    }
+
     // ─── Step 2g: Hydrate AI Stock Universe & Start Controlled Batch Refresh ──
     try {
       const { aiStockPatternAndPaperTradeEngine } = await import(
@@ -229,6 +247,13 @@ const start = async () => {
       const { aiUniverseProductionService } = await import(
         "./ai/breakout/AIUniverseProductionService"
       );
+      aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+        autoPaperTradeEnabled: hydratedPaperAutoEnabled,
+        entriesPaused: hydratedPaperEntriesPaused,
+        ...(hydratedPaperAutoEnabled
+          ? { patternDetectionEnabled: true, breakoutMonitoringEnabled: true }
+          : {}),
+      });
       const telemetry = await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync();
       server.log.info(
         `[AIUniverse] Hydrated ${telemetry.totalSymbolsEvaluated}/${telemetry.totalUniverseSize} symbols (status=${telemetry.dataStatus}, source=${telemetry.dataSource}).`

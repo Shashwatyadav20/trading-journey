@@ -11,6 +11,10 @@ import {
   type AIStocksBridgeQueryOptions,
 } from "../ai/breakout/AIStocksDataBridgeService";
 import { aiStockPatternAndPaperTradeEngine } from "../ai/breakout/AIStockPatternAndPaperTradeEngine";
+import {
+  isTelegramConfigured,
+  sendTelegramMessage,
+} from "../alerts/telegram/TelegramClient";
 
 export function buildAIBreakoutRoutes(
   engine: AIBreakoutLifecycleEngine = aiBreakoutLifecycleEngine,
@@ -400,6 +404,44 @@ export function buildAIBreakoutRoutes(
           failClosedOnRiskFailure: true,
           snapshot,
         });
+      }
+    );
+
+    /**
+     * POST /api/ai/telegram/test
+     * Sends one clearly labelled [TEST] Telegram connectivity alert without creating or modifying any paper trade.
+     */
+    fastify.post(
+      "/api/ai/telegram/test",
+      { preHandler: [authenticateRequest] },
+      async (request, reply) => {
+        getVerifiedUser(request);
+        const nowIso = new Date().toISOString();
+        const messageText = [
+          `[TEST] AI Stock Swing Paper Trading Connectivity Check (Render Backend)`,
+          `Strategy: AI Stock Swing Trading`,
+          `Source: Controlled Test (No Paper Trade Created or Modified)`,
+          `Timestamp: ${nowIso}`,
+          `Status: PAPER_TRADING_ONLY (LIVE_TRADING=false)`,
+        ].join("\n");
+        const result = await sendTelegramMessage(messageText, {
+          source: "CONTROLLED_TEST",
+          strategy: "AI Stock Swing Trading",
+          symbol: "ADOR",
+          persistedTradeId: "TEST-CONNECTIVITY-ONLY",
+          eventType: "CONTROLLED_TEST_EVENT",
+        });
+        return reply
+          .status(result.sent ? 200 : result.blocked ? 403 : 503)
+          .send({
+            ok: result.sent,
+            configured: isTelegramConfigured(),
+            sent: result.sent,
+            blocked: Boolean(result.blocked),
+            reason: result.reason ?? null,
+            error: result.error ?? null,
+            noTradeCreated: true,
+          });
       }
     );
   };

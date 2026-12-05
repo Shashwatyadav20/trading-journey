@@ -494,14 +494,15 @@ describe("Phase 23 — Automatic Paper Trading Telegram Alert Integration", () =
     // Wait a microtask tick for PineAlertPipeline promise chain
     await new Promise((resolve) => setTimeout(resolve, 20));
 
-    expect(sentTelegramPayloads.length).toBeGreaterThanOrEqual(2);
+    // Phase 26.2.25: Pine/Index (NIFTY) alert is centrally blocked; only AI Stock Swing paper alerts are delivered.
+    expect(sentTelegramPayloads.length).toBe(1);
     const hasPineAlert = sentTelegramPayloads.some((p) =>
       p.text.includes("NIFTY")
     );
     const hasPaperAlert = sentTelegramPayloads.some((p) =>
       p.text.includes("🟢 PAPER TRADE OPENED")
     );
-    expect(hasPineAlert).toBe(true);
+    expect(hasPineAlert).toBe(false);
     expect(hasPaperAlert).toBe(true);
   });
 
