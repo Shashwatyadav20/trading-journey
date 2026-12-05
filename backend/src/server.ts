@@ -48,6 +48,7 @@ const server = Fastify({
 //
 const EXPLICIT_PRODUCTION_ORIGINS = [
   'https://trading-journey-three.vercel.app',
+  'https://trading-journey-ebcrt1irk-shashwat23.vercel.app',
 ];
 
 server.register(cors, {
