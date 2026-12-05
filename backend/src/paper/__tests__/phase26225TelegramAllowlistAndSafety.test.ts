@@ -135,5 +135,27 @@ describe("Phase 26.2.25 — Central Telegram AI Stock Swing Allowlist & Exclusio
     expect(res.sent).toBe(false);
     expect(res.blocked).toBeUndefined();
     expect(res.error).toContain("401");
+    expect(res.error).toContain("Unauthorized");
+  });
+
+  it("7. Sends plain text without Markdown parse_mode so underscores like PAPER_TRADING_ONLY never fail Telegram entity parsing", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    globalThis.fetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const res = await sendTelegramMessage(
+      "[TEST] AI Stock Swing Paper Trading Connectivity Check\nStatus: PAPER_TRADING_ONLY (LIVE_TRADING=false)",
+      {
+        source: "CONTROLLED_TEST",
+        strategy: "AI Stock Swing Trading",
+        symbol: "ADOR",
+        persistedTradeId: "TEST-CONNECTIVITY-ONLY",
+        eventType: "CONTROLLED_TEST_EVENT",
+      }
+    );
+    expect(res.sent).toBe(true);
+    expect(capturedBody.parse_mode).toBeUndefined();
   });
 });

@@ -247,7 +247,6 @@ export async function sendTelegramMessage(
   const body = JSON.stringify({
     chat_id: chatId.trim(),
     text,
-    parse_mode: 'Markdown',
   });
 
   const controller = new AbortController();
@@ -274,9 +273,10 @@ export async function sendTelegramMessage(
       } catch {
         // Ignored — fallback to 'no description'
       }
+      const safeDescription = description.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[REDACTED]');
       // Log only the HTTP status and safe description, never the request URL (which contains the token)
-      console.error(`[TelegramClient] HTTP error: ${res.status} ${res.statusText} - ${description}`);
-      return { sent: false, error: `Telegram API HTTP error: ${res.status}` };
+      console.error(`[TelegramClient] HTTP error: ${res.status} ${res.statusText} - ${safeDescription}`);
+      return { sent: false, error: `Telegram API HTTP error: ${res.status} (${safeDescription})` };
     }
 
     // ── Telegram ok=false ─────────────────────────────────────────────────
