@@ -245,6 +245,10 @@ export class DailyScannerScheduler {
 
       if (options.symbols && options.symbols.length > 0) {
         targetSymbols = options.symbols;
+      } else if (options.candleDataBySymbol) {
+        targetSymbols = Object.keys(options.candleDataBySymbol).map((s) =>
+          s.trim().toUpperCase().replace(/\.NS$/, "")
+        );
       } else if (options.maxSymbols && options.maxSymbols > 0) {
         const offset = options.offset ?? 0;
         targetSymbols = targetSymbols.slice(offset, offset + options.maxSymbols);

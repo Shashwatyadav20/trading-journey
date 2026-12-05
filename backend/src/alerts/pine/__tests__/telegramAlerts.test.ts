@@ -60,6 +60,14 @@ describe("TC-01: Telegram credentials missing", () => {
 
 // ─── 2. TelegramClient: Successful send ──────────────────────────────────────
 
+const APPROVED_TEST_CONTEXT = {
+  source: "CONTROLLED_TEST" as const,
+  strategy: "AI Stock Swing Trading",
+  symbol: "ADOR",
+  persistedTradeId: "TEST-CONNECTIVITY-ONLY",
+  eventType: "CONTROLLED_TEST_EVENT",
+};
+
 describe("TC-02: Successful Telegram send", () => {
   beforeEach(() => {
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "test_token_123");
@@ -78,8 +86,15 @@ describe("TC-02: Successful Telegram send", () => {
     vi.unstubAllGlobals();
   });
 
-  it("returns sent=true on a 200 ok=true response", async () => {
-    const result = await sendTelegramMessage("hello");
+  it("blocks legacy uncontexted Pine alerts by Telegram policy", async () => {
+    const blocked = await sendTelegramMessage("hello");
+    expect(blocked.sent).toBe(false);
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.reason).toBe("MISSING_AI_STOCK_SWING_CONTEXT");
+  });
+
+  it("returns sent=true on a 200 ok=true response for approved AI Stock Swing context", async () => {
+    const result = await sendTelegramMessage("hello", APPROVED_TEST_CONTEXT);
     expect(result.sent).toBe(true);
     expect(result.error).toBeUndefined();
   });
@@ -110,7 +125,7 @@ describe("TC-03: Telegram HTTP failure (non-2xx)", () => {
   });
 
   it("returns sent=false with HTTP status in error (no throw)", async () => {
-    const result = await sendTelegramMessage("test");
+    const result = await sendTelegramMessage("test", APPROVED_TEST_CONTEXT);
     expect(result.sent).toBe(false);
     expect(result.error).toContain("503");
   });
@@ -137,13 +152,13 @@ describe("TC-04: Telegram API ok=false", () => {
   });
 
   it("returns sent=false with Telegram error description (no throw)", async () => {
-    const result = await sendTelegramMessage("test");
+    const result = await sendTelegramMessage("test", APPROVED_TEST_CONTEXT);
     expect(result.sent).toBe(false);
     expect(result.error).toContain("chat not found");
   });
 
   it("error message does NOT contain the token", async () => {
-    const result = await sendTelegramMessage("test");
+    const result = await sendTelegramMessage("test", APPROVED_TEST_CONTEXT);
     expect(result.error).not.toContain("test_token_123");
   });
 });
@@ -163,14 +178,14 @@ describe("TC-05: Network timeout / failure", () => {
   it("returns sent=false on AbortError (timeout) without throwing", async () => {
     const abortErr = new DOMException("The operation was aborted.", "AbortError");
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(abortErr));
-    const result = await sendTelegramMessage("test");
+    const result = await sendTelegramMessage("test", APPROVED_TEST_CONTEXT);
     expect(result.sent).toBe(false);
     expect(result.error).toContain("timed out");
   });
 
   it("returns sent=false on generic network error without throwing", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")));
-    const result = await sendTelegramMessage("test");
+    const result = await sendTelegramMessage("test", APPROVED_TEST_CONTEXT);
     expect(result.sent).toBe(false);
     expect(result.error).toContain("network error");
   });
@@ -203,7 +218,7 @@ describe("TC-06: Correct chat_id usage", () => {
   });
 
   it("sends the configured chat_id in the request body", async () => {
-    await sendTelegramMessage("check");
+    await sendTelegramMessage("check", APPROVED_TEST_CONTEXT);
     expect(capturedBody.chat_id).toBe(CHAT_ID);
   });
 });

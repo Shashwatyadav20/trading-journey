@@ -20,6 +20,7 @@ describe("PHASE 26B — Dhan Real-Time NIFTY Option Chain Integration Test Suite
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     process.env = origEnv;
     vi.restoreAllMocks();
   });
@@ -157,6 +158,9 @@ describe("PHASE 26B — Dhan Real-Time NIFTY Option Chain Integration Test Suite
   // TEST_FUTURE_EXPIRY: 2026-11-27 is always future relative to the fixed test date 2026-10-28.
   // "2020-01-01" is always past. The filter must reject 2020-01-01 and select 2026-11-27.
   it("5. Filters out expired past dates during dynamic expiry discovery", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-28T06:00:00.000Z"));
+    try {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url: any) => {
       const urlStr = url.toString();
       if (urlStr.includes("/expirylist")) {
@@ -184,6 +188,9 @@ describe("PHASE 26B — Dhan Real-Time NIFTY Option Chain Integration Test Suite
 
     expect(res.success).toBe(true);
     expect(res.nearestExpiry).toBe("2026-11-27");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // 6 & 7. Missing underlying Security ID / option Security ID

@@ -235,19 +235,28 @@ describe("SwingTradingEngine — Merged Production Suite", () => {
     });
 
     it("dynamically generates Pullback Setup C when price pulls back near rising 20 EMA", async () => {
-      const candles = makeCandleSeries(40, 4000, 8.0, 1.0);
+      const candles = makeCandleSeries(210, 4000, 2.0, 1.0);
       const len = candles.length;
       const closes = candles.map((c) => c.close);
       const k = 2 / 21;
       let ema20 = closes[0];
       for (let i = 1; i < len; i++) ema20 = closes[i] * k + ema20 * (1 - k);
-      const pullbackPrice = Number((ema20 * 1.005).toFixed(2));
+      const pullbackPrice = Number((ema20 * 1.002).toFixed(2));
+      candles.push({
+        date: "2026-02-19",
+        open: pullbackPrice + 8,
+        high: pullbackPrice + 10,
+        low: pullbackPrice - 12,
+        close: pullbackPrice,
+        volume: 60000,
+      });
+      const reboundClose = Number((ema20 * 1.012).toFixed(2));
       candles.push({
         date: "2026-02-20",
-        open: pullbackPrice + 5,
-        high: pullbackPrice + 12,
-        low: pullbackPrice - 8,
-        close: pullbackPrice + 8,
+        open: pullbackPrice,
+        high: reboundClose + 4,
+        low: Number((ema20 * 0.998).toFixed(2)),
+        close: reboundClose,
         volume: 80000,
       });
 
@@ -255,7 +264,7 @@ describe("SwingTradingEngine — Merged Production Suite", () => {
       expect(sig).not.toBeNull();
       if (sig) {
         expect(sig.symbol).toBe("PERSISTENT");
-        expect(sig.currentPrice).toBe(pullbackPrice + 8);
+        expect(sig.currentPrice).toBe(reboundClose);
         expect(sig.currentPrice).not.toBe(5770.0);
         expect(["SETUP_C_TREND_PULLBACK", "SETUP_B_LIQUIDITY_SWEEP"]).toContain(sig.setupId);
         expect(sig.rewardRiskRatio).toBeGreaterThanOrEqual(1.8);

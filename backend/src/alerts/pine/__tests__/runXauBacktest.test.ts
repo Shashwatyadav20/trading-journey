@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { PineLiquidityEngine } from "../PineLiquidityEngine";
 import { PineSignalEngine } from "../PineSignalEngine";
 import { PineAlertBridge } from "../PineAlertBridge";
@@ -59,9 +59,54 @@ function calculateSMA(prices: number[], period: number, currentIndex: number): n
   return sum / period;
 }
 
+function buildDeterministicXauCandles(count = 240): Candle[] {
+  const baseMs = Date.UTC(2026, 10, 2, 7, 0, 0);
+  const candles: Candle[] = [];
+  let price = 2740;
+  for (let i = 0; i < count; i++) {
+    const ts = new Date(baseMs + i * 15 * 60 * 1000).toISOString();
+    const cycle = i % 24;
+    const open = price;
+    let close = price;
+    let high = price + 2.2;
+    let low = price - 2.2;
+    if (cycle === 6) {
+      low = price - 8.5;
+      close = price + 1.5;
+      high = price + 3.0;
+    } else if (cycle === 14) {
+      high = price + 8.5;
+      close = price - 1.5;
+      low = price - 3.0;
+    } else {
+      const drift = Math.sin(i / 4) * 2.5;
+      close = Number((open + drift).toFixed(2));
+      high = Number((Math.max(open, close) + 2.4).toFixed(2));
+      low = Number((Math.min(open, close) - 2.4).toFixed(2));
+    }
+    candles.push({ timestamp: ts, open, high, low, close, volume: 1200 + (i % 5) * 100 });
+    price = close;
+  }
+  return candles;
+}
+
 describe("Controlled Optimization Experiment: XAU/USD Strategy Variants", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("Runs Control A, Variant B, Variant C, Variant D & Robustness Validation", async () => {
-    // ── 1. Ingest Dataset ─────────────────────────────────────────────────────
+    // ── 1. Ingest Dataset (Mocked offline candles; no live network dependency) ──
+    const mockCandles = buildDeterministicXauCandles(240);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ candles: mockCandles }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+    );
     const url = "https://trading-journeyy-backend.onrender.com/pine/candles/XAU%2FUSD?tf=15";
     const res = await fetch(url);
     expect(res.ok).toBe(true);

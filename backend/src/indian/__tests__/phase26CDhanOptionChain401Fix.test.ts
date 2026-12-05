@@ -18,6 +18,8 @@ describe("PHASE 26C — Dhan Option Chain HTTP 401 Root-Cause Fix", () => {
   const origEnv = { ...process.env };
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-28T06:00:00.000Z"));
     process.env = { ...origEnv };
     process.env.DHAN_CLIENT_ID = "1100112233";
     process.env.DHAN_ACCESS_TOKEN = "test_valid_dhan_access_token_jwt_9999";
@@ -28,6 +30,7 @@ describe("PHASE 26C — Dhan Option Chain HTTP 401 Root-Cause Fix", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     process.env = origEnv;
     vi.restoreAllMocks();
   });

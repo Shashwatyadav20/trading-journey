@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   detectEqualHighsAndLows,
   StructuralPivot,
@@ -176,11 +176,53 @@ describe("Audit Suite: Market Data & Market Structure Correctness", () => {
   // 3. SYMBOL ALIAS MAPPING & CANDLE FETCH RETRY (ZOMATO BUG)
   // ───────────────────────────────────────────────────────────────────────────
   describe("3. Symbol Mapping & Candle Fetch Resilience", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
     it("contains official corporate alias for renamed ZOMATO -> ETERNAL on NSE", () => {
       expect(SYMBOL_ALIASES["ZOMATO"]).toBe("ETERNAL");
     });
 
     it("fetches valid completed candles for ZOMATO using alias ETERNAL without data fabrication", async () => {
+      const count = 260;
+      const baseEpoch = Math.floor(Date.UTC(2025, 10, 1, 9, 15, 0) / 1000);
+      const timestamps = Array.from({ length: count }, (_, i) => baseEpoch + i * 86400);
+      const closes = Array.from({ length: count }, (_, i) => Number((240 + i * 0.2).toFixed(2)));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string | URL) => {
+          const urlStr = String(url);
+          if (urlStr.includes("ETERNAL.NS")) {
+            return new Response(
+              JSON.stringify({
+                chart: {
+                  result: [
+                    {
+                      meta: { symbol: "ETERNAL.NS", regularMarketPrice: closes[closes.length - 1] },
+                      timestamp: timestamps,
+                      indicators: {
+                        quote: [
+                          {
+                            open: closes.map((c) => c - 1),
+                            high: closes.map((c) => c + 2),
+                            low: closes.map((c) => c - 2),
+                            close: closes,
+                            volume: closes.map(() => 1_500_000),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        })
+      );
+
       const data = await fetchLiveStockCandles("ZOMATO");
       expect(data).not.toBeNull();
       expect(data?.candles.length).toBeGreaterThanOrEqual(250);
@@ -189,6 +231,7 @@ describe("Audit Suite: Market Data & Market Structure Correctness", () => {
     });
 
     it("safely returns null and logs warning for non-existent symbols without throwing or fabricating data", async () => {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("Not Found", { status: 404 })));
       const data = await fetchLiveStockCandles("TOTALLY_INVALID_SYMBOL_12345");
       expect(data).toBeNull();
     });

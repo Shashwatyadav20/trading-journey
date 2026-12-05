@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { phase24RuntimeProofEngine } from "../validation/Phase24RuntimeProofEngine";
 import { dhanBrokerAdapter } from "../broker/DhanBrokerAdapter";
 import { nseIndiaOptionChainProvider } from "../market/NseIndiaOptionChainProvider";
@@ -7,14 +7,19 @@ import { hedgingStrategyEngine } from "../strategy/HedgingStrategyEngine";
 
 describe("PHASE 24 — Live Runtime Proof Test Suite", () => {
   const origEnv = { ...process.env };
+  let fakeClockMs = Date.UTC(2026, 9, 28, 6, 0, 0);
 
   beforeEach(() => {
+    fakeClockMs += 60_000;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(fakeClockMs));
     process.env = { ...origEnv };
     niftyMarketProvider.updateSpotPrice(24700, true);
     niftyMarketProvider.setOptionChainProvider(nseIndiaOptionChainProvider);
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     process.env = origEnv;
   });
 

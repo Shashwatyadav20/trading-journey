@@ -146,13 +146,16 @@ describe("PHASE 25 — Live Market Time, Expiry & Greeks Forensic Audit Test Sui
   // 9. Hardcoded gamma (0.003) removed from PaperBrokerAdapter
   // ──────────────────────────────────────────────────────────────────────────
   it("9. PaperBrokerAdapter no longer hardcodes gamma = 0.003 on new positions", () => {
-    process.env.EXECUTION_MODE = "SIMULATED_TEST";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-28T06:00:00.000Z"));
+    try {
+      process.env.EXECUTION_MODE = "SIMULATED_TEST";
 
-    const signal: AutoHedgeSignal = {
-      symbol: "NIFTY",
-      timestamp: new Date().toISOString(),
-      regime: "BULLISH",
-      score: 85,
+      const signal: AutoHedgeSignal = {
+        symbol: "NIFTY",
+        timestamp: new Date().toISOString(),
+        regime: "BULLISH",
+        score: 85,
       action: "BULL_PUT_SPREAD",
       expiry: "2026-10-29",
       spotPrice: 24700,
@@ -172,6 +175,9 @@ describe("PHASE 25 — Live Market Time, Expiry & Greeks Forensic Audit Test Sui
     const pos = paperBrokerAdapter.executePaperOrder("test-user-p25-9", signal);
     // shortLegGamma should be undefined since sellLeg has no gamma property — NOT hardcoded 0.003
     expect(pos.shortLegGamma).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // ──────────────────────────────────────────────────────────────────────────

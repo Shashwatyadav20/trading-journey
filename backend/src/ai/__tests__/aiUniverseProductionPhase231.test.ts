@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AIStockPatternAndPaperTradeEngine,
 } from "../breakout/AIStockPatternAndPaperTradeEngine";
@@ -386,23 +386,35 @@ describe("Phase 23.1 — Production AI Stock Universe Persistence & Live Scanner
     // Re-evaluating same symbol must not duplicate records or open fake trades
     engine.evaluatePersistedUniverseRows([row]);
 
-    const snap = engine.getSnapshot(new Date(refMs).toISOString(), {
-      includeAllUniverseStocks: true,
-    });
-    expect(snap.totalEvaluatedUniverseCount).toBe(1);
-    expect(snap.overviewCounts.confirmedBreakoutsCount).toBe(0);
-    expect(snap.overviewCounts.activePaperTradesCount).toBe(0);
-    expect(snap.safetyInvariants.liveTrading).toBe(false);
-    expect(snap.safetyInvariants.brokerExecution).toBe(false);
-    expect(snap.safetyInvariants.realBrokerOrders).toBe(0);
-
-    const html = renderToStaticMarkup(
-      React.createElement(AIStockPatternAndPaperTradeDashboard, {
-        initialSnapshot: snap,
-      })
+    // Isolate activePaperTradesCount from any local/Supabase singleton state
+    const { PaperTradingOperationsEngine } = await import(
+      "../../paper/PaperTradingOperationsEngine"
     );
-    expect(html).toContain("RELIANCE");
-    expect(html).toContain("50.0% Universe Scanned");
-    expect(html).not.toContain("100% Universe Scanned");
+    const snapSpy = vi
+      .spyOn(PaperTradingOperationsEngine.prototype, "getOpenPositions")
+      .mockReturnValue([]);
+
+    try {
+      const snap = engine.getSnapshot(new Date(refMs).toISOString(), {
+        includeAllUniverseStocks: true,
+      });
+      expect(snap.totalEvaluatedUniverseCount).toBe(1);
+      expect(snap.overviewCounts.confirmedBreakoutsCount).toBe(0);
+      expect(snap.overviewCounts.activePaperTradesCount).toBe(0);
+      expect(snap.safetyInvariants.liveTrading).toBe(false);
+      expect(snap.safetyInvariants.brokerExecution).toBe(false);
+      expect(snap.safetyInvariants.realBrokerOrders).toBe(0);
+
+      const html = renderToStaticMarkup(
+        React.createElement(AIStockPatternAndPaperTradeDashboard, {
+          initialSnapshot: snap,
+        })
+      );
+      expect(html).toContain("RELIANCE");
+      expect(html).toContain("50.0% Universe Scanned");
+      expect(html).not.toContain("100% Universe Scanned");
+    } finally {
+      snapSpy.mockRestore();
+    }
   });
 });

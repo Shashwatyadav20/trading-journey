@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, vi } from "vitest";
+import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   Phase26EGenuineLivePaperValidationEngine,
 } from "../validation/Phase26EGenuineLivePaperValidationEngine";
@@ -16,8 +16,12 @@ import { AutoHedgeSignal, NiftyOptionChain } from "../types";
 
 describe("PHASE 26E — End-to-End Genuine Live Paper Session Validation Suite", () => {
   let engine: Phase26EGenuineLivePaperValidationEngine;
+  let fakeClockMs = Date.UTC(2026, 9, 28, 6, 0, 0);
 
   beforeEach(() => {
+    fakeClockMs += 60_000;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(fakeClockMs));
     vi.restoreAllMocks();
     process.env.PAPER_TRADING = "true";
     process.env.LIVE_TRADING = "false";
