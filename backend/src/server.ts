@@ -46,15 +46,23 @@ const server = Fastify({
 // Development policy (NODE_ENV === 'development'):
 //   - All requests are allowed to ease local iteration.
 //
+const EXPLICIT_PRODUCTION_ORIGINS = [
+  'https://trading-journey-three.vercel.app',
+];
+
 server.register(cors, {
   origin: (origin, cb) => {
     // No origin header (same-origin, curl, server-to-server) → always allow
     if (!origin) return cb(null, true);
 
-    const allowedOrigins = (env.FRONTEND_URL || '')
+    const envOrigins = (env.FRONTEND_URL || '')
       .split(',')
       .map((o) => o.trim().replace(/\/$/, ''))
       .filter(Boolean);
+
+    const allowedOrigins = Array.from(
+      new Set([...EXPLICIT_PRODUCTION_ORIGINS, ...envOrigins])
+    );
 
     const cleanOrigin = origin.replace(/\/$/, '');
 
@@ -63,17 +71,20 @@ server.register(cors, {
       return cb(null, true);
     }
 
-    // Production: only explicitly configured origins
+    // Production: only explicitly configured origins (never wildcard *)
     if (allowedOrigins.includes(cleanOrigin)) {
       return cb(null, true);
     }
 
     server.log.warn(
-      `[CORS] Rejected origin: ${origin} (FRONTEND_URL: ${env.FRONTEND_URL})`
+      `[CORS] Rejected origin: ${origin} (allowed: ${allowedOrigins.join(', ')})`
     );
-    return cb(new Error('Not allowed by CORS'), false);
+    return cb(null, false);
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Authorization', 'Content-Type'],
+  credentials: true,
+  optionsSuccessStatus: 204,
 });
 
 // Register WebSocket
