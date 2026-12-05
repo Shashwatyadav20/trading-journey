@@ -311,7 +311,10 @@ export function AIStockPatternAndPaperTradeDashboard({
   const [snapshot, setSnapshot] = useState<Phase20PatternScannerSnapshot>(
     initialSnapshot ?? DEFAULT_EMPTY_SNAPSHOT
   );
-  const [loading, setLoading] = useState<boolean>(!initialSnapshot);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [hasLoadedData, setHasLoadedData] = useState<boolean>(
+    Boolean(initialSnapshot)
+  );
   const [error, setError] = useState<string | null>(null);
   const [selectedDetailStock, setSelectedDetailStock] =
     useState<Phase20EvaluatedStockPatternRecord | null>(
@@ -347,7 +350,7 @@ export function AIStockPatternAndPaperTradeDashboard({
     setLoading(true);
     setError(null);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
+    const timer = setTimeout(() => controller.abort(), 25_000);
     try {
       const { authenticatedFetch } = await import(
         "../../../lib/auth/authenticatedFetch"
@@ -377,6 +380,7 @@ export function AIStockPatternAndPaperTradeDashboard({
         );
       }
       setSnapshot(json.snapshot);
+      setHasLoadedData(true);
       if (!selectedDetailStock && json.snapshot.evaluatedStocks.length > 0) {
         setSelectedDetailStock(json.snapshot.evaluatedStocks[0]);
       }
@@ -522,6 +526,7 @@ export function AIStockPatternAndPaperTradeDashboard({
         )
       : 0;
   const isUniverseUnavailable =
+    hasLoadedData &&
     !loading &&
     (actualEvaluatedCount === 0 ||
       universeTelemetry?.dataStatus === "UNAVAILABLE");
@@ -671,10 +676,24 @@ export function AIStockPatternAndPaperTradeDashboard({
             <span>Emergency Kill Switch</span>
           </button>
 
+          {!hasLoadedData && (
+            <button
+              type="button"
+              onClick={() => void loadSnapshot()}
+              disabled={loading}
+              data-testid="phase26224-ai-load-data-btn"
+              className="px-2.5 py-1 rounded-lg text-[11px] font-mono bg-cyan-600 hover:bg-cyan-500 text-white font-bold border border-cyan-400/40 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+              <span>Load Data</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void loadSnapshot()}
-            className="px-2.5 py-1 rounded-lg text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1 cursor-pointer"
+            disabled={loading}
+            className="px-2.5 py-1 rounded-lg text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>
@@ -748,7 +767,9 @@ export function AIStockPatternAndPaperTradeDashboard({
           >
             {actualEvaluatedCount > 0
               ? `${actualScanPct.toFixed(1)}% Universe Scanned (${universeTelemetry?.validMarketDataCount ?? actualEvaluatedCount} Valid)`
-              : "0.0% Universe Scanned (Unavailable)"}
+              : hasLoadedData
+              ? "0.0% Universe Scanned (Unavailable)"
+              : "Not Loaded — Click Load Data"}
           </div>
         </div>
 

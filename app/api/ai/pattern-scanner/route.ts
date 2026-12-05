@@ -3,6 +3,7 @@ import {
   aiStockPatternAndPaperTradeEngine,
   type Phase20StockEvaluationInput,
 } from "../../../../backend/src/ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { automatedBreakoutPaperTradingEngine } from "../../../../backend/src/paper/AutomatedBreakoutPaperTradingEngine";
 import { fiveMinuteObservationScheduler } from "../../../../backend/src/ai/breakout/FiveMinuteObservationScheduler";
 import {
   authErrorToResponse,
@@ -27,8 +28,17 @@ export async function handlePatternScannerGet(
         ? Math.min(limitParam, 2500)
         : 120;
 
-    await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
-      forceReload,
+    await Promise.all([
+      aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
+        forceReload,
+      }),
+      automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync(),
+    ]);
+
+    const paperSnap = automatedBreakoutPaperTradingEngine.getSnapshot();
+    aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+      autoPaperTradeEnabled: paperSnap.autoPaperTradingEnabled,
+      entriesPaused: paperSnap.entriesPaused,
     });
 
     const snapshot = aiStockPatternAndPaperTradeEngine.getSnapshot(
