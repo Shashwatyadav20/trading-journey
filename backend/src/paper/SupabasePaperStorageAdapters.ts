@@ -462,6 +462,96 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     return { ok: true, version: 1 };
   }
 
+  public async saveStateWithRetry(
+    state: Phase15PersistedState,
+    opts?: { maxRetries?: number; baseDelayMs?: number }
+  ): Promise<{ ok: boolean; error?: string; version?: number; attempts: number }> {
+    const maxRetries = Math.max(0, opts?.maxRetries ?? 4);
+    const baseDelayMs = Math.max(1, opts?.baseDelayMs ?? 40);
+
+    const firstRes = await this.saveStateWithOptimisticLock(state);
+    if (firstRes.ok || !firstRes.error?.startsWith("VERSION_CONFLICT")) {
+      return { ...firstRes, attempts: 1 };
+    }
+
+    const { client, error: clientErr } = resolveSupabaseClient(this.opts);
+    if (!client) {
+      this.lastWriteError = clientErr ?? "Supabase client unavailable";
+      return { ok: false, error: this.lastWriteError, attempts: 1 };
+    }
+
+    let currentCandidate = structuredClone(state);
+    let lastRes: { ok: boolean; error?: string; version?: number } = firstRes;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      if (attempt > 1) {
+        const delayMs =
+          baseDelayMs * Math.pow(2, attempt - 2) + Math.floor(Math.random() * 15);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+
+      const { data: fresh, error: readErr } = await client
+        .from("paper_engine_state")
+        .select(
+          "version, auto_paper_trading_enabled, entries_paused, scanner_status, phase15_meta"
+        )
+        .eq("engine_key", this.engineKey)
+        .maybeSingle();
+
+      if (readErr || !fresh) {
+        this.lastWriteError = readErr?.message ?? "Failed to re-read paper_engine_state on conflict";
+        return { ok: false, error: this.lastWriteError, attempts: attempt + 1 };
+      }
+
+      this.hasPersistedRow = true;
+      this.stateVersion = Number(fresh.version ?? this.stateVersion);
+
+      const freshMeta = (fresh.phase15_meta ?? {}) as Partial<Phase15PersistedState>;
+      const mergedSignalsMap = new Map(
+        (Array.isArray(freshMeta.activeSignals) ? freshMeta.activeSignals : []).map((s) => [
+          s.signalId,
+          s,
+        ])
+      );
+      for (const s of currentCandidate.activeSignals) {
+        mergedSignalsMap.set(s.signalId, s);
+      }
+
+      const mergedDeliveriesMap = new Map(
+        (Array.isArray(freshMeta.telegramDeliveries) ? freshMeta.telegramDeliveries : []).map(
+          (d) => [d.dedupKey, d]
+        )
+      );
+      for (const d of currentCandidate.telegramDeliveries ?? []) {
+        mergedDeliveriesMap.set(d.dedupKey, d);
+      }
+
+      const explicitPauseChange =
+        this.cachedState !== null &&
+        currentCandidate.entriesPaused !== this.cachedState.entriesPaused;
+
+      currentCandidate = {
+        ...currentCandidate,
+        entriesPaused: explicitPauseChange
+          ? currentCandidate.entriesPaused
+          : currentCandidate.entriesPaused || Boolean(fresh.entries_paused),
+        activeSignals: Array.from(mergedSignalsMap.values()),
+        tradeMetaByTradeId: {
+          ...(freshMeta.tradeMetaByTradeId ?? {}),
+          ...currentCandidate.tradeMetaByTradeId,
+        },
+        telegramDeliveries: Array.from(mergedDeliveriesMap.values()),
+      };
+
+      lastRes = await this.saveStateWithOptimisticLock(currentCandidate);
+      if (lastRes.ok || !lastRes.error?.startsWith("VERSION_CONFLICT")) {
+        return { ...lastRes, attempts: attempt + 1 };
+      }
+    }
+
+    return { ...lastRes, attempts: maxRetries + 1 };
+  }
+
   public saveState(state: Phase15PersistedState): void {
     const { client, error: clientErr } = resolveSupabaseClient(this.opts);
     if (!client) {
@@ -471,7 +561,10 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     this.cachedState = structuredClone(state);
     this.pendingWrite = this.pendingWrite
       .then(async () => {
-        await this.saveStateWithOptimisticLock(state);
+        const firstRes = await this.saveStateWithOptimisticLock(state);
+        if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
+          await this.saveStateWithRetry(state);
+        }
       })
       .catch((err) => {
         this.lastWriteError =

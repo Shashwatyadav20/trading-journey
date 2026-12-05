@@ -603,6 +603,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       if (asyncWriteErr) {
         this.persistenceStatus = "WRITE_FAILED";
         this.persistenceError = asyncWriteErr;
+      } else if (this.persistenceStatus === "WRITE_FAILED") {
+        this.persistenceStatus = "VALID_PERSISTED";
+        this.persistenceError = null;
       }
     } catch (err) {
       this.persistenceStatus = "WRITE_FAILED";
