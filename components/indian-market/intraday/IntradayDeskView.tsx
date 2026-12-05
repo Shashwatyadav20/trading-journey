@@ -524,11 +524,7 @@ export default function IntradayDeskView() {
   );
 
   // Initial fetch + 15s live intraday polling + 1s IST clock watcher for 3:15 PM auto-square-off
-  useEffect(() => {
-    fetchIntradayScanner(false);
-    const pollTimer = setInterval(() => fetchIntradayScanner(false), 15000);
-    return () => clearInterval(pollTimer);
-  }, [fetchIntradayScanner]);
+  // Manual-only mode: no automatic mount fetch or 15s polling.
 
   useEffect(() => {
     const clockTimer = setInterval(() => {

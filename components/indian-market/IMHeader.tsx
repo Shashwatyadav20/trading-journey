@@ -7,27 +7,24 @@ export default function IMHeader() {
   const [dataHealth, setDataHealth] = useState<any>(null);
   const [connected, setConnected] = useState<boolean>(false);
 
-  useEffect(() => {
-    const checkHealth = async () => {
-      try {
-        const res = await fetch(apiUrl("/api/indian/data-health"), { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          setDataHealth(data);
-          setConnected(true);
-        } else {
-          setConnected(false);
-        }
-      } catch {
-        // Backend unreachable
+  // Manual-only mode: no automatic mount health fetch or 5s polling.
+  const checkHealth = async () => {
+    try {
+      const res = await fetch(apiUrl("/api/indian/data-health"), { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setDataHealth(data);
+        setConnected(true);
+      } else {
         setConnected(false);
-        setDataHealth(null);
       }
-    };
-    checkHealth();
-    const interval = setInterval(checkHealth, 5000);
-    return () => clearInterval(interval);
-  }, []);
+    } catch {
+      // Backend unreachable
+      setConnected(false);
+      setDataHealth(null);
+    }
+  };
+  void checkHealth;
 
   const isReal = dataHealth?.isRealData === true;
   const isHealthy = connected && (dataHealth?.health?.isHealthy ?? false);

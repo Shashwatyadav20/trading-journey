@@ -273,11 +273,7 @@ export default function IMPostPhase40OperationsDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 4000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 4s polling.
 
   if (loading && !data) {
     return (

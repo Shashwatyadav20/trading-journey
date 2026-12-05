@@ -97,11 +97,7 @@ export const IMPhase38SampleCollectionDashboard: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 10000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 10s polling.
 
   const totalExclusions = Object.values(exclusions).reduce((a, b) => a + b, 0);
 

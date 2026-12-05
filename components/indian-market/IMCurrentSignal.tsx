@@ -31,11 +31,7 @@ export default function IMCurrentSignal() {
     }
   };
 
-  useEffect(() => {
-    fetchSignal();
-    const interval = setInterval(fetchSignal, 15000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 15s polling.
 
   const sig = signalData?.signal;
   const isReady = sig?.status === "READY";

@@ -61,11 +61,7 @@ export default function IMDataRealityDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const runDhanTest = async () => {
     setTestingDhan(true);

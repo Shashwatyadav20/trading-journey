@@ -86,11 +86,7 @@ export function PaperTradingPerformanceValidationDashboard({
     }
   };
 
-  useEffect(() => {
-    if (!initialReport) {
-      void fetchReport();
-    }
-  }, [initialReport]);
+  // Manual-only mode: report loads only on explicit user action (no automatic mount/focus/tab fetch).
 
   if (!report) {
     return (
@@ -98,9 +94,31 @@ export function PaperTradingPerformanceValidationDashboard({
         className="p-4 rounded-2xl bg-[#0a0f1d] border border-slate-800 text-slate-300 text-xs font-mono"
         data-testid="phase18-performance-validation-loading"
       >
-        {loading
-          ? "Loading Phase 18 Paper Trading Performance Validation & Edge Verification Report..."
-          : error ?? "No report available."}
+        {loading ? (
+          "Loading Phase 18 Paper Trading Performance Validation & Edge Verification Report..."
+        ) : error ? (
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-rose-300">{error}</span>
+            <button
+              type="button"
+              onClick={() => void fetchReport()}
+              className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-3">
+            <span>MANUAL MODE — Click Load Data to fetch Phase 18 Performance Validation Report.</span>
+            <button
+              type="button"
+              onClick={() => void fetchReport()}
+              className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold cursor-pointer"
+            >
+              Load Data
+            </button>
+          </div>
+        )}
       </div>
     );
   }

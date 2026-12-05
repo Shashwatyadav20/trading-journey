@@ -876,11 +876,7 @@ export default function IMSwingTradingView() {
     }
   };
 
-  useEffect(() => {
-    fetchLiveApiData(false);
-    const timer = setInterval(() => fetchLiveApiData(false), 15000);
-    return () => clearInterval(timer);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 15s polling.
 
   const handleSaveAdjustedLevels = () => {
     if (!selectedTradeModal) return;

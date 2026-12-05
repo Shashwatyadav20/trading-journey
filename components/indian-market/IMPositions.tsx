@@ -42,11 +42,7 @@ export default function IMPositions() {
     }
   };
 
-  useEffect(() => {
-    fetchPositions();
-    const interval = setInterval(fetchPositions, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const handleClosePosition = async (id: string) => {
     try {

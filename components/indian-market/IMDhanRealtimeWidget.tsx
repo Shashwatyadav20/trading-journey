@@ -56,11 +56,7 @@ export default function IMDhanRealtimeWidget() {
     }
   };
 
-  useEffect(() => {
-    fetchStatus();
-    const interval = setInterval(fetchStatus, 3000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 3s polling.
 
   const getBadgeStyle = (status: string) => {
     switch (status) {

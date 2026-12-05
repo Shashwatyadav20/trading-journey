@@ -101,11 +101,7 @@ export default function IMPhase29ValidationControl() {
     }
   };
 
-  useEffect(() => {
-    fetchAll();
-    const interval = setInterval(fetchAll, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const progress = statusData?.progress;
   const integrity = statusData?.integrity;

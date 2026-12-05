@@ -111,11 +111,7 @@ export default function IMOptionChain() {
     }
   }, [selectedExpiry]);
 
-  useEffect(() => {
-    fetchOptionChain();
-    const interval = setInterval(fetchOptionChain, 4000);
-    return () => clearInterval(interval);
-  }, [fetchOptionChain]);
+  // Manual-only mode: no automatic mount fetch or 4s polling.
 
   // Nearest round ATM strike
   const atmStrike = useMemo(() => {

@@ -202,11 +202,7 @@ export function PaperTradingOperationsDashboard({
     }
   };
 
-  useEffect(() => {
-    if (!initialSnapshot) {
-      void loadSnapshot();
-    }
-  }, [initialSnapshot]);
+  // Manual-only mode: data loads only on explicit user action (no automatic mount/focus/tab fetch).
 
   const { accountOverview, openPositions, closedPositions, systemStatus, alerts } =
     snapshot;

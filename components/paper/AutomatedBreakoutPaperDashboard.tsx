@@ -147,11 +147,7 @@ export function AutomatedBreakoutPaperDashboard({
     }
   };
 
-  useEffect(() => {
-    if (!initialSnapshot) {
-      void loadSnapshot();
-    }
-  }, [initialSnapshot]);
+  // Manual-only mode: data loads only on explicit user action (no automatic mount/focus/tab fetch).
 
   const sendAction = async (payload: Record<string, unknown>) => {
     setLoading(true);

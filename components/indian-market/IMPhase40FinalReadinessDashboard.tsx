@@ -267,11 +267,7 @@ export default function IMPhase40FinalReadinessDashboard() {
     }
   }, []);
 
-  useEffect(() => {
-    fetchReport();
-    const interval = setInterval(fetchReport, 60000);
-    return () => clearInterval(interval);
-  }, [fetchReport]);
+  // Manual-only mode: no automatic mount fetch or 60s polling.
 
   const finalDecisionStyle = (state: Phase40State) => {
     if (state === "PAPER_PRODUCTION_READY")

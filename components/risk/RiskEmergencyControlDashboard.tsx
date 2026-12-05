@@ -228,11 +228,7 @@ export function RiskEmergencyControlDashboard({
     }
   };
 
-  useEffect(() => {
-    if (!initialSnapshot) {
-      void fetchSnapshot();
-    }
-  }, [initialSnapshot]);
+  // Manual-only mode: risk snapshot loads only on explicit user action (no automatic mount/focus/tab fetch).
 
   const sendControlAction = async (payload: Record<string, unknown>) => {
     setLoading(true);

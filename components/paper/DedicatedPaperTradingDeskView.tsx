@@ -32,7 +32,6 @@ import {
 import {
   authenticatedFetch,
   ApiClientError,
-  isAuthStopError,
 } from "../../lib/auth/authenticatedFetch";
 import {
   PHASE15_BROKER_EXECUTION,
@@ -454,7 +453,16 @@ export function DedicatedPaperTradingDeskView({
     }
   };
 
-  const authHaltedRef = useRef<boolean>(false);
+  const [hasLoadedData, setHasLoadedData] = useState<boolean>(
+    Boolean(initialSnapshot)
+  );
+  const [dataStatus, setDataStatus] = useState<
+    "LOADED" | "NOT LOADED" | "STALE" | "ERROR"
+  >(initialSnapshot ? "LOADED" : "NOT LOADED");
+  const [lastManualRefreshIso, setLastManualRefreshIso] = useState<string | null>(
+    initialSnapshot?.generatedAtIso ?? null
+  );
+  const inFlightManualFetchRef = useRef<boolean>(false);
   const lastErrorRef = useRef<string | null>(null);
 
   const setErrorOnce = (msg: string | null) => {
@@ -463,18 +471,21 @@ export function DedicatedPaperTradingDeskView({
     setError(msg);
   };
 
-  const fetchPaperDeskSnapshot = async (silent = false) => {
-    if (silent && authHaltedRef.current) {
-      return;
-    }
-    if (!silent) {
-      setLoading(true);
-      setErrorOnce(null);
-    }
+  const fetchPaperDeskSnapshot = async (
+    mode: "POSITIONS" | "MARKET_DATA" = "MARKET_DATA"
+  ) => {
+    if (inFlightManualFetchRef.current) return;
+    inFlightManualFetchRef.current = true;
+    setLoading(true);
+    setErrorOnce(null);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const res = await authenticatedFetch("/api/paper/auto-breakout?live=1", {
+      const endpoint =
+        mode === "MARKET_DATA"
+          ? "/api/paper/auto-breakout?live=1"
+          : "/api/paper/auto-breakout";
+      const res = await authenticatedFetch(endpoint, {
         cache: "no-store",
         signal: controller.signal,
       });
@@ -529,14 +540,15 @@ export function DedicatedPaperTradingDeskView({
             `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
-      authHaltedRef.current = false;
       setErrorOnce(null);
+      setHasLoadedData(true);
+      setLastManualRefreshIso(new Date().toISOString());
+      const hasStalePos = (json.snapshot.openPaperPositions ?? []).some(
+        (p) => p.dataFreshness !== "FRESH"
+      );
+      setDataStatus(hasStalePos ? "STALE" : "LOADED");
       applyIncomingPayload(json);
     } catch (err: unknown) {
-      const authStop = isAuthStopError(err);
-      if (authStop) {
-        authHaltedRef.current = true;
-      }
       const msg =
         err instanceof Error && err.name === "AbortError"
           ? "Paper Trading Desk request timed out. Click Refresh to retry."
@@ -545,150 +557,18 @@ export function DedicatedPaperTradingDeskView({
           : err instanceof Error
           ? err.message
           : "Failed to load Paper Trading Desk data";
-      if (!silent || authStop) setErrorOnce(msg);
+      setErrorOnce(msg);
+      setDataStatus("ERROR");
       setFeedConnection("DISCONNECTED");
     } finally {
       clearTimeout(timer);
-      if (!silent) setLoading(false);
+      inFlightManualFetchRef.current = false;
+      setLoading(false);
     }
   };
 
-  useEffect(() => {
-    if (initialSnapshot) return;
-
-    let streamController = new AbortController();
-    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
-    let unsubscribed = false;
-
-    const stopPollingAndStream = () => {
-      if (fallbackTimer) {
-        clearInterval(fallbackTimer);
-        fallbackTimer = null;
-      }
-      streamController.abort();
-    };
-
-    const startAuthenticatedSse = async () => {
-      if (authHaltedRef.current || unsubscribed) return;
-      try {
-        const res = await authenticatedFetch("/api/paper/live-stream", {
-          cache: "no-store",
-          signal: streamController.signal,
-        });
-        if (res.status === 401 || res.status === 403) {
-          authHaltedRef.current = true;
-          stopPollingAndStream();
-          setFeedConnection("DISCONNECTED");
-          setErrorOnce(
-            res.status === 403
-              ? "[ACCESS_DENIED] Access denied for live paper stream."
-              : "[SESSION_EXPIRED] Your session has expired. Please sign in again."
-          );
-          return;
-        }
-        if (!res.ok || !res.body) {
-          setFeedConnection("RECONNECTING");
-          return;
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (!streamController.signal.aborted && !authHaltedRef.current) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const dataLine = frame
-              .split("\n")
-              .find((l) => l.startsWith("data: "));
-            if (!dataLine) continue;
-            try {
-              const parsed = JSON.parse(dataLine.slice(6)) as {
-                ok?: boolean;
-                snapshot?: Phase15AutomatedPaperSnapshot;
-                scannerControls?: Phase22ScannerMonitoringStatus;
-                intradaySeriesBySymbol?: Record<string, PaperChartPricePoint[]>;
-                feedStatus?: {
-                  connectionStatus?: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
-                  lastSyncAtIso?: string | null;
-                };
-                serverTimestampIso?: string;
-              };
-              if (parsed?.ok && parsed.snapshot) {
-                applyIncomingPayload(parsed);
-                setLoading(false);
-              } else if (parsed?.ok === false) {
-                setFeedConnection("RECONNECTING");
-              }
-            } catch {
-              // ignore malformed SSE frame
-            }
-          }
-        }
-      } catch (err: unknown) {
-        if (isAuthStopError(err)) {
-          authHaltedRef.current = true;
-          stopPollingAndStream();
-          setFeedConnection("DISCONNECTED");
-          setErrorOnce(`[${(err as ApiClientError).code}] ${(err as ApiClientError).message}`);
-          return;
-        }
-        if (!streamController.signal.aborted) {
-          setFeedConnection("RECONNECTING");
-        }
-      }
-    };
-
-    const startSyncLoops = () => {
-      void fetchPaperDeskSnapshot(false);
-      void startAuthenticatedSse();
-      if (!fallbackTimer) {
-        // Fallback safety poll every 10s in case SSE is buffered by an intermediate proxy
-        fallbackTimer = setInterval(() => {
-          if (authHaltedRef.current) {
-            stopPollingAndStream();
-            return;
-          }
-          void fetchPaperDeskSnapshot(true);
-        }, 10_000);
-      }
-    };
-
-    startSyncLoops();
-
-    let authSubscription: { unsubscribe: () => void } | null = null;
-    void (async () => {
-      try {
-        const { supabase } = await import("../../lib/supabase");
-        const { data } = supabase.auth.onAuthStateChange((event, session) => {
-          if (unsubscribed) return;
-          if (
-            (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
-            session?.access_token &&
-            authHaltedRef.current
-          ) {
-            authHaltedRef.current = false;
-            setErrorOnce(null);
-            streamController.abort();
-            streamController = new AbortController();
-            startSyncLoops();
-          }
-        });
-        authSubscription = data.subscription;
-      } catch {
-        // SSR / test fallback
-      }
-    })();
-
-    return () => {
-      unsubscribed = true;
-      stopPollingAndStream();
-      authSubscription?.unsubscribe();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialSnapshot]);
+  // Manual-only mode: no automatic initial fetch, no setInterval polling,
+  // no automatic SSE/WebSocket reconnect, and no tab-visibility/focus refetch.
 
   const handleAverageOpenPosition = async (pos: Phase15EnrichedOpenPosition) => {
     setActionLoading(true);
@@ -1061,42 +941,67 @@ export function DedicatedPaperTradingDeskView({
             )}
           </div>
 
-          {/* Phase 25 — Live Market Stream & Sync Timestamp Indicator */}
+          {/* Phase 26.2.24 — Manual-Only Mode & Sync Timestamp Indicator */}
+          <span
+            data-testid="phase26224-manual-mode-badge"
+            className="px-2.5 py-1 rounded-lg border font-bold bg-indigo-500/15 text-indigo-300 border-indigo-500/40"
+          >
+            MANUAL MODE — AUTO REFRESH DISABLED
+          </span>
+
           <div
             data-testid="phase25-live-feed-status"
             className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 font-bold ${
-              feedConnection === "CONNECTED"
+              dataStatus === "LOADED"
                 ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
-                : feedConnection === "RECONNECTING"
+                : dataStatus === "STALE"
                 ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
-                : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                : dataStatus === "ERROR"
+                ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                : "bg-slate-900 text-slate-300 border-slate-700"
             }`}
           >
-            {feedConnection === "DISCONNECTED" ? (
-              <WifiOff className="w-3 h-3" />
-            ) : (
-              <Radio className="w-3 h-3" />
-            )}
-            <span>
-              {feedConnection === "CONNECTED"
-                ? "LIVE STREAM"
-                : feedConnection}
+            <WifiOff className="w-3 h-3" />
+            <span>Status: {dataStatus}</span>
+            <span className="text-[10px] font-normal text-slate-400">
+              (Last manual refresh:{" "}
+              {lastManualRefreshIso ? fmtDateTime(lastManualRefreshIso) : "Never"})
             </span>
-            {lastLiveSyncIso && (
-              <span className="text-[10px] font-normal text-slate-400">
-                ({fmtDateTime(lastLiveSyncIso)})
-              </span>
-            )}
           </div>
+
+          {!hasLoadedData && (
+            <button
+              type="button"
+              data-testid="phase26224-load-data-btn"
+              onClick={() => void fetchPaperDeskSnapshot("MARKET_DATA")}
+              disabled={loading}
+              className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 border border-cyan-400/40 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+              <span>Load Data</span>
+            </button>
+          )}
 
           <button
             type="button"
-            onClick={() => void fetchPaperDeskSnapshot(false)}
+            data-testid="phase26224-refresh-positions-btn"
+            onClick={() => void fetchPaperDeskSnapshot("POSITIONS")}
             disabled={loading}
             className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-            <span>Refresh</span>
+            <span>Refresh Positions</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="phase26224-refresh-market-btn"
+            onClick={() => void fetchPaperDeskSnapshot("MARKET_DATA")}
+            disabled={loading}
+            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+            <span>Refresh Market Data</span>
           </button>
         </div>
       </div>
@@ -1228,7 +1133,10 @@ export function DedicatedPaperTradingDeskView({
               </div>
               <div className="text-[10px] text-slate-500">
                 Total Closed Trades: {performance.totalClosedTradesCount} · PF:{" "}
-                {performance.profitFactor.toFixed(2)}
+                {performance.profitFactor !== null &&
+                performance.profitFactor !== undefined
+                  ? performance.profitFactor.toFixed(2)
+                  : "—"}
               </div>
             </div>
           </div>

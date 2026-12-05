@@ -296,12 +296,7 @@ export default function FOQuantDeskView() {
   // Real-time auto-polling interval (every 25 seconds when enabled AND NSE market is open)
   useEffect(() => {
     if (!autoRefreshEnabled) return;
-    const timer = setInterval(() => {
-      if (checkNseMarketHoursIST().isOpen) {
-        fetchFOScanner(true);
-      }
-    }, 25000);
-    return () => clearInterval(timer);
+    // Manual-only mode: automatic 25s F&O polling disabled.
   }, [autoRefreshEnabled, fetchFOScanner]);
 
   // Filtered setups for the scanner view

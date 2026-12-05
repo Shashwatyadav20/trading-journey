@@ -153,11 +153,7 @@ export default function IMPhase27ValidationDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchSummary();
-    const interval = setInterval(fetchSummary, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const getBadgeStyle = (status: string) => {
     const s = (status || "").toUpperCase();

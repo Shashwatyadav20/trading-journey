@@ -172,11 +172,7 @@ export default function IMPhase28StatisticalEvidenceDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchSummary();
-    const interval = setInterval(fetchSummary, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const getStatusBadgeClass = (status: string) => {
     if (status === "SAMPLE_COMPLETE" || status === "VALIDATED") {

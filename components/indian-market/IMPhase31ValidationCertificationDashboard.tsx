@@ -146,11 +146,7 @@ export default function IMPhase31ValidationCertificationDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchAll();
-    const interval = setInterval(fetchAll, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 5s polling.
 
   const isCertified = certData?.status === "CERTIFIED";
   const gate = certData?.sampleGate;

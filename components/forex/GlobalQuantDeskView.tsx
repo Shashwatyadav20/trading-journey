@@ -113,11 +113,7 @@ export default function GlobalQuantDeskView() {
     }
   }, [activeTrades]);
 
-  useEffect(() => {
-    fetchScannerData();
-    const interval = setInterval(fetchScannerData, 20000); // 20s polling
-    return () => clearInterval(interval);
-  }, [fetchScannerData]);
+  // Manual-only mode: no automatic mount fetch or 20s polling.
 
   // ─── 3. Recalculate Active Trades against Live LTP ───────────────────────────
   useEffect(() => {

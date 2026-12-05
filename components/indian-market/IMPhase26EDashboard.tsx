@@ -63,11 +63,7 @@ export default function IMPhase26EDashboard() {
     }
   };
 
-  useEffect(() => {
-    fetchSessionData();
-    const interval = setInterval(fetchSessionData, 3000);
-    return () => clearInterval(interval);
-  }, []);
+  // Manual-only mode: no automatic mount fetch or 3s polling.
 
   const getBadgeStyle = (status: string, isOkPositive: boolean = true) => {
     const s = (status || "").toUpperCase();

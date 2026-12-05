@@ -56,26 +56,7 @@ export default function Header({
     return () => clearInterval(interval);
   }, []);
 
-  // Poll Nifty spot for Indian mode
-  useEffect(() => {
-    if (marketMode !== "indian") return;
-    const fetchNifty = async () => {
-      try {
-        const res = await fetch(apiUrl("/api/indian/signal"), { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.signal?.spotPrice && data.signal.spotPrice > 0) {
-            setNiftySpot(data.signal.spotPrice);
-          }
-        }
-      } catch {
-        // silent
-      }
-    };
-    fetchNifty();
-    const int = setInterval(fetchNifty, 5000);
-    return () => clearInterval(int);
-  }, [marketMode]);
+  // Manual-only mode: no background Nifty spot polling on mount or interval.
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeTab);
 

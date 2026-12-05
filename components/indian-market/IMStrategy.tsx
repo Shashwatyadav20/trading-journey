@@ -525,12 +525,7 @@ export default function IMStrategy() {
     }
   }, []);
 
-  useEffect(() => {
-    if (activeSubTab !== "strategy") return;
-    fetchSignal();
-    const id = setInterval(fetchSignal, POLL_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [fetchSignal, activeSubTab]);
+  // Manual-only mode: no automatic mount fetch or polling.
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
