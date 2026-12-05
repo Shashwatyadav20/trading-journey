@@ -15,4 +15,10 @@ if (!supabaseUrl || !supabasePublishableKey) {
  * Uses only public/publishable credentials — safe to use in client components.
  * Import this singleton throughout the application instead of creating new clients.
  */
-export const supabase = createClient(supabaseUrl, supabasePublishableKey);
+export const supabase = createClient(supabaseUrl, supabasePublishableKey, {
+  auth: {
+    autoRefreshToken: true,
+    persistSession: true,
+    detectSessionInUrl: true,
+  },
+});

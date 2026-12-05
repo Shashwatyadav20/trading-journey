@@ -6,11 +6,14 @@
  * Never trusts x-user-id, query params, or user-provided service-role keys.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { getAdminSupabaseClient } from "../../backend/src/db/supabaseClient";
+import {
+  getAdminSupabaseClient,
+  isSupabaseConfigured,
+} from "../../backend/src/db/supabaseClient";
 
 export class NextApiAuthError extends Error {
-  public readonly statusCode: 401 | 403;
-  constructor(statusCode: 401 | 403, message: string) {
+  public readonly statusCode: 401 | 403 | 503;
+  constructor(statusCode: 401 | 403 | 503, message: string) {
     super(message);
     this.statusCode = statusCode;
     this.name = "NextApiAuthError";
@@ -52,6 +55,12 @@ export async function verifyNextApiAuth(
   if (deps?.verifyToken) {
     userId = await deps.verifyToken(token);
   } else {
+    if (!isSupabaseConfigured()) {
+      throw new NextApiAuthError(
+        503,
+        "Authentication service is temporarily unavailable."
+      );
+    }
     try {
       const supabase = getAdminSupabaseClient();
       const { data, error } = await supabase.auth.getUser(token);

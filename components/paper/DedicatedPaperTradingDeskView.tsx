@@ -32,6 +32,7 @@ import {
 import {
   authenticatedFetch,
   ApiClientError,
+  isAuthStopError,
 } from "../../lib/auth/authenticatedFetch";
 import {
   PHASE15_BROKER_EXECUTION,
@@ -453,10 +454,22 @@ export function DedicatedPaperTradingDeskView({
     }
   };
 
+  const authHaltedRef = useRef<boolean>(false);
+  const lastErrorRef = useRef<string | null>(null);
+
+  const setErrorOnce = (msg: string | null) => {
+    if (lastErrorRef.current === msg) return;
+    lastErrorRef.current = msg;
+    setError(msg);
+  };
+
   const fetchPaperDeskSnapshot = async (silent = false) => {
+    if (silent && authHaltedRef.current) {
+      return;
+    }
     if (!silent) {
       setLoading(true);
-      setError(null);
+      setErrorOnce(null);
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
@@ -497,13 +510,33 @@ export function DedicatedPaperTradingDeskView({
         json = null;
       }
       if (!res.ok || !json?.ok || !json.snapshot) {
+        if (res.status === 403) {
+          throw new ApiClientError(
+            "ACCESS_DENIED",
+            json?.error ?? "Access denied. Your account may require admin approval.",
+            403
+          );
+        }
+        if (res.status >= 500) {
+          throw new ApiClientError(
+            "API_UNAVAILABLE",
+            json?.error ?? `Paper Trading API unavailable (HTTP ${res.status})`,
+            res.status
+          );
+        }
         throw new Error(
           json?.error ??
             `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
+      authHaltedRef.current = false;
+      setErrorOnce(null);
       applyIncomingPayload(json);
     } catch (err: unknown) {
+      const authStop = isAuthStopError(err);
+      if (authStop) {
+        authHaltedRef.current = true;
+      }
       const msg =
         err instanceof Error && err.name === "AbortError"
           ? "Paper Trading Desk request timed out. Click Refresh to retry."
@@ -512,7 +545,7 @@ export function DedicatedPaperTradingDeskView({
           : err instanceof Error
           ? err.message
           : "Failed to load Paper Trading Desk data";
-      if (!silent || err instanceof ApiClientError) setError(msg);
+      if (!silent || authStop) setErrorOnce(msg);
       setFeedConnection("DISCONNECTED");
     } finally {
       clearTimeout(timer);
@@ -523,16 +556,36 @@ export function DedicatedPaperTradingDeskView({
   useEffect(() => {
     if (initialSnapshot) return;
 
-    void fetchPaperDeskSnapshot(false);
+    let streamController = new AbortController();
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+    let unsubscribed = false;
 
-    // Subscribe to authenticated live SSE stream using fetch + Authorization header
-    const streamController = new AbortController();
+    const stopPollingAndStream = () => {
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+      streamController.abort();
+    };
+
     const startAuthenticatedSse = async () => {
+      if (authHaltedRef.current || unsubscribed) return;
       try {
         const res = await authenticatedFetch("/api/paper/live-stream", {
           cache: "no-store",
           signal: streamController.signal,
         });
+        if (res.status === 401 || res.status === 403) {
+          authHaltedRef.current = true;
+          stopPollingAndStream();
+          setFeedConnection("DISCONNECTED");
+          setErrorOnce(
+            res.status === 403
+              ? "[ACCESS_DENIED] Access denied for live paper stream."
+              : "[SESSION_EXPIRED] Your session has expired. Please sign in again."
+          );
+          return;
+        }
         if (!res.ok || !res.body) {
           setFeedConnection("RECONNECTING");
           return;
@@ -540,7 +593,7 @@ export function DedicatedPaperTradingDeskView({
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        while (!streamController.signal.aborted) {
+        while (!streamController.signal.aborted && !authHaltedRef.current) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -574,22 +627,65 @@ export function DedicatedPaperTradingDeskView({
             }
           }
         }
-      } catch {
+      } catch (err: unknown) {
+        if (isAuthStopError(err)) {
+          authHaltedRef.current = true;
+          stopPollingAndStream();
+          setFeedConnection("DISCONNECTED");
+          setErrorOnce(`[${(err as ApiClientError).code}] ${(err as ApiClientError).message}`);
+          return;
+        }
         if (!streamController.signal.aborted) {
           setFeedConnection("RECONNECTING");
         }
       }
     };
-    void startAuthenticatedSse();
 
-    // Fallback safety poll every 10s in case SSE is buffered by an intermediate proxy
-    const fallbackTimer = setInterval(() => {
-      void fetchPaperDeskSnapshot(true);
-    }, 10_000);
+    const startSyncLoops = () => {
+      void fetchPaperDeskSnapshot(false);
+      void startAuthenticatedSse();
+      if (!fallbackTimer) {
+        // Fallback safety poll every 10s in case SSE is buffered by an intermediate proxy
+        fallbackTimer = setInterval(() => {
+          if (authHaltedRef.current) {
+            stopPollingAndStream();
+            return;
+          }
+          void fetchPaperDeskSnapshot(true);
+        }, 10_000);
+      }
+    };
+
+    startSyncLoops();
+
+    let authSubscription: { unsubscribe: () => void } | null = null;
+    void (async () => {
+      try {
+        const { supabase } = await import("../../lib/supabase");
+        const { data } = supabase.auth.onAuthStateChange((event, session) => {
+          if (unsubscribed) return;
+          if (
+            (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
+            session?.access_token &&
+            authHaltedRef.current
+          ) {
+            authHaltedRef.current = false;
+            setErrorOnce(null);
+            streamController.abort();
+            streamController = new AbortController();
+            startSyncLoops();
+          }
+        });
+        authSubscription = data.subscription;
+      } catch {
+        // SSR / test fallback
+      }
+    })();
 
     return () => {
-      streamController.abort();
-      clearInterval(fallbackTimer);
+      unsubscribed = true;
+      stopPollingAndStream();
+      authSubscription?.unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSnapshot]);

@@ -1,11 +1,12 @@
 /**
- * Phase 26.2.21 — Centralized Authenticated API Client
+ * Phase 26.2.22 — Centralized Authenticated API Client
  * ----------------------------------------------------
- * - Retrieves the current Supabase session before protected API requests.
- * - Proactively refreshes expired/expiring JWTs via single-flight refreshSession().
- * - Retries 401 responses once after refreshing the session.
- * - Never sends literal "undefined", "null", or empty Bearer tokens.
- * - Never logs JWTs or refresh tokens.
+ * - Uses Supabase's native session lifecycle (autoRefreshToken + persistSession).
+ * - Listens to onAuthStateChange so re-authentication automatically clears circuit-breaker state.
+ * - Uses single-flight refreshSession() only when session is missing/expired or on HTTP 401.
+ * - Retries HTTP 401 at most once after a validated refresh; never refreshes on 403 or 5xx.
+ * - Stops repeated polling loops via an auth circuit breaker until re-authenticated.
+ * - Never sends literal "undefined", "null", or empty Bearer tokens, and never logs tokens.
  */
 
 export type AuthFailureCode =
@@ -26,15 +27,23 @@ export class ApiClientError extends Error {
   }
 }
 
+export interface SupabaseSessionLike {
+  access_token?: string | null;
+  expires_at?: number | null;
+}
+
 export interface SupabaseAuthAdapter {
   getSession: () => Promise<{
-    data: { session: { access_token?: string | null; expires_at?: number | null } | null };
+    data: { session: SupabaseSessionLike | null };
     error?: { message?: string } | null;
   }>;
   refreshSession: () => Promise<{
-    data: { session: { access_token?: string | null; expires_at?: number | null } | null };
+    data: { session: SupabaseSessionLike | null };
     error?: { message?: string } | null;
   }>;
+  onAuthStateChange?: (
+    callback: (event: string, session: SupabaseSessionLike | null) => void
+  ) => { data: { subscription: { unsubscribe: () => void } } };
 }
 
 export interface AuthenticatedFetchDeps {
@@ -43,11 +52,30 @@ export interface AuthenticatedFetchDeps {
   nowMs?: () => number;
 }
 
-const EXPIRY_SKEW_MS = 30_000;
+const EXPIRY_SKEW_MS = 10_000;
 let inFlightRefreshPromise: Promise<string | null> | null = null;
+let authCircuitOpenReason: "AUTH_REQUIRED" | "SESSION_EXPIRED" | null = null;
+let authListenerBound = false;
 
 export function resetAuthenticatedFetchStateForTests(): void {
   inFlightRefreshPromise = null;
+  authCircuitOpenReason = null;
+  authListenerBound = false;
+}
+
+export function clearAuthCircuitBreaker(): void {
+  authCircuitOpenReason = null;
+}
+
+export function getAuthCircuitBreakerState(): "AUTH_REQUIRED" | "SESSION_EXPIRED" | null {
+  return authCircuitOpenReason;
+}
+
+export function isAuthStopError(err: unknown): boolean {
+  return (
+    err instanceof ApiClientError &&
+    (err.code === "AUTH_REQUIRED" || err.code === "SESSION_EXPIRED")
+  );
 }
 
 function isValidBearerToken(token: unknown): token is string {
@@ -60,42 +88,39 @@ function isValidBearerToken(token: unknown): token is string {
   );
 }
 
-function decodeJwtExpiryMs(token: string): number | null {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
-    const jsonStr =
-      typeof atob === "function"
-        ? atob(padded)
-        : Buffer.from(padded, "base64").toString("utf8");
-    const payload = JSON.parse(jsonStr) as { exp?: unknown };
-    return typeof payload.exp === "number" && Number.isFinite(payload.exp)
-      ? payload.exp * 1000
-      : null;
-  } catch {
+function normalizeExpiresAtMs(expiresAt: number | null | undefined): number | null {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) {
     return null;
   }
+  // Supabase session.expires_at is in Unix seconds; normalize to ms safely.
+  return expiresAt < 1e12 ? expiresAt * 1000 : expiresAt;
 }
 
-function isTokenExpiredOrExpiring(
-  token: string,
-  expiresAtSec: number | null | undefined,
+function isSessionExpiredOrExpiring(
+  session: SupabaseSessionLike | null,
   nowMs: number
 ): boolean {
-  const jwtExpMs = decodeJwtExpiryMs(token);
-  const expMs =
-    jwtExpMs ??
-    (typeof expiresAtSec === "number" && Number.isFinite(expiresAtSec)
-      ? expiresAtSec * 1000
-      : null);
+  if (!session) return true;
+  const expMs = normalizeExpiresAtMs(session.expires_at);
   if (expMs === null) return false;
   return expMs <= nowMs + EXPIRY_SKEW_MS;
 }
 
 async function resolveDefaultAuth(): Promise<SupabaseAuthAdapter> {
   const { supabase } = await import("../supabase");
+  if (!authListenerBound && typeof supabase.auth.onAuthStateChange === "function") {
+    authListenerBound = true;
+    supabase.auth.onAuthStateChange((event, session) => {
+      if (
+        (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
+        isValidBearerToken(session?.access_token)
+      ) {
+        authCircuitOpenReason = null;
+      } else if (event === "SIGNED_OUT") {
+        authCircuitOpenReason = "AUTH_REQUIRED";
+      }
+    });
+  }
   return supabase.auth;
 }
 
@@ -108,9 +133,11 @@ async function refreshSessionSingleFlight(
   inFlightRefreshPromise = (async () => {
     try {
       const { data, error } = await auth.refreshSession();
-      if (error) return null;
-      const refreshed = data?.session?.access_token;
-      return isValidBearerToken(refreshed) ? refreshed.trim() : null;
+      if (error || !data?.session) return null;
+      const refreshed = data.session.access_token;
+      if (!isValidBearerToken(refreshed)) return null;
+      authCircuitOpenReason = null;
+      return refreshed.trim();
     } catch {
       return null;
     } finally {
@@ -120,13 +147,32 @@ async function refreshSessionSingleFlight(
   return inFlightRefreshPromise;
 }
 
+function throwCircuitError(): never {
+  if (authCircuitOpenReason === "SESSION_EXPIRED") {
+    throw new ApiClientError(
+      "SESSION_EXPIRED",
+      "Your session has expired. Please sign in again.",
+      401
+    );
+  }
+  throw new ApiClientError(
+    "AUTH_REQUIRED",
+    "Authentication required. Please sign in to continue.",
+    401
+  );
+}
+
 export async function getValidAccessToken(
   deps?: AuthenticatedFetchDeps
 ): Promise<string> {
+  if (authCircuitOpenReason) {
+    throwCircuitError();
+  }
+
   const auth = deps?.auth ?? (await resolveDefaultAuth());
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
 
-  let session: { access_token?: string | null; expires_at?: number | null } | null = null;
+  let session: SupabaseSessionLike | null = null;
   try {
     const { data, error } = await auth.getSession();
     if (!error) {
@@ -139,18 +185,19 @@ export async function getValidAccessToken(
   const candidate = session?.access_token;
   if (
     isValidBearerToken(candidate) &&
-    !isTokenExpiredOrExpiring(candidate.trim(), session?.expires_at, nowMs)
+    !isSessionExpiredOrExpiring(session, nowMs)
   ) {
     return candidate.trim();
   }
 
-  // Missing or expired/expiring token: attempt single-flight refresh
+  // Session is missing or expired/expiring: attempt single-flight refresh
   const refreshed = await refreshSessionSingleFlight(auth);
   if (isValidBearerToken(refreshed)) {
     return refreshed.trim();
   }
 
   if (isValidBearerToken(candidate)) {
+    authCircuitOpenReason = "SESSION_EXPIRED";
     throw new ApiClientError(
       "SESSION_EXPIRED",
       "Your session has expired. Please sign in again.",
@@ -158,6 +205,7 @@ export async function getValidAccessToken(
     );
   }
 
+  authCircuitOpenReason = "AUTH_REQUIRED";
   throw new ApiClientError(
     "AUTH_REQUIRED",
     "Authentication required. Please sign in to continue.",
@@ -181,6 +229,10 @@ export async function authenticatedFetch(
   init?: RequestInit,
   deps?: AuthenticatedFetchDeps
 ): Promise<Response> {
+  if (authCircuitOpenReason) {
+    throwCircuitError();
+  }
+
   const auth = deps?.auth ?? (await resolveDefaultAuth());
   const fetchFn = deps?.fetchFn ?? fetch;
   const token = await getValidAccessToken({ ...deps, auth });
@@ -207,9 +259,11 @@ export async function authenticatedFetch(
     );
   }
 
+  // Only HTTP 401 triggers a single refresh+retry. Never refresh on 403 or 5xx.
   if (res.status === 401) {
     const refreshed = await refreshSessionSingleFlight(auth);
     if (!isValidBearerToken(refreshed)) {
+      authCircuitOpenReason = "SESSION_EXPIRED";
       throw new ApiClientError(
         "SESSION_EXPIRED",
         "Your session has expired. Please sign in again.",
@@ -233,9 +287,10 @@ export async function authenticatedFetch(
     }
 
     if (res.status === 401) {
+      authCircuitOpenReason = "SESSION_EXPIRED";
       throw new ApiClientError(
         "SESSION_EXPIRED",
-        "Invalid or expired access token. Please sign in again.",
+        "Your session could not be verified. Please sign in again.",
         401
       );
     }
