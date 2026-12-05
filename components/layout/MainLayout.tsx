@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Sidebar, {
   NavTabId,
   MarketMode,
@@ -170,6 +170,23 @@ function MainContent() {
   const [collapsed, setCollapsed] = useState<boolean>(false);
 
   const resolvedActiveTab = resolveValidActiveTab(marketMode, activeTab);
+  const [visitedTabs, setVisitedTabs] = useState<NavTabId[]>(() => [
+    resolvedActiveTab,
+  ]);
+  const scrollByTabRef = useRef<Partial<Record<NavTabId, number>>>({});
+  const prevTabRef = useRef<NavTabId>(resolvedActiveTab);
+
+  useEffect(() => {
+    setVisitedTabs((prev) =>
+      prev.includes(resolvedActiveTab) ? prev : [...prev, resolvedActiveTab]
+    );
+    if (prevTabRef.current !== resolvedActiveTab && typeof window !== "undefined") {
+      scrollByTabRef.current[prevTabRef.current] = window.scrollY;
+      prevTabRef.current = resolvedActiveTab;
+      const savedY = scrollByTabRef.current[resolvedActiveTab] ?? 0;
+      requestAnimationFrame(() => window.scrollTo(0, savedY));
+    }
+  }, [resolvedActiveTab]);
 
   // Persist selections whenever they change
   useEffect(() => {
@@ -242,8 +259,8 @@ function MainContent() {
     return <PendingApprovalScreen />;
   }
 
-  const renderActiveView = (): React.ReactNode => {
-    switch (resolvedActiveTab) {
+  const renderViewForTab = (tab: NavTabId): React.ReactNode => {
+    switch (tab) {
       // ── Forex / Global views ────────────────────
       case "global-quant-desk":
         return <GlobalQuantDeskView />;
@@ -338,20 +355,30 @@ function MainContent() {
           collapsed={collapsed}
         />
 
-        {/* ── Main Content Views (active-tab isolated rendering + error boundary) ── */}
+        {/* ── Main Content Views (visited-tab preserved rendering + error boundary) ── */}
         <main
           data-testid="main-content-panel"
           data-active-tab={resolvedActiveTab}
           className="flex-1 min-w-0 p-4 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6"
         >
-          <MainContentErrorBoundary
-            tabId={resolvedActiveTab}
-            onResetToDashboard={() =>
-              setActiveTab(marketMode === "indian" ? "im-overview" : "dashboard")
-            }
-          >
-            {renderActiveView()}
-          </MainContentErrorBoundary>
+          {visitedTabs
+            .filter((tab) => resolveValidActiveTab(marketMode, tab) === tab)
+            .map((tab) => (
+              <div
+                key={tab}
+                data-testid={`tab-panel-${tab}`}
+                className={resolvedActiveTab === tab ? "block" : "hidden"}
+              >
+                <MainContentErrorBoundary
+                  tabId={tab}
+                  onResetToDashboard={() =>
+                    setActiveTab(marketMode === "indian" ? "im-overview" : "dashboard")
+                  }
+                >
+                  {renderViewForTab(tab)}
+                </MainContentErrorBoundary>
+              </div>
+            ))}
         </main>
 
         {/* Global AI Research & Company Intelligence Copilot Drawer */}
