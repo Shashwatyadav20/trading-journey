@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { SupabaseRiskStorageAdapter } from "../paper/SupabasePaperStorageAdapters";
 import { DailyRiskController } from "../indian/risk/DailyRiskController";
 import { DEFAULT_NIFTY_CONFIG } from "../indian/config/niftyConfig";
 import { BrokerSafetyLock } from "../indian/security/BrokerSafetyLock";
@@ -189,7 +190,11 @@ export class CentralizedRiskManagementEngine {
     this.dailyRiskController =
       options?.dailyRiskController ?? new DailyRiskController(DEFAULT_NIFTY_CONFIG);
     this.safetyLock = options?.safetyLock ?? new BrokerSafetyLock();
-    this.storage = options?.storage ?? new FileRiskStorageAdapter();
+    this.storage =
+      options?.storage ??
+      (process.env.NODE_ENV === "production"
+        ? new SupabaseRiskStorageAdapter()
+        : new FileRiskStorageAdapter());
 
     const startingCap =
       options?.startingCapitalInr ??

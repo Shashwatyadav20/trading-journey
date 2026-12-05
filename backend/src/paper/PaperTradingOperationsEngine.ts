@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { SupabasePaperOperationsStorageAdapter } from "./SupabasePaperStorageAdapters";
 import { DailyRiskController } from "../indian/risk/DailyRiskController";
 import { DEFAULT_NIFTY_CONFIG, type NiftyConfig } from "../indian/config/niftyConfig";
 import { BrokerSafetyLock } from "../indian/security/BrokerSafetyLock";
@@ -59,6 +60,7 @@ export interface PaperSignalEntryInput {
   maxRiskPct?: number;
   signalTimestampIso?: string;
   dataTimestampIso?: string;
+  preferredTradeId?: string;
 }
 
 export interface PaperMarketPriceTickInput {
@@ -190,6 +192,7 @@ export class PaperTradingOperationsEngine {
   private databaseLastError: string | null = null;
 
   private readonly positionsById = new Map<string, PaperMonitoredPosition>();
+  private readonly lastRealUpdateMsByTradeId = new Map<string, number>();
   private readonly processedSignalMap = new Map<string, string>(); // signalId -> tradeId
   private readonly inFlightSignals = new Set<string>(); // concurrency guard
   private readonly alerts: PaperOperationalAlertRecord[] = [];
@@ -212,7 +215,11 @@ export class PaperTradingOperationsEngine {
     this.safetyLock = options?.safetyLock ?? new BrokerSafetyLock();
     this.persistenceManager =
       options?.persistenceManager ?? defaultPaperPersistenceManager;
-    this.storage = options?.storage ?? new FilePaperOperationsStorageAdapter();
+    this.storage =
+      options?.storage ??
+      (process.env.NODE_ENV === "production"
+        ? new SupabasePaperOperationsStorageAdapter()
+        : new FilePaperOperationsStorageAdapter());
     this.startingCapitalInr =
       options?.startingCapitalInr ?? PHASE13_DEFAULT_STARTING_CAPITAL_INR;
     this.peakEquityInr = this.startingCapitalInr;
@@ -519,7 +526,9 @@ export class PaperTradingOperationsEngine {
       const riskExposureInr = round2(riskPerShare * quantity);
       const riskExposurePct = round2((riskPerShare / entryPrice) * 100);
 
-      const tradeId = `P13-PAPER-${symbol}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const tradeId =
+        input.preferredTradeId ??
+        `P13-PAPER-${symbol}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       const idempotencyKey = `P13_IDEMP::${signalId}::${symbol}::${strategy}`;
       const priceTs = input.dataTimestampIso ?? nowIso;
 
@@ -537,6 +546,7 @@ export class PaperTradingOperationsEngine {
         side,
         status: "OPEN",
         entryPrice,
+        originalEntryPrice: entryPrice,
         currentPrice: entryPrice,
         lastReliablePrice: entryPrice,
         lastReliablePriceTimestampIso: priceTs,
@@ -570,6 +580,7 @@ export class PaperTradingOperationsEngine {
       };
 
       this.positionsById.set(tradeId, position);
+      this.lastRealUpdateMsByTradeId.set(tradeId, Date.now());
       this.processedSignalMap.set(signalId, tradeId);
       this.openTradesCreatedToday += 1;
       this.lastMarketUpdateIso = priceTs;
@@ -763,6 +774,7 @@ export class PaperTradingOperationsEngine {
       pos.lastPriceUpdateTimestampIso = tickTsIso;
       pos.dataFreshness = "FRESH";
       pos.dataWarningReason = null;
+      this.lastRealUpdateMsByTradeId.set(pos.tradeId, Date.now());
 
       const entryMs = Date.parse(pos.entryTimestampIso);
       pos.positionAgeSeconds =
@@ -1078,6 +1090,9 @@ export class PaperTradingOperationsEngine {
       );
     }
 
+    if (pos.originalEntryPrice === undefined) {
+      pos.originalEntryPrice = pos.entryPrice;
+    }
     pos.entryPrice = newAvgPrice;
     pos.quantity = newTotalQty;
     pos.allocatedCapitalInr = round2(params.newTotalInvestedInr);
@@ -1239,6 +1254,23 @@ export class PaperTradingOperationsEngine {
    * - Duplicate signal protection map
    * Never creates duplicate positions or spurious trades on restart.
    */
+  public reconcileUnifiedStateFromSupabase(unified: {
+    openPositions: PaperMonitoredPosition[];
+    processedSignals: Array<[string, string]>;
+  }): void {
+    // Reconcile authoritative DB open positions and processed signals without writing back to DB
+    for (const pos of unified.openPositions) {
+      if (!this.positionsById.has(pos.tradeId)) {
+        this.positionsById.set(pos.tradeId, { ...pos });
+      }
+    }
+    for (const [signalId, tradeId] of unified.processedSignals) {
+      if (!this.processedSignalMap.has(signalId)) {
+        this.processedSignalMap.set(signalId, tradeId);
+      }
+    }
+  }
+
   public recoverFromRestart(options?: {
     silentAlert?: boolean;
     nowIso?: string;
@@ -1264,8 +1296,21 @@ export class PaperTradingOperationsEngine {
         this.lastMarketUpdateIso = saved.lastMarketUpdateIso ?? null;
 
         this.positionsById.clear();
+        this.lastRealUpdateMsByTradeId.clear();
         for (const p of saved.positions ?? []) {
-          this.positionsById.set(p.tradeId, { ...p });
+          this.positionsById.set(p.tradeId, {
+            ...p,
+            originalEntryPrice: p.originalEntryPrice ?? p.entryPrice,
+          });
+          const lastMs = Date.parse(
+            p.lastReliablePriceTimestampIso ||
+              p.lastPriceUpdateTimestampIso ||
+              p.updatedAtIso
+          );
+          this.lastRealUpdateMsByTradeId.set(
+            p.tradeId,
+            Number.isFinite(lastMs) ? lastMs : 0
+          );
           if (p.originatingSignalId) {
             this.processedSignalMap.set(p.originatingSignalId, p.tradeId);
           }
@@ -1615,11 +1660,52 @@ export class PaperTradingOperationsEngine {
     };
   }
 
-  public getOpenPositions(): PaperMonitoredPosition[] {
+  private evaluatePositionFreshness(
+    pos: PaperMonitoredPosition,
+    nowMs: number,
+    explicitRefProvided: boolean
+  ): PaperMonitoredPosition {
+    const cloned = structuredClone(pos);
+    if (cloned.status !== "OPEN") {
+      return cloned;
+    }
+    if (this.marketDataConnection === "DISCONNECTED") {
+      cloned.dataFreshness = "DATA_UNAVAILABLE";
+      cloned.dataWarningReason =
+        cloned.dataWarningReason ??
+        "Market data connection is disconnected; P&L reflects last reliable price.";
+      return cloned;
+    }
+    if (cloned.dataFreshness === "FRESH") {
+      const lastTsMs = Date.parse(
+        cloned.lastReliablePriceTimestampIso || cloned.lastPriceUpdateTimestampIso
+      );
+      const realUpdatedMs =
+        this.lastRealUpdateMsByTradeId.get(cloned.tradeId) ?? lastTsMs;
+      const tsAgeMs = Number.isFinite(lastTsMs) ? nowMs - lastTsMs : 0;
+      const wallAgeMs = Number.isFinite(realUpdatedMs)
+        ? nowMs - realUpdatedMs
+        : tsAgeMs;
+      if (
+        (explicitRefProvided && tsAgeMs > this.staleThresholdMs) ||
+        (tsAgeMs > this.staleThresholdMs && wallAgeMs > this.staleThresholdMs)
+      ) {
+        cloned.dataFreshness = "DATA_STALE";
+        cloned.dataWarningReason = `No valid market price update within ${Math.round(
+          this.staleThresholdMs / 1000
+        )}s; P&L reflects last reliable price.`;
+      }
+    }
+    return cloned;
+  }
+
+  public getOpenPositions(referenceNowIso?: string): PaperMonitoredPosition[] {
+    const explicitRefProvided = Boolean(referenceNowIso);
+    const nowMs = referenceNowIso ? Date.parse(referenceNowIso) : Date.now();
     return Array.from(this.positionsById.values())
       .filter((p) => p.status === "OPEN")
       .sort((a, b) => b.entryTimestampIso.localeCompare(a.entryTimestampIso))
-      .map((p) => structuredClone(p));
+      .map((p) => this.evaluatePositionFreshness(p, nowMs, explicitRefProvided));
   }
 
   public getClosedPositions(): PaperMonitoredPosition[] {
@@ -1633,9 +1719,15 @@ export class PaperTradingOperationsEngine {
       .map((p) => structuredClone(p));
   }
 
-  public getPositionById(tradeId: string): PaperMonitoredPosition | null {
+  public getPositionById(
+    tradeId: string,
+    referenceNowIso?: string
+  ): PaperMonitoredPosition | null {
     const p = this.positionsById.get(tradeId);
-    return p ? structuredClone(p) : null;
+    if (!p) return null;
+    const explicitRefProvided = Boolean(referenceNowIso);
+    const nowMs = referenceNowIso ? Date.parse(referenceNowIso) : Date.now();
+    return this.evaluatePositionFreshness(p, nowMs, explicitRefProvided);
   }
 
   public getAlerts(): PaperOperationalAlertRecord[] {

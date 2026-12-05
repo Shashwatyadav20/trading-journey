@@ -325,6 +325,142 @@ export async function fetchYahoo4hCandlesForSymbol(
   };
 }
 
+export async function fetchYahoo5mCandlesForSymbol(
+  symbol: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
+  nowMs = Date.now()
+): Promise<{
+  candles5m: Array<{
+    timestampIso: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    isComplete: boolean;
+  }>;
+  currentPrice: number | null;
+  lastTimestampIso: string | null;
+  dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+}> {
+  const clean = symbol.trim().toUpperCase();
+  const yahooSym = encodeURIComponent(`${clean}.NS`);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=5d&interval=5m&includePrePost=false`;
+
+  const res = await fetchImpl(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Yahoo Finance 5m HTTP ${res.status} for ${clean}`);
+  }
+
+  const json = (await res.json()) as {
+    chart?: {
+      result?: Array<{
+        meta?: { regularMarketPrice?: number };
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
+    };
+  };
+
+  const result = json?.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const quote = result?.indicators?.quote?.[0];
+  if (!result || timestamps.length === 0 || !quote) {
+    throw new Error(`No 5m OHLCV chart data returned for ${clean}`);
+  }
+
+  const candles5m: Array<{
+    timestampIso: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    isComplete: boolean;
+  }> = [];
+
+  for (let i = 0; i < timestamps.length; i++) {
+    const tSec = timestamps[i];
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    const v = quote.volume?.[i] ?? 0;
+    if (
+      typeof tSec === "number" &&
+      typeof o === "number" &&
+      typeof h === "number" &&
+      typeof l === "number" &&
+      typeof c === "number" &&
+      Number.isFinite(o) &&
+      Number.isFinite(h) &&
+      Number.isFinite(l) &&
+      Number.isFinite(c) &&
+      o > 0 &&
+      h > 0 &&
+      l > 0 &&
+      c > 0 &&
+      h >= l
+    ) {
+      const barStartMs = tSec * 1000;
+      candles5m.push({
+        timestampIso: new Date(barStartMs).toISOString(),
+        open: Math.round(o * 100) / 100,
+        high: Math.round(h * 100) / 100,
+        low: Math.round(l * 100) / 100,
+        close: Math.round(c * 100) / 100,
+        volume: typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0,
+        isComplete: nowMs >= barStartMs + 5 * 60_000,
+      });
+    }
+  }
+
+  if (candles5m.length === 0) {
+    return {
+      candles5m: [],
+      currentPrice: null,
+      lastTimestampIso: null,
+      dataFreshness: "DATA_INVALID",
+    };
+  }
+
+  const lastBar = candles5m[candles5m.length - 1];
+  const lastMs = Date.parse(lastBar.timestampIso);
+  const ageHours = (nowMs - lastMs) / 3_600_000;
+  const dataFreshness: "FRESH" | "STALE" | "DATA_INVALID" =
+    ageHours <= DEFAULT_MAX_FRESH_AGE_HOURS ? "FRESH" : "STALE";
+
+  const currentPrice =
+    typeof result.meta?.regularMarketPrice === "number" &&
+    Number.isFinite(result.meta.regularMarketPrice)
+      ? result.meta.regularMarketPrice
+      : lastBar.close;
+
+  return {
+    candles5m,
+    currentPrice,
+    lastTimestampIso: lastBar.timestampIso,
+    dataFreshness,
+  };
+}
+
 export class AIUniverseProductionService {
   private readonly getSupabaseClient: () => SupabaseClient | null;
   private readonly fetchImpl: typeof fetch;
@@ -340,6 +476,7 @@ export class AIUniverseProductionService {
   private isRefreshLocked = false;
   private schedulerTimer: NodeJS.Timeout | null = null;
   private refreshCursor = 0;
+  private staleCursor = 0;
 
   constructor(deps?: {
     supabaseClient?: SupabaseClient | null;
@@ -796,6 +933,8 @@ export class AIUniverseProductionService {
     batchSize?: number;
     maxRetries?: number;
     nowMs?: number;
+    prioritizedSymbols?: string[];
+    prioritizeStale?: boolean;
   }): Promise<{
     executed: boolean;
     skippedReason?: "LOCKED";
@@ -878,24 +1017,71 @@ export class AIUniverseProductionService {
         };
       }
 
-      if (this.refreshCursor >= totalUniverseSize) {
-        this.refreshCursor = 0;
-      }
+      let slice: UniverseEquityDescriptor[];
+      const requestedPriority = (params.prioritizedSymbols ?? [])
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
 
-      const slice = targetSymbols.slice(
-        this.refreshCursor,
-        this.refreshCursor + batchSize
-      );
-      this.refreshCursor =
-        this.refreshCursor + slice.length >= totalUniverseSize
-          ? 0
-          : this.refreshCursor + slice.length;
+      if (requestedPriority.length > 0) {
+        const bySym = new Map(targetSymbols.map((t) => [t.symbol, t]));
+        slice = Array.from(new Set(requestedPriority))
+          .slice(0, batchSize)
+          .map((sym) => {
+            const found = bySym.get(sym);
+            if (found) return found;
+            const existing = params.existingRowsBySymbol.get(sym);
+            return {
+              symbol: sym,
+              companyName: existing?.companyName ?? sym,
+              sector: existing?.sector ?? null,
+            };
+          });
+      } else {
+        if (this.refreshCursor >= totalUniverseSize) {
+          this.refreshCursor = 0;
+        }
+        const prioritizeStale = params.prioritizeStale !== false;
+        const staleCandidates = prioritizeStale
+          ? targetSymbols.filter((t) => {
+              const ex = params.existingRowsBySymbol.get(t.symbol);
+              return ex && ex.dataFreshness !== "FRESH";
+            })
+          : [];
+        if (staleCandidates.length > 0) {
+          if (this.staleCursor >= staleCandidates.length) {
+            this.staleCursor = 0;
+          }
+          slice = staleCandidates.slice(
+            this.staleCursor,
+            this.staleCursor + batchSize
+          );
+          if (slice.length < batchSize && staleCandidates.length > slice.length) {
+            const needed = batchSize - slice.length;
+            const wrap = staleCandidates
+              .slice(0, this.staleCursor)
+              .slice(0, needed);
+            slice = [...slice, ...wrap];
+          }
+        } else {
+          this.staleCursor = 0;
+          slice = targetSymbols.slice(
+            this.refreshCursor,
+            this.refreshCursor + batchSize
+          );
+          this.refreshCursor =
+            this.refreshCursor + slice.length >= totalUniverseSize
+              ? 0
+              : this.refreshCursor + slice.length;
+        }
+      }
 
       const updatedRows: PersistedUniverseStockRow[] = [];
       const failedSymbols: string[] = [];
       let lastError: string | null = null;
 
-      for (const item of slice) {
+      let sliceIdx = 0;
+      const workerCount = Math.min(4, Math.max(1, slice.length));
+      const processItem = async (item: UniverseEquityDescriptor) => {
         let fetched: {
           candles: Phase20OhlcvCandle[];
           currentPrice: number | null;
@@ -950,6 +1136,35 @@ export class AIUniverseProductionService {
               dataFreshness: rechecked.freshness,
             });
           }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (sliceIdx < slice.length) {
+            const idx = sliceIdx++;
+            const item = slice[idx];
+            if (item) await processItem(item);
+          }
+        })
+      );
+
+      // Advance staleCursor by the number of items from this batch that remained non-FRESH
+      // so neither failing head-of-line items nor newly-FRESH items cause skipping or starvation.
+      if (requestedPriority.length === 0) {
+        const remainingStaleAfter = targetSymbols.filter((t) => {
+          const ex = params.existingRowsBySymbol.get(t.symbol);
+          return ex && ex.dataFreshness !== "FRESH";
+        }).length;
+        if (remainingStaleAfter > 0) {
+          const stillNonFreshFromSlice = slice.filter((t) => {
+            const ex = params.existingRowsBySymbol.get(t.symbol);
+            return ex && ex.dataFreshness !== "FRESH";
+          }).length;
+          this.staleCursor =
+            (this.staleCursor + stillNonFreshFromSlice) % remainingStaleAfter;
+        } else {
+          this.staleCursor = 0;
         }
       }
 
@@ -1031,9 +1246,12 @@ export class AIUniverseProductionService {
     const interval = Math.max(15_000, params.intervalMs ?? 120_000);
     this.schedulerTimer = setInterval(() => {
       const session = evaluateNseMarketSession(new Date());
-      // Run during active market or if universe is incomplete
+      // Run during active market, if universe is incomplete, or if stale snapshots remain
       const existing = params.getExistingRowsBySymbol();
-      if (!session.isMarketOpen && existing.size >= 2000) {
+      const staleCount = Array.from(existing.values()).filter(
+        (r) => r.dataFreshness !== "FRESH"
+      ).length;
+      if (!session.isMarketOpen && existing.size >= 2000 && staleCount === 0) {
         return;
       }
       void this.refreshUniverseBatch({
@@ -1054,6 +1272,20 @@ export class AIUniverseProductionService {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
     }
+  }
+
+  public getRefreshCursorState(): {
+    staleCursor: number;
+    refreshCursor: number;
+    isRefreshLocked: boolean;
+    schedulerRunning: boolean;
+  } {
+    return {
+      staleCursor: this.staleCursor,
+      refreshCursor: this.refreshCursor,
+      isRefreshLocked: this.isRefreshLocked,
+      schedulerRunning: this.schedulerTimer !== null,
+    };
   }
 }
 

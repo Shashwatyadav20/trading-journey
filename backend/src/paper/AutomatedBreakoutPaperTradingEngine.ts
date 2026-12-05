@@ -14,6 +14,10 @@ import {
   sendTelegramMessage,
 } from "../alerts/telegram/TelegramClient";
 import {
+  SupabasePhase15StorageAdapter,
+  type UnifiedHydratedSnapshot,
+} from "./SupabasePaperStorageAdapters";
+import {
   PHASE15_BROKER_EXECUTION,
   PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
   PHASE15_LIVE_TRADING,
@@ -30,6 +34,7 @@ import {
   type Phase15EquityCurvePoint,
   type Phase15LifecycleEventRecord,
   type Phase15PaperPerformanceMetrics,
+  type Phase15PersistenceStatus,
   type Phase15StopLossSource,
   type Phase15TargetSource,
   type Phase15TradeLifecycleStage,
@@ -209,6 +214,11 @@ export interface Phase15TradeMetadataRecord {
   averagedCapitalInr?: number;
   averagingCount?: number;
   averagingHistory?: Phase22AveragingTransactionRecord[];
+  breakoutTriggerPrice?: number | null;
+  consolidationLow?: number | null;
+  consolidationHigh?: number | null;
+  breakoutTimestampIso?: string | null;
+  entryPriceSource?: string | null;
 }
 
 export interface Phase15PersistedState {
@@ -224,9 +234,55 @@ export interface Phase15PersistedState {
   telegramDeliveries?: Phase23TelegramDeliveryRecord[];
 }
 
+export interface Phase15StorageLoadResult {
+  status: "VALID_PERSISTED" | "MISSING_STATE" | "CORRUPT_STATE" | "READ_FAILED";
+  state: Phase15PersistedState | null;
+  error?: string;
+}
+
 export interface Phase15StorageAdapter {
   loadState(): Phase15PersistedState | null;
+  loadStateWithStatus?(): Phase15StorageLoadResult;
   saveState(state: Phase15PersistedState): void;
+  getLastWriteError?(): string | null;
+  hydrateFromSupabase?(): Promise<Phase15StorageLoadResult>;
+  getUnifiedHydratedState?(): UnifiedHydratedSnapshot | null;
+  createPaperTradeAtomic?(params: {
+    tradeId: string;
+    signalId: string;
+    symbol: string;
+    companyName: string;
+    sector: string;
+    strategy: string;
+    side: "LONG" | "SHORT";
+    entryPrice: number;
+    stopLossPrice: number;
+    targetPrice: number;
+    quantity: number;
+    allocatedCapitalInr: number;
+    riskAtStopInr: number;
+    dataFreshness: string;
+    maxSimultaneousPositions?: number;
+    openedAtIso?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ ok: boolean; reason?: string; tradeId?: string; version?: number }>;
+  closePaperTradeAtomic?(params: {
+    tradeId: string;
+    journalId: string;
+    exitPrice: number;
+    exitReason: string;
+    closedAtIso?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{
+    ok: boolean;
+    idempotent?: boolean;
+    reason?: string;
+    tradeId?: string;
+    journalId?: string;
+    realizedPnlInr?: number;
+    outcome?: string;
+    version?: number;
+  }>;
 }
 
 export class FilePhase15StorageAdapter implements Phase15StorageAdapter {
@@ -246,13 +302,46 @@ export class FilePhase15StorageAdapter implements Phase15StorageAdapter {
       (fs.existsSync(path.dirname(backendPath)) ? backendPath : localPath);
   }
 
-  public loadState(): Phase15PersistedState | null {
+  public loadStateWithStatus(): Phase15StorageLoadResult {
     try {
-      if (!fs.existsSync(this.filePath)) return null;
-      return JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Phase15PersistedState;
-    } catch {
-      return null;
+      if (!fs.existsSync(this.filePath)) {
+        return { status: "MISSING_STATE", state: null };
+      }
+      const raw = fs.readFileSync(this.filePath, "utf8");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (parseErr) {
+        return {
+          status: "CORRUPT_STATE",
+          state: null,
+          error:
+            parseErr instanceof Error ? parseErr.message : "Invalid JSON",
+        };
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {
+          status: "CORRUPT_STATE",
+          state: null,
+          error: "Persisted state root is not an object",
+        };
+      }
+      return {
+        status: "VALID_PERSISTED",
+        state: parsed as Phase15PersistedState,
+      };
+    } catch (readErr) {
+      return {
+        status: "READ_FAILED",
+        state: null,
+        error:
+          readErr instanceof Error ? readErr.message : "Persistence read failed",
+      };
     }
+  }
+
+  public loadState(): Phase15PersistedState | null {
+    return this.loadStateWithStatus().state;
   }
 
   public saveState(state: Phase15PersistedState): void {
@@ -266,6 +355,13 @@ export class FilePhase15StorageAdapter implements Phase15StorageAdapter {
 
 export class InMemoryPhase15StorageAdapter implements Phase15StorageAdapter {
   private state: Phase15PersistedState | null = null;
+
+  public loadStateWithStatus(): Phase15StorageLoadResult {
+    if (!this.state) {
+      return { status: "MISSING_STATE", state: null };
+    }
+    return { status: "VALID_PERSISTED", state: structuredClone(this.state) };
+  }
 
   public loadState(): Phase15PersistedState | null {
     return this.state ? structuredClone(this.state) : null;
@@ -281,9 +377,11 @@ export class AutomatedBreakoutPaperTradingEngine {
   private readonly riskEngine: CentralizedRiskManagementEngine;
   private readonly storage: Phase15StorageAdapter;
 
-  private autoPaperTradingEnabled = true;
+  private autoPaperTradingEnabled = false;
+  private persistenceStatus: Phase15PersistenceStatus = "MISSING_STATE";
+  private persistenceError: string | null = null;
   private entriesPaused = false;
-  private scannerStatus: "ACTIVE" | "PAUSED" | "STOPPED" | "COMPLETED" = "ACTIVE";
+  private scannerStatus: "ACTIVE" | "PAUSED" | "STOPPED" | "COMPLETED" = "STOPPED";
   private lastScanTimeIso: string | null = "2026-11-28T09:15:00.000Z";
   private nextScanTimeIso: string | null = "2026-11-28T13:15:00.000Z";
 
@@ -316,9 +414,16 @@ export class AutomatedBreakoutPaperTradingEngine {
   }) {
     this.paperEngine = options?.paperEngine ?? defaultPaperOpsEngine;
     this.riskEngine = options?.riskEngine ?? defaultRiskEngine;
-    this.storage = options?.storage ?? new FilePhase15StorageAdapter();
+    this.storage =
+      options?.storage ??
+      (process.env.NODE_ENV === "production"
+        ? new SupabasePhase15StorageAdapter()
+        : new FilePhase15StorageAdapter());
     if (options?.autoPaperTradingEnabled !== undefined) {
       this.autoPaperTradingEnabled = options.autoPaperTradingEnabled;
+      this.scannerStatus = this.autoPaperTradingEnabled ? "ACTIVE" : "STOPPED";
+      this.persistenceStatus = "EXPLICIT_OVERRIDE";
+      this.persistenceError = null;
     }
 
     if (options?.autoRecoverOnInit !== false) {
@@ -357,38 +462,101 @@ export class AutomatedBreakoutPaperTradingEngine {
     this.paperEngine.recoverFromRestart({ silentAlert: true });
     this.riskEngine.recoverPersistedState();
 
-    const saved = this.storage.loadState();
-    if (saved) {
-      this.autoPaperTradingEnabled = saved.autoPaperTradingEnabled ?? true;
-      this.entriesPaused = saved.entriesPaused ?? false;
-      this.scannerStatus = saved.scannerStatus ?? "ACTIVE";
-      this.lastScanTimeIso = saved.lastScanTimeIso ?? this.lastScanTimeIso;
-      this.nextScanTimeIso = saved.nextScanTimeIso ?? this.nextScanTimeIso;
-
-      this.activeSignalsById.clear();
-      for (const sig of saved.activeSignals ?? []) {
-        this.activeSignalsById.set(sig.signalId, { ...sig });
+    let loadResult: Phase15StorageLoadResult;
+    try {
+      if (typeof this.storage.loadStateWithStatus === "function") {
+        loadResult = this.storage.loadStateWithStatus();
+      } else {
+        const raw = this.storage.loadState();
+        loadResult = raw
+          ? { status: "VALID_PERSISTED", state: raw }
+          : { status: "MISSING_STATE", state: null };
       }
+    } catch (err) {
+      loadResult = {
+        status: "READ_FAILED",
+        state: null,
+        error: err instanceof Error ? err.message : "Persistence read failed",
+      };
+    }
 
-      this.tradeMetaByTradeId.clear();
-      for (const [tid, meta] of Object.entries(saved.tradeMetaByTradeId ?? {})) {
+    const saved = loadResult.state;
+    if (
+      loadResult.status !== "VALID_PERSISTED" ||
+      !saved ||
+      typeof saved !== "object" ||
+      Array.isArray(saved)
+    ) {
+      // Fail-closed: missing, corrupt, or unreadable state disables automatic execution
+      // and never overwrites existing persisted state on disk.
+      this.autoPaperTradingEnabled = false;
+      this.scannerStatus = "STOPPED";
+      this.persistenceStatus =
+        loadResult.status === "VALID_PERSISTED"
+          ? "CORRUPT_STATE"
+          : loadResult.status;
+      this.persistenceError = loadResult.error ?? null;
+      return {
+        recoveredOpenPositionsCount: this.paperEngine.getOpenPositions().length,
+        recoveredClosedJournalsCount: this.closedJournalsByTradeId.size,
+        recoveredSignalsCount: this.activeSignalsById.size,
+      };
+    }
+
+    const hasValidToggle = typeof saved.autoPaperTradingEnabled === "boolean";
+    if (!hasValidToggle) {
+      this.autoPaperTradingEnabled = false;
+      this.scannerStatus = "STOPPED";
+      this.persistenceStatus = "INVALID_CONFIG";
+      this.persistenceError =
+        "Persisted autoPaperTradingEnabled is missing or non-boolean";
+    } else {
+      this.autoPaperTradingEnabled = saved.autoPaperTradingEnabled;
+      this.persistenceStatus = "VALID_PERSISTED";
+      this.persistenceError = null;
+      this.scannerStatus =
+        saved.scannerStatus ??
+        (this.autoPaperTradingEnabled ? "ACTIVE" : "STOPPED");
+    }
+
+    this.entriesPaused =
+      typeof saved.entriesPaused === "boolean" ? saved.entriesPaused : false;
+    this.lastScanTimeIso = saved.lastScanTimeIso ?? this.lastScanTimeIso;
+    this.nextScanTimeIso = saved.nextScanTimeIso ?? this.nextScanTimeIso;
+
+    this.activeSignalsById.clear();
+    for (const sig of Array.isArray(saved.activeSignals) ? saved.activeSignals : []) {
+      this.activeSignalsById.set(sig.signalId, { ...sig });
+    }
+
+    this.tradeMetaByTradeId.clear();
+    if (saved.tradeMetaByTradeId && typeof saved.tradeMetaByTradeId === "object") {
+      for (const [tid, meta] of Object.entries(saved.tradeMetaByTradeId)) {
         this.tradeMetaByTradeId.set(tid, { ...meta });
       }
+    }
 
-      this.closedJournalsByTradeId.clear();
-      for (const j of saved.closedTradeJournals ?? []) {
-        this.closedJournalsByTradeId.set(j.tradeId, { ...j });
-      }
+    this.closedJournalsByTradeId.clear();
+    for (const j of Array.isArray(saved.closedTradeJournals)
+      ? saved.closedTradeJournals
+      : []) {
+      this.closedJournalsByTradeId.set(j.tradeId, { ...j });
+    }
 
-      this.lifecycleEvents.length = 0;
-      for (const ev of saved.lifecycleEvents ?? []) {
-        this.lifecycleEvents.push(Object.freeze({ ...ev, metadata: Object.freeze({ ...ev.metadata }) }));
-      }
+    this.lifecycleEvents.length = 0;
+    for (const ev of Array.isArray(saved.lifecycleEvents)
+      ? saved.lifecycleEvents
+      : []) {
+      this.lifecycleEvents.push(
+        Object.freeze({ ...ev, metadata: Object.freeze({ ...ev.metadata }) })
+      );
+    }
 
-      this.telegramDeliveriesByDedupKey.clear();
-      for (const rec of saved.telegramDeliveries ?? []) {
-        this.telegramDeliveriesByDedupKey.set(rec.dedupKey, { ...rec });
-      }
+    this.telegramDeliveriesByDedupKey.clear();
+    for (const rec of Array.isArray(saved.telegramDeliveries)
+      ? saved.telegramDeliveries
+      : []) {
+      this.telegramDeliveriesByDedupKey.set(rec.dedupKey, { ...rec });
     }
 
     return {
@@ -396,6 +564,17 @@ export class AutomatedBreakoutPaperTradingEngine {
       recoveredClosedJournalsCount: this.closedJournalsByTradeId.size,
       recoveredSignalsCount: this.activeSignalsById.size,
     };
+  }
+
+  public async hydrateFromDurableStorageAsync(): Promise<void> {
+    if (typeof this.storage.hydrateFromSupabase === "function") {
+      await this.storage.hydrateFromSupabase();
+      this.recoverFromRestart();
+      const unified = this.storage.getUnifiedHydratedState?.();
+      if (unified) {
+        this.paperEngine.reconcileUnifiedStateFromSupabase(unified);
+      }
+    }
   }
 
   private persistState(): void {
@@ -416,8 +595,15 @@ export class AutomatedBreakoutPaperTradingEngine {
         lifecycleEvents: this.lifecycleEvents,
         telegramDeliveries: Array.from(this.telegramDeliveriesByDedupKey.values()),
       });
-    } catch {
-      // Underlying PaperEngine & RiskEngine already track persistence errors in watchdog
+      const asyncWriteErr = this.storage.getLastWriteError?.();
+      if (asyncWriteErr) {
+        this.persistenceStatus = "WRITE_FAILED";
+        this.persistenceError = asyncWriteErr;
+      }
+    } catch (err) {
+      this.persistenceStatus = "WRITE_FAILED";
+      this.persistenceError =
+        err instanceof Error ? err.message : "Persistence write failed";
     }
   }
 
@@ -718,6 +904,216 @@ export class AutomatedBreakoutPaperTradingEngine {
    * through the full lifecycle:
    * SIGNAL_DETECTED -> SIGNAL_VALIDATED -> RISK_CHECK -> PAPER_ENTRY_EXECUTED -> POSITION_MONITORED
    */
+  public async processBreakoutSignalAutomaticallyAsync(
+    candidate: Phase15BreakoutSignalCandidate,
+    nowIso?: string
+  ): Promise<
+    ReturnType<
+      AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]
+    >
+  > {
+    if (typeof this.storage.createPaperTradeAtomic !== "function") {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    const referenceNowIso = nowIso ?? new Date().toISOString();
+    const symbol = candidate.symbol.trim().toUpperCase();
+    const signalId = candidate.signalId;
+    const companyName = candidate.companyName ?? symbol;
+    const sector = candidate.sector ?? "Unknown";
+    const strategyName = candidate.strategyName ?? "AI_BREAKOUT_5M";
+    const side = candidate.side ?? "LONG";
+    const execPrice =
+      candidate.currentMarketPrice ?? candidate.breakoutTriggerPrice;
+
+    if (
+      this.persistenceStatus === "READ_FAILED" ||
+      this.persistenceStatus === "WRITE_FAILED" ||
+      this.persistenceStatus === "CORRUPT_STATE" ||
+      this.persistenceStatus === "INVALID_CONFIG"
+    ) {
+      return {
+        executed: false,
+        stage: "SIGNAL_REJECTED",
+        rejectionReason: `PERSISTENCE_FAIL_CLOSED (${this.persistenceStatus}): Automatic paper entries blocked.`,
+        signalRecord: {
+          signalId,
+          symbol,
+          companyName,
+          strategyName,
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          confirmationPrice: execPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+          calculatedStopLoss: null,
+          stopLossSource: null,
+          calculatedTarget: null,
+          targetSource: null,
+          calculatedQuantity: 0,
+          currentStage: "SIGNAL_REJECTED",
+          statusReason: `PERSISTENCE_FAIL_CLOSED (${this.persistenceStatus})`,
+          tradeId: null,
+          updatedAtIso: referenceNowIso,
+        },
+        openPosition: null,
+      };
+    }
+
+    if (!this.autoPaperTradingEnabled || this.entriesPaused) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    if (
+      !Number.isFinite(execPrice) ||
+      execPrice <= 0 ||
+      execPrice < candidate.breakoutTriggerPrice
+    ) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    const slCalc = this.calculateAutomaticStopLoss({
+      side,
+      entryPrice: execPrice,
+      structuralStopLoss: candidate.structuralStopLoss,
+      supportZoneLow: candidate.supportZoneLow,
+      consolidationLow: candidate.consolidationLow,
+    });
+    if (!slCalc.valid || slCalc.stopLossPrice === null || !slCalc.source) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    const tpCalc = this.calculateAutomaticTarget({
+      side,
+      entryPrice: execPrice,
+      stopLossPrice: slCalc.stopLossPrice,
+      strategyTargetPrice: candidate.strategyTargetPrice,
+    });
+
+    const sizing = this.calculateAutomaticPositionQuantity({
+      symbol,
+      sector,
+      entryPrice: execPrice,
+      stopLossPrice: slCalc.stopLossPrice,
+    });
+    if (sizing.quantity < 1) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    // Evaluate centralized risk rules without creating a local position first
+    const riskEval = this.riskEngine.evaluatePaperTradeEntryRisk({
+      signalId,
+      symbol,
+      companyName,
+      exchange: candidate.exchange ?? "NSE",
+      sector,
+      strategy: strategyName,
+      side,
+      entryPrice: execPrice,
+      stopLossPrice: slCalc.stopLossPrice,
+      targetPrice: tpCalc.targetPrice,
+      quantity: sizing.quantity,
+      dataFreshness: candidate.dataFreshness,
+      dataAgeSeconds: candidate.dataAgeSeconds,
+      signalTimestampIso: referenceNowIso,
+      dataTimestampIso: candidate.confirmationTimestampIso,
+    });
+    if (!riskEval.allowed) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
+
+    const tradeId = `P13-PAPER-${symbol}-${crypto
+      .createHash("sha1")
+      .update(`${signalId}:${symbol}:${referenceNowIso}`)
+      .digest("hex")
+      .slice(0, 8)
+      .toUpperCase()}`;
+
+    // Authoritative atomic DB creation BEFORE local materialization
+    const rpcRes = await this.storage.createPaperTradeAtomic({
+      tradeId,
+      signalId,
+      symbol,
+      companyName,
+      sector,
+      strategy: strategyName,
+      side,
+      entryPrice: execPrice,
+      stopLossPrice: slCalc.stopLossPrice,
+      targetPrice: tpCalc.targetPrice,
+      quantity: sizing.quantity,
+      allocatedCapitalInr: round2(execPrice * sizing.quantity),
+      riskAtStopInr: round2(
+        Math.abs(execPrice - slCalc.stopLossPrice) * sizing.quantity
+      ),
+      dataFreshness: candidate.dataFreshness,
+      maxSimultaneousPositions: 3,
+      openedAtIso: referenceNowIso,
+      metadata: {
+        stopLossSource: slCalc.source,
+        targetSource: tpCalc.source,
+      },
+    });
+
+    if (!rpcRes.ok) {
+      // Handle database rejection without creating any local phantom trade
+      return {
+        executed: false,
+        stage: "RISK_REJECTED",
+        rejectionReason: rpcRes.reason ?? "ATOMIC_RPC_REJECTED",
+        signalRecord: {
+          signalId,
+          symbol,
+          companyName,
+          strategyName,
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          confirmationPrice: execPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+          calculatedStopLoss: slCalc.stopLossPrice,
+          stopLossSource: slCalc.source,
+          calculatedTarget: tpCalc.targetPrice,
+          targetSource: tpCalc.source,
+          calculatedQuantity: 0,
+          currentStage: "RISK_REJECTED",
+          statusReason: rpcRes.reason ?? "ATOMIC_RPC_REJECTED",
+          tradeId: null,
+          updatedAtIso: referenceNowIso,
+        },
+        openPosition: null,
+      };
+    }
+
+    return this.processBreakoutSignalAutomatically(
+      { ...candidate, preferredTradeId: tradeId } as Phase15BreakoutSignalCandidate,
+      nowIso
+    );
+  }
+
+  public async closePaperPositionManuallyAsync(params: {
+    tradeId: string;
+    exitPrice?: number;
+    reason?: string;
+    nowIso?: string;
+  }): Promise<Phase15ClosedTradeJournalRecord> {
+    if (typeof this.storage.closePaperTradeAtomic === "function") {
+      const pos = this.paperEngine
+        .getOpenPositions()
+        .find((p) => p.tradeId === params.tradeId);
+      const exitPrice = params.exitPrice ?? pos?.currentPrice ?? 0;
+      const reason = params.reason ?? "Manual exit from Paper Trading Desk";
+      const journalId = `JRN-${params.tradeId}`;
+      const rpcRes = await this.storage.closePaperTradeAtomic({
+        tradeId: params.tradeId,
+        journalId,
+        exitPrice,
+        exitReason: reason,
+        closedAtIso: params.nowIso ?? new Date().toISOString(),
+      });
+      if (!rpcRes.ok) {
+        throw new Error(rpcRes.reason ?? "ATOMIC_CLOSURE_REJECTED");
+      }
+    }
+    return this.closePaperPositionManually(params);
+  }
+
   public processBreakoutSignalAutomatically(
     candidate: Phase15BreakoutSignalCandidate,
     referenceNowIso = candidate.confirmationTimestampIso || new Date().toISOString()
@@ -820,6 +1216,24 @@ export class AutomatedBreakoutPaperTradingEngine {
           openPosition: null,
         };
       };
+
+      const asyncWriteErr = this.storage.getLastWriteError?.();
+      if (
+        asyncWriteErr ||
+        this.persistenceStatus === "READ_FAILED" ||
+        this.persistenceStatus === "WRITE_FAILED" ||
+        this.persistenceStatus === "CORRUPT_STATE" ||
+        this.persistenceStatus === "INVALID_CONFIG"
+      ) {
+        if (asyncWriteErr) {
+          this.persistenceStatus = "WRITE_FAILED";
+          this.persistenceError = asyncWriteErr;
+        }
+        return failSignal(
+          "SIGNAL_REJECTED",
+          `PERSISTENCE_FAIL_CLOSED (${this.persistenceStatus}): Automatic paper entries blocked until durable storage is healthy.`
+        );
+      }
 
       // Check engine automation toggle & pause controls
       if (!this.autoPaperTradingEnabled) {
@@ -1062,6 +1476,8 @@ export class AutomatedBreakoutPaperTradingEngine {
 
       // Stage 4: PAPER_ENTRY_EXECUTED
       const execResult = this.riskEngine.validateAndExecutePaperTrade({
+        preferredTradeId: (candidate as { preferredTradeId?: string })
+          .preferredTradeId,
         signalId,
         symbol,
         companyName,
@@ -1102,6 +1518,15 @@ export class AutomatedBreakoutPaperTradingEngine {
         averagedCapitalInr: 0,
         averagingCount: 0,
         averagingHistory: [],
+        breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+        consolidationLow: candidate.consolidationLow ?? null,
+        consolidationHigh: candidate.consolidationHigh ?? null,
+        breakoutTimestampIso: candidate.confirmationTimestampIso,
+        entryPriceSource:
+          candidate.entryPriceSource ??
+          (typeof candidate.executionPrice === "number"
+            ? "COMPLETED_BREAKOUT_CANDLE_CLOSE"
+            : "MARKET_PRICE"),
       });
 
       this.recordLifecycleEvent({
@@ -1189,6 +1614,129 @@ export class AutomatedBreakoutPaperTradingEngine {
    * and completes the lifecycle when an exit condition triggers:
    * SL_TARGET_OR_EXIT_SIGNAL -> PAPER_EXIT_EXECUTED -> PNL_FINALIZED -> JOURNAL_SAVED
    */
+  public async monitorPositionMarketUpdateAsync(params: {
+    symbol: string;
+    price?: number | null;
+    candle?: {
+      timestampIso: string;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      isComplete?: boolean;
+    } | null;
+    timestampIso?: string;
+    referenceNowIso?: string;
+    strategyExitSignal?: boolean;
+    strategyExitReason?: string;
+    sessionExitRequired?: boolean;
+  }): Promise<{
+    openPositions: Phase15EnrichedOpenPosition[];
+    newlyClosedJournals: Phase15ClosedTradeJournalRecord[];
+  }> {
+    if (typeof this.storage.closePaperTradeAtomic === "function") {
+      const symbol = params.symbol.trim().toUpperCase();
+      const nowIso =
+        params.referenceNowIso ??
+        params.candle?.timestampIso ??
+        params.timestampIso ??
+        new Date().toISOString();
+      const openForSymbol = this.paperEngine
+        .getOpenPositions()
+        .filter((p) => p.symbol === symbol);
+
+      for (const pos of openForSymbol) {
+        let triggeredExitPrice: number | null = null;
+        let triggeredExitReason: string | null = null;
+
+        if (params.candle) {
+          const { low, high, close } = params.candle;
+          if (pos.side === "LONG") {
+            if (low <= pos.stopLossPrice) {
+              triggeredExitPrice = pos.stopLossPrice;
+              triggeredExitReason = "STOP_LOSS_HIT";
+            } else if (
+              pos.targetPrice !== null &&
+              high >= pos.targetPrice
+            ) {
+              triggeredExitPrice = pos.targetPrice;
+              triggeredExitReason = "TARGET_HIT";
+            } else if (params.strategyExitSignal || params.sessionExitRequired) {
+              triggeredExitPrice = close;
+              triggeredExitReason = params.sessionExitRequired
+                ? "Market/session close exit rule triggered"
+                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
+            }
+          } else {
+            if (high >= pos.stopLossPrice) {
+              triggeredExitPrice = pos.stopLossPrice;
+              triggeredExitReason = "STOP_LOSS_HIT";
+            } else if (
+              pos.targetPrice !== null &&
+              low <= pos.targetPrice
+            ) {
+              triggeredExitPrice = pos.targetPrice;
+              triggeredExitReason = "TARGET_HIT";
+            } else if (params.strategyExitSignal || params.sessionExitRequired) {
+              triggeredExitPrice = close;
+              triggeredExitReason = params.sessionExitRequired
+                ? "Market/session close exit rule triggered"
+                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
+            }
+          }
+        } else if (
+          typeof params.price === "number" &&
+          Number.isFinite(params.price) &&
+          params.price > 0
+        ) {
+          const px = params.price;
+          if (pos.side === "LONG") {
+            if (px <= pos.stopLossPrice) {
+              triggeredExitPrice = px;
+              triggeredExitReason = "STOP_LOSS_HIT";
+            } else if (pos.targetPrice !== null && px >= pos.targetPrice) {
+              triggeredExitPrice = px;
+              triggeredExitReason = "TARGET_HIT";
+            } else if (params.strategyExitSignal || params.sessionExitRequired) {
+              triggeredExitPrice = px;
+              triggeredExitReason = params.sessionExitRequired
+                ? "Market/session close exit rule triggered"
+                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
+            }
+          } else {
+            if (px >= pos.stopLossPrice) {
+              triggeredExitPrice = px;
+              triggeredExitReason = "STOP_LOSS_HIT";
+            } else if (pos.targetPrice !== null && px <= pos.targetPrice) {
+              triggeredExitPrice = px;
+              triggeredExitReason = "TARGET_HIT";
+            } else if (params.strategyExitSignal || params.sessionExitRequired) {
+              triggeredExitPrice = px;
+              triggeredExitReason = params.sessionExitRequired
+                ? "Market/session close exit rule triggered"
+                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
+            }
+          }
+        }
+
+        if (triggeredExitPrice !== null && triggeredExitReason !== null) {
+          const rpcRes = await this.storage.closePaperTradeAtomic({
+            tradeId: pos.tradeId,
+            journalId: `JRN-${pos.tradeId}`,
+            exitPrice: triggeredExitPrice,
+            exitReason: triggeredExitReason,
+            closedAtIso: nowIso,
+          });
+          if (!rpcRes.ok) {
+            throw new Error(rpcRes.reason ?? "ATOMIC_SL_TP_CLOSURE_REJECTED");
+          }
+        }
+      }
+    }
+
+    return this.monitorPositionMarketUpdate(params);
+  }
+
   public monitorPositionMarketUpdate(params: {
     symbol: string;
     price?: number | null;
@@ -1356,6 +1904,11 @@ export class AutomatedBreakoutPaperTradingEngine {
       averageEntryPrice: pos.entryPrice,
       averagingCount: meta.averagingCount ?? 0,
       averagingHistory: [...(meta.averagingHistory ?? [])],
+      breakoutTriggerPrice: meta.breakoutTriggerPrice ?? null,
+      consolidationLow: meta.consolidationLow ?? null,
+      consolidationHigh: meta.consolidationHigh ?? null,
+      breakoutTimestampIso: meta.breakoutTimestampIso ?? null,
+      entryPriceSource: meta.entryPriceSource ?? null,
     };
 
     this.closedJournalsByTradeId.set(pos.tradeId, journal);
@@ -1407,6 +1960,8 @@ export class AutomatedBreakoutPaperTradingEngine {
    */
   public startAutoPaperTrading(nowIso = new Date().toISOString()): void {
     this.autoPaperTradingEnabled = true;
+    this.persistenceStatus = "VALID_PERSISTED";
+    this.persistenceError = null;
     this.entriesPaused = false;
     this.scannerStatus = "ACTIVE";
     this.paperEngine.setEngineRunning(true, "Auto Paper Trading Started", nowIso);
@@ -1422,6 +1977,8 @@ export class AutomatedBreakoutPaperTradingEngine {
   public stopAutoPaperTrading(nowIso = new Date().toISOString()): void {
     // Prevents new entries but never deletes existing open positions
     this.autoPaperTradingEnabled = false;
+    this.persistenceStatus = "VALID_PERSISTED";
+    this.persistenceError = null;
     this.scannerStatus = "STOPPED";
     this.persistState();
   }
@@ -2085,6 +2642,11 @@ export class AutomatedBreakoutPaperTradingEngine {
       averagingHistory,
       canAverage,
       averagingBlockReason,
+      breakoutTriggerPrice: meta.breakoutTriggerPrice ?? null,
+      consolidationLow: meta.consolidationLow ?? null,
+      consolidationHigh: meta.consolidationHigh ?? null,
+      breakoutTimestampIso: meta.breakoutTimestampIso ?? null,
+      entryPriceSource: meta.entryPriceSource ?? null,
     };
   }
 
@@ -2092,6 +2654,15 @@ export class AutomatedBreakoutPaperTradingEngine {
     return this.paperEngine
       .getOpenPositions()
       .map((p) => this.enrichOpenPosition(p));
+  }
+
+  public reportMarketDataInterruption(params: {
+    issueType: "MARKET_DATA_DISCONNECT" | "API_TIMEOUT" | "RATE_LIMIT";
+    symbol?: string;
+    detail: string;
+    nowIso?: string;
+  }): void {
+    this.paperEngine.handleMarketDataInterruption(params);
   }
 
   /**
@@ -2445,6 +3016,11 @@ export class AutomatedBreakoutPaperTradingEngine {
       generatedAtIso: nowIso,
       autoPaperTradingEnabled:
         this.autoPaperTradingEnabled && !riskSnap.killSwitch.isActive,
+      persistenceStatus: this.persistenceStatus,
+      persistenceError: this.persistenceError,
+      persistenceHealthy:
+        this.persistenceStatus === "VALID_PERSISTED" ||
+        this.persistenceStatus === "EXPLICIT_OVERRIDE",
       entriesPaused:
         this.entriesPaused || riskSnap.killSwitch.entriesStoppedManually,
       scannerStatus: riskSnap.killSwitch.isActive

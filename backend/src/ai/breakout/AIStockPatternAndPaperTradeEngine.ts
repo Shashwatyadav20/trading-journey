@@ -35,6 +35,12 @@ import {
   centralizedRiskManagementEngine as defaultRiskEngine,
 } from "../../risk/CentralizedRiskManagementEngine";
 import {
+  evaluateFiveMinuteStrongBreakout,
+  type FiveMinuteBreakoutEvaluationResult,
+  type FiveMinuteBreakoutMonitoringStatus,
+  type FiveMinuteOhlcvCandle,
+} from "./FiveMinuteBreakoutConfirmation";
+import {
   PHASE20_AUTO_PAPER_TRADE_DEFAULT,
   PHASE20_BROKER_EXECUTION,
   PHASE20_FAIL_CLOSED_ON_RISK_FAILURE,
@@ -67,6 +73,7 @@ import {
 import {
   AIUniverseProductionService,
   aiUniverseProductionService,
+  fetchYahoo5mCandlesForSymbol,
   type PersistedUniverseStockRow,
 } from "./AIUniverseProductionService";
 
@@ -1683,6 +1690,20 @@ export class AIStockPatternAndPaperTradeEngine {
     const sbResult = await svc.loadFromSupabase(refMs);
     if (sbResult.rows.length > 0) {
       this.evaluatePersistedUniverseRows(sbResult.rows, sbResult.metadata);
+      const hasStaleRows = sbResult.rows.some(
+        (r) => r.dataFreshness !== "FRESH"
+      );
+      if (
+        options?.forceReload &&
+        hasStaleRows &&
+        options?.allowLiveBatchFallback !== false
+      ) {
+        await this.refreshProductionUniverseBatchAsync({
+          batchSize: 15,
+          nowMs: refMs,
+          productionService: svc,
+        });
+      }
       return this.buildCurrentUniverseTelemetry();
     }
 
@@ -1774,6 +1795,7 @@ export class AIStockPatternAndPaperTradeEngine {
     batchSize?: number;
     nowMs?: number;
     productionService?: AIUniverseProductionService;
+    prioritizedSymbols?: string[];
   }): Promise<{
     executed: boolean;
     skippedReason?: "LOCKED";
@@ -1786,6 +1808,7 @@ export class AIStockPatternAndPaperTradeEngine {
       existingRowsBySymbol: this.persistedRowsBySymbol,
       batchSize: options?.batchSize ?? 25,
       nowMs: options?.nowMs,
+      prioritizedSymbols: options?.prioritizedSymbols,
     });
     if (res.executed && res.updatedRows.length > 0) {
       this.evaluatePersistedUniverseRows(res.updatedRows, res.telemetry);
@@ -1800,6 +1823,24 @@ export class AIStockPatternAndPaperTradeEngine {
       failedSymbols: res.failedSymbols,
       telemetry: this.buildCurrentUniverseTelemetry(),
     };
+  }
+
+  public async refreshSymbolsAsync(
+    symbols: string[],
+    options?: {
+      nowMs?: number;
+      productionService?: AIUniverseProductionService;
+    }
+  ) {
+    const cleaned = Array.from(
+      new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))
+    );
+    return this.refreshProductionUniverseBatchAsync({
+      batchSize: Math.max(1, cleaned.length),
+      nowMs: options?.nowMs,
+      productionService: options?.productionService,
+      prioritizedSymbols: cleaned,
+    });
   }
 
   private buildCurrentUniverseTelemetry(): Phase23UniverseTelemetry {
@@ -2281,8 +2322,6 @@ export class AIStockPatternAndPaperTradeEngine {
           nowIso: referenceNowIso,
         });
       } else {
-        this.autoPaperEngine.startAutoPaperTrading(referenceNowIso);
-
         const execResult =
           this.autoPaperEngine.processBreakoutSignalAutomatically(
             {
@@ -2299,6 +2338,7 @@ export class AIStockPatternAndPaperTradeEngine {
                 breakoutConfirmation.confirmationPrice ?? currentPrice ?? 0,
               executionPrice:
                 breakoutConfirmation.calculatedEntryPrice ?? currentPrice ?? 0,
+              entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
               confirmationTimestampIso: confTs,
               candleCompleted:
                 breakoutConfirmation.breakoutCandle?.isComplete ?? true,
@@ -2763,6 +2803,245 @@ export class AIStockPatternAndPaperTradeEngine {
     };
   }
 
+  public resolvePhase262MonitoringStatus(params: {
+    record: Phase20EvaluatedStockPatternRecord;
+    paperRejectionReason?: string | null;
+  }):
+    | "DATA_STALE"
+    | "DATA_FRESH"
+    | "BREAKOUT_CONFIRMED"
+    | "AUTO_PAPER_TRADE_OFF"
+    | "RISK_REJECTED"
+    | "OVEREXTENDED_ENTRY"
+    | "PAPER_TRADE_CREATED" {
+    const r = params.record;
+    if (r.dataFreshness !== "FRESH") return "DATA_STALE";
+    if (r.activePaperTradeId) return "PAPER_TRADE_CREATED";
+    const rej = (params.paperRejectionReason ?? "").toUpperCase();
+    if (rej.includes("OVEREXTENDED")) return "OVEREXTENDED_ENTRY";
+    if (rej.includes("AUTO_PAPER_TRADE_OFF")) return "AUTO_PAPER_TRADE_OFF";
+    if (rej.length > 0 && r.breakoutConfirmation.qualified) return "RISK_REJECTED";
+    if (r.breakoutConfirmation.qualified) return "BREAKOUT_CONFIRMED";
+    return "DATA_FRESH";
+  }
+
+  /**
+   * Additional Requirement — 5-Minute Strong Breakout Confirmation
+   * Confirms an existing scanner breakout level on a completed 5m candle before paper entry.
+   */
+  public evaluateFiveMinuteBreakoutAndTriggerPaperTrade(params: {
+    symbol: string;
+    companyName?: string;
+    exchange?: "NSE" | "BSE";
+    sector?: string | null;
+    breakoutLevel: number;
+    consolidationLow: number;
+    consolidationHigh: number;
+    stopLossPrice: number;
+    targetPrice: number;
+    candles5m: FiveMinuteOhlcvCandle[];
+    dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+    validatedExecutionPrice?: number | null;
+    maxOverextensionPct?: number;
+    referenceNowIso?: string;
+  }): {
+    evaluation: FiveMinuteBreakoutEvaluationResult;
+    monitoringStatus: FiveMinuteBreakoutMonitoringStatus;
+    paperTradeTriggered: boolean;
+    paperTradeId: string | null;
+    paperRejectionReason: string | null;
+    signalId: string | null;
+  } {
+    this.assertSafetyInvariants();
+    const symbol = (params.symbol || "").trim().toUpperCase();
+    const nowIso = params.referenceNowIso ?? new Date().toISOString();
+    const existingOpen = this.paperOpsEngine
+      .getOpenPositions()
+      .some((p) => p.symbol.toUpperCase() === symbol);
+
+    const effectiveAutoPaperEnabled =
+      this.autoPaperTradeEnabled &&
+      this.autoPaperEngine.getSnapshot().autoPaperTradingEnabled;
+    const riskSnap = this.riskEngine.getSnapshot();
+
+    const preCheck = evaluateFiveMinuteStrongBreakout({
+      symbol,
+      breakoutLevel: params.breakoutLevel,
+      candles5m: params.candles5m,
+      dataFreshness: params.dataFreshness,
+      executionPrice: params.validatedExecutionPrice,
+      stopLossPrice: params.stopLossPrice,
+      maxOverextensionPct: params.maxOverextensionPct,
+      autoPaperTradeEnabled: riskSnap.killSwitch.isActive
+        ? true
+        : effectiveAutoPaperEnabled,
+      duplicateBreakout: existingOpen,
+      riskRejectedReason: riskSnap.killSwitch.isActive
+        ? "KILL_SWITCH_ACTIVE: Kill Switch active."
+        : this.entriesPaused
+        ? "NEW_ENTRIES_PAUSED: Operator paused new paper entries."
+        : null,
+    });
+
+    if (
+      !preCheck.confirmed5m ||
+      preCheck.monitoringStatus !== "BREAKOUT_CONFIRMED_5M" ||
+      !preCheck.confirmationCandle
+    ) {
+      return {
+        evaluation: preCheck,
+        monitoringStatus: preCheck.monitoringStatus,
+        paperTradeTriggered: false,
+        paperTradeId: null,
+        paperRejectionReason: preCheck.rejectionReason,
+        signalId: null,
+      };
+    }
+
+    const confTs = preCheck.confirmationCandle.timestampIso;
+    const signalId = `SIG-5M-${symbol}-${confTs.replace(/[^0-9A-Za-z]/g, "").slice(0, 14)}`;
+    if (this.processedBreakoutSignals.has(signalId)) {
+      const dupEval = evaluateFiveMinuteStrongBreakout({
+        symbol,
+        breakoutLevel: params.breakoutLevel,
+        candles5m: params.candles5m,
+        dataFreshness: params.dataFreshness,
+        executionPrice: params.validatedExecutionPrice,
+        duplicateBreakout: true,
+      });
+      return {
+        evaluation: dupEval,
+        monitoringStatus: dupEval.monitoringStatus,
+        paperTradeTriggered: false,
+        paperTradeId: null,
+        paperRejectionReason: dupEval.rejectionReason,
+        signalId,
+      };
+    }
+
+    const execPrice = preCheck.executionPrice ?? preCheck.confirmationCandle.close;
+    const execResult = this.autoPaperEngine.processBreakoutSignalAutomatically(
+      {
+        signalId,
+        symbol,
+        companyName: params.companyName ?? symbol,
+        exchange: params.exchange ?? "NSE",
+        sector: params.sector ?? "NSE_EQ",
+        strategyName: "Strategy 03 5M Strong Breakout",
+        side: "LONG",
+        breakoutTriggerPrice: params.breakoutLevel,
+        currentMarketPrice: execPrice,
+        executionPrice: execPrice,
+        entryPriceSource: "COMPLETED_5M_STRONG_BREAKOUT_CLOSE",
+        confirmationTimestampIso: confTs,
+        candleCompleted: true,
+        volumeConfirmed: true,
+        volumeRatio: preCheck.volumeRatio ?? 1.5,
+        consolidationTier: "TIGHT",
+        consolidationRangePct:
+          params.consolidationLow > 0
+            ? round2(
+                ((params.consolidationHigh - params.consolidationLow) /
+                  params.consolidationLow) *
+                  100
+              )
+            : 3.0,
+        consolidationLow: params.consolidationLow,
+        consolidationHigh: params.consolidationHigh,
+        supportZoneLow: params.stopLossPrice,
+        structuralStopLoss: params.stopLossPrice,
+        strategyTargetPrice: params.targetPrice,
+        dataFreshness: "FRESH",
+        dataAgeSeconds: 5,
+      },
+      nowIso
+    );
+
+    if (execResult.executed && execResult.openPosition) {
+      this.processedBreakoutSignals.add(signalId);
+      return {
+        evaluation: {
+          ...preCheck,
+          monitoringStatus: "PAPER_TRADE_CREATED",
+        },
+        monitoringStatus: "PAPER_TRADE_CREATED",
+        paperTradeTriggered: true,
+        paperTradeId: execResult.openPosition.tradeId,
+        paperRejectionReason: null,
+        signalId,
+      };
+    }
+
+    const rejReason = execResult.rejectionReason ?? "RISK_REJECTED";
+    return {
+      evaluation: {
+        ...preCheck,
+        monitoringStatus: "RISK_REJECTED",
+        rejectionReason: rejReason,
+      },
+      monitoringStatus: "RISK_REJECTED",
+      paperTradeTriggered: false,
+      paperTradeId: null,
+      paperRejectionReason: rejReason,
+      signalId,
+    };
+  }
+
+  public async evaluateLiveFiveMinuteBreakoutAsync(params: {
+    symbol: string;
+    companyName?: string;
+    exchange?: "NSE" | "BSE";
+    sector?: string | null;
+    breakoutLevel: number;
+    consolidationLow: number;
+    consolidationHigh: number;
+    stopLossPrice: number;
+    targetPrice: number;
+    maxOverextensionPct?: number;
+    referenceNowIso?: string;
+    fetch5mCandlesImpl?: typeof fetchYahoo5mCandlesForSymbol;
+  }) {
+    const fetcher = params.fetch5mCandlesImpl ?? fetchYahoo5mCandlesForSymbol;
+    try {
+      const live5m = await fetcher(params.symbol);
+      return this.evaluateFiveMinuteBreakoutAndTriggerPaperTrade({
+        symbol: params.symbol,
+        companyName: params.companyName,
+        exchange: params.exchange,
+        sector: params.sector,
+        breakoutLevel: params.breakoutLevel,
+        consolidationLow: params.consolidationLow,
+        consolidationHigh: params.consolidationHigh,
+        stopLossPrice: params.stopLossPrice,
+        targetPrice: params.targetPrice,
+        candles5m: live5m.candles5m,
+        dataFreshness: live5m.dataFreshness,
+        validatedExecutionPrice: live5m.currentPrice,
+        maxOverextensionPct: params.maxOverextensionPct,
+        referenceNowIso: params.referenceNowIso,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "5m market data provider unavailable";
+      return this.evaluateFiveMinuteBreakoutAndTriggerPaperTrade({
+        symbol: params.symbol,
+        companyName: params.companyName,
+        exchange: params.exchange,
+        sector: params.sector,
+        breakoutLevel: params.breakoutLevel,
+        consolidationLow: params.consolidationLow,
+        consolidationHigh: params.consolidationHigh,
+        stopLossPrice: params.stopLossPrice,
+        targetPrice: params.targetPrice,
+        candles5m: [],
+        dataFreshness: "DATA_INVALID",
+        validatedExecutionPrice: null,
+        maxOverextensionPct: params.maxOverextensionPct,
+        referenceNowIso: params.referenceNowIso,
+      });
+    }
+  }
+
   /**
    * PHASE 21 SECTION 6 & 7 — AUTOMATIC POSITION MONITORING & P&L UPDATE
    * Monitors price updates for open paper positions, enforces conservative SL-first handling
@@ -2960,6 +3239,9 @@ export class AIStockPatternAndPaperTradeEngine {
     nowIso = new Date().toISOString()
   ): Phase20AutomationControlState {
     const riskSnap = this.riskEngine.getSnapshot();
+    const autoSnap = this.autoPaperEngine.getSnapshot(nowIso);
+    this.autoPaperTradeEnabled =
+      this.autoPaperTradeEnabled && autoSnap.autoPaperTradingEnabled;
     return {
       patternDetectionEnabled: this.patternDetectionEnabled,
       breakoutMonitoringEnabled: this.breakoutMonitoringEnabled,

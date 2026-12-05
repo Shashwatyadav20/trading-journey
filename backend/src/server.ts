@@ -119,6 +119,18 @@ closeListeners.forEach(signal => {
       aiUniverseProductionService.stopBackgroundRefreshScheduler();
     } catch {}
     try {
+      const { livePaperMarketFeedService } = await import(
+        "./paper/LivePaperMarketFeedService"
+      );
+      livePaperMarketFeedService.stopBackgroundMonitor();
+    } catch {}
+    try {
+      const { fiveMinuteObservationScheduler } = await import(
+        "./ai/breakout/FiveMinuteObservationScheduler"
+      );
+      fiveMinuteObservationScheduler.stop();
+    } catch {}
+    try {
       await server.close();
       server.log.info('HTTP server closed');
       process.exit(0);
@@ -230,11 +242,34 @@ const start = async () => {
             updatedTelemetry
           );
         },
-        intervalMs: 120_000,
-        batchSize: 25,
+        intervalMs: 45_000,
+        batchSize: 40,
       });
     } catch (aiUnivErr) {
       server.log.warn(`[AIUniverse] Failed to bootstrap production universe: ${aiUnivErr}`);
+    }
+
+    // ─── Step 2h: Start Live Open-Position Paper Trading Monitor ─────────────
+    try {
+      const { livePaperMarketFeedService } = await import(
+        "./paper/LivePaperMarketFeedService"
+      );
+      livePaperMarketFeedService.startBackgroundMonitor(15_000);
+    } catch (paperFeedErr) {
+      server.log.warn(`[PaperLiveFeed] Failed to start monitor: ${paperFeedErr}`);
+    }
+
+    // ─── Step 2i: Start 5-Minute Observation-Only Breakout Scheduler ─────────
+    try {
+      const { fiveMinuteObservationScheduler } = await import(
+        "./ai/breakout/FiveMinuteObservationScheduler"
+      );
+      fiveMinuteObservationScheduler.start();
+      server.log.info(
+        "[5mObservationScheduler] Started in STRICT OBSERVATION-ONLY mode (paper trade execution disabled)."
+      );
+    } catch (obsErr) {
+      server.log.warn(`[5mObservationScheduler] Failed to start: ${obsErr}`);
     }
 
     // ─── Step 3: Start HTTP server ────────────────────────────────────────────
