@@ -389,7 +389,7 @@ export class PaperTradingOperationsEngine {
       input.signalTimestampIso ??
       (this.lastMarketUpdateIso
         ? this.lastMarketUpdateIso
-        : `${this.currentDateStr}T12:00:00.000Z`);
+        : new Date().toISOString());
     this.checkDateRollover(nowIso);
 
     if (!this.engineRunning) {
