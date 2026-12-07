@@ -266,7 +266,7 @@ export interface Phase15StorageAdapter {
     allocatedCapitalInr: number;
     riskAtStopInr: number;
     dataFreshness: string;
-    maxSimultaneousPositions?: number;
+    maxSimultaneousPositions?: number | null;
     openedAtIso?: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; reason?: string; tradeId?: string; version?: number }>;
@@ -738,42 +738,71 @@ export class AutomatedBreakoutPaperTradingEngine {
     entryPrice: number;
     stopLossPrice: number;
     strategyTargetPrice?: number | null;
+    preferredRiskRewardRatio?: 2 | 3;
   }): {
     targetPrice: number;
     source: Phase15TargetSource;
     riskPerShare: number;
     rewardPerShare: number;
     riskRewardRatio: number;
+    adequateRiskReward: boolean;
+    rejectionReason: string | null;
   } {
     const { side, entryPrice, stopLossPrice, strategyTargetPrice } = params;
     const riskPerShare = round2(Math.abs(entryPrice - stopLossPrice));
 
-    if (
-      strategyTargetPrice !== null &&
-      strategyTargetPrice !== undefined &&
-      Number.isFinite(strategyTargetPrice) &&
-      strategyTargetPrice > 0
-    ) {
+    if (strategyTargetPrice !== null && strategyTargetPrice !== undefined) {
+      if (!Number.isFinite(strategyTargetPrice) || strategyTargetPrice <= 0) {
+        return {
+          targetPrice: 0,
+          source: "STRATEGY_DEFINED_TARGET",
+          riskPerShare,
+          rewardPerShare: 0,
+          riskRewardRatio: 0,
+          adequateRiskReward: false,
+          rejectionReason:
+            "INVALID_EXPLICIT_TARGET: Explicit strategyTargetPrice must be a finite positive number.",
+        };
+      }
+
       const validDirection =
         side === "LONG"
           ? strategyTargetPrice > entryPrice
           : strategyTargetPrice < entryPrice;
-      if (validDirection) {
-        const target = round2(strategyTargetPrice);
-        const rewardPerShare = round2(Math.abs(target - entryPrice));
+      if (!validDirection) {
         return {
-          targetPrice: target,
+          targetPrice: round2(strategyTargetPrice),
           source: "STRATEGY_DEFINED_TARGET",
           riskPerShare,
-          rewardPerShare,
-          riskRewardRatio:
-            riskPerShare > 0 ? round2(rewardPerShare / riskPerShare) : 2.0,
+          rewardPerShare: 0,
+          riskRewardRatio: 0,
+          adequateRiskReward: false,
+          rejectionReason:
+            side === "LONG"
+              ? `INVALID_TARGET_DIRECTION: LONG target ₹${round2(strategyTargetPrice)} must be strictly above entry ₹${entryPrice}.`
+              : `INVALID_TARGET_DIRECTION: SHORT target ₹${round2(strategyTargetPrice)} must be strictly below entry ₹${entryPrice}.`,
         };
       }
+
+      const target = round2(strategyTargetPrice);
+      const rewardPerShare = round2(Math.abs(target - entryPrice));
+      const rr = riskPerShare > 0 ? round2(rewardPerShare / riskPerShare) : 0;
+      const adequate = rr >= 1.5;
+      return {
+        targetPrice: target,
+        source: "STRATEGY_DEFINED_TARGET",
+        riskPerShare,
+        rewardPerShare,
+        riskRewardRatio: rr,
+        adequateRiskReward: adequate,
+        rejectionReason: adequate
+          ? null
+          : `INADEQUATE_RISK_REWARD: Technical target yields 1:${rr} (< 1:1.5 minimum).`,
+      };
     }
 
-    // Fallback Hierarchy #2: 1:2 Risk/Reward Target
-    const rewardPerShare = round2(riskPerShare * 2);
+    const rrMult = params.preferredRiskRewardRatio === 3 ? 3 : 2;
+    const rewardPerShare = round2(riskPerShare * rrMult);
     const targetPrice =
       side === "LONG"
         ? round2(entryPrice + rewardPerShare)
@@ -784,7 +813,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       source: "DEFAULT_1_TO_2_RISK_REWARD",
       riskPerShare,
       rewardPerShare,
-      riskRewardRatio: 2.0,
+      riskRewardRatio: rrMult,
+      adequateRiskReward: riskPerShare > 0,
+      rejectionReason: riskPerShare > 0 ? null : "ZERO_RISK_PER_SHARE",
     };
   }
 
@@ -828,7 +859,10 @@ export class AutomatedBreakoutPaperTradingEngine {
     const settings = this.riskEngine.getSettings();
     const cap = this.riskEngine.getCapitalProtectionSnapshot();
 
-    if (cap.openPositionsCount >= settings.maxSimultaneousPositions) {
+    if (
+      settings.maxSimultaneousPositions !== null &&
+      cap.openPositionsCount >= settings.maxSimultaneousPositions
+    ) {
       return { quantity: 0, limitingFactor: "MAX_SIMULTANEOUS_POSITIONS_REACHED" };
     }
 
@@ -839,13 +873,33 @@ export class AutomatedBreakoutPaperTradingEngine {
     );
     const qtyByPerTradeRisk = Math.floor(maxPerTradeRiskInr / riskPerShare);
 
-    // 2. Remaining total open risk cap (default ₹5,000)
-    const maxTotalOpenRiskInr = Math.min(
-      settings.maxTotalOpenPositionRiskInr,
-      (cap.startingPaperCapitalInr * settings.maxTotalOpenPositionRiskPct) / 100
-    );
-    const remainingOpenRiskInr = Math.max(0, maxTotalOpenRiskInr - cap.riskAtStopInr);
-    const qtyByTotalOpenRisk = Math.floor(remainingOpenRiskInr / riskPerShare);
+    // 2. Remaining daily loss budget (₹5,000 daily max loss remains strictly enforced)
+    //    Account for estimated slippage & NSE equity transaction charges (~0.12% round-trip)
+    const estimatedCostPerShare = entryPrice * 0.0012;
+    const plannedLossPerShare = riskPerShare + estimatedCostPerShare;
+    const qtyByDailyLossBudget =
+      plannedLossPerShare > 0
+        ? Math.floor(Math.max(0, cap.dailyLossRemainingInr) / plannedLossPerShare)
+        : 0;
+
+    // 3. Remaining total open risk cap (only if explicitly configured; null = removed)
+    const hasTotalOpenRiskCap =
+      settings.maxTotalOpenPositionRiskInr !== null ||
+      settings.maxTotalOpenPositionRiskPct !== null;
+    const maxTotalOpenRiskInr = hasTotalOpenRiskCap
+      ? Math.min(
+          settings.maxTotalOpenPositionRiskInr ?? Number.MAX_SAFE_INTEGER,
+          settings.maxTotalOpenPositionRiskPct !== null
+            ? (cap.startingPaperCapitalInr * settings.maxTotalOpenPositionRiskPct) / 100
+            : Number.MAX_SAFE_INTEGER
+        )
+      : Number.MAX_SAFE_INTEGER;
+    const remainingOpenRiskInr = hasTotalOpenRiskCap
+      ? Math.max(0, maxTotalOpenRiskInr - cap.riskAtStopInr)
+      : Number.MAX_SAFE_INTEGER;
+    const qtyByTotalOpenRisk = hasTotalOpenRiskCap
+      ? Math.floor(remainingOpenRiskInr / riskPerShare)
+      : Number.MAX_SAFE_INTEGER;
 
     // 3. Remaining single-symbol exposure cap (Initial entry strictly capped at ₹1,00,000 per stock)
     const maxSymbolExpInr = Math.min(
@@ -891,7 +945,10 @@ export class AutomatedBreakoutPaperTradingEngine {
 
     const candidates: Array<{ qty: number; label: string }> = [
       { qty: qtyByPerTradeRisk, label: "PER_TRADE_RISK_CAP" },
-      { qty: qtyByTotalOpenRisk, label: "TOTAL_OPEN_RISK_CAP" },
+      { qty: qtyByDailyLossBudget, label: "DAILY_LOSS_BUDGET_CAP" },
+      ...(hasTotalOpenRiskCap
+        ? [{ qty: qtyByTotalOpenRisk, label: "TOTAL_OPEN_RISK_CAP" }]
+        : []),
       { qty: qtyBySingleSymbol, label: "SINGLE_SYMBOL_EXPOSURE_CAP" },
       { qty: qtyBySector, label: "SECTOR_EXPOSURE_CAP" },
       { qty: qtyByPortfolioExp, label: "PORTFOLIO_EXPOSURE_CAP" },
@@ -919,10 +976,6 @@ export class AutomatedBreakoutPaperTradingEngine {
       AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]
     >
   > {
-    if (typeof this.storage.createPaperTradeAtomic !== "function") {
-      return this.processBreakoutSignalAutomatically(candidate, nowIso);
-    }
-
     const referenceNowIso = nowIso ?? new Date().toISOString();
     const symbol = candidate.symbol.trim().toUpperCase();
     const signalId = candidate.signalId;
@@ -932,6 +985,34 @@ export class AutomatedBreakoutPaperTradingEngine {
     const side = candidate.side ?? "LONG";
     const execPrice =
       candidate.currentMarketPrice ?? candidate.breakoutTriggerPrice;
+
+    if (typeof this.storage.createPaperTradeAtomic !== "function") {
+      return {
+        executed: false,
+        stage: "SIGNAL_REJECTED",
+        rejectionReason:
+          "ATOMIC_STORAGE_UNAVAILABLE: createPaperTradeAtomic is required for fail-closed paper execution.",
+        signalRecord: {
+          signalId,
+          symbol,
+          companyName,
+          strategyName,
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          confirmationPrice: execPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+          calculatedStopLoss: null,
+          stopLossSource: null,
+          calculatedTarget: null,
+          targetSource: null,
+          calculatedQuantity: 0,
+          currentStage: "SIGNAL_REJECTED",
+          statusReason: "ATOMIC_STORAGE_UNAVAILABLE",
+          tradeId: null,
+          updatedAtIso: referenceNowIso,
+        },
+        openPosition: null,
+      };
+    }
 
     if (
       this.persistenceStatus === "READ_FAILED" ||
@@ -972,7 +1053,8 @@ export class AutomatedBreakoutPaperTradingEngine {
     if (
       !Number.isFinite(execPrice) ||
       execPrice <= 0 ||
-      execPrice < candidate.breakoutTriggerPrice
+      (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
+      (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
     ) {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
     }
@@ -994,6 +1076,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       stopLossPrice: slCalc.stopLossPrice,
       strategyTargetPrice: candidate.strategyTargetPrice,
     });
+    if (tpCalc.adequateRiskReward !== true) {
+      return this.processBreakoutSignalAutomatically(candidate, nowIso);
+    }
 
     const sizing = this.calculateAutomaticPositionQuantity({
       symbol,
@@ -1034,38 +1119,50 @@ export class AutomatedBreakoutPaperTradingEngine {
       .slice(0, 8)
       .toUpperCase()}`;
 
-    // Authoritative atomic DB creation BEFORE local materialization
-    const rpcRes = await this.storage.createPaperTradeAtomic({
-      tradeId,
-      signalId,
-      symbol,
-      companyName,
-      sector,
-      strategy: strategyName,
-      side,
-      entryPrice: execPrice,
-      stopLossPrice: slCalc.stopLossPrice,
-      targetPrice: tpCalc.targetPrice,
-      quantity: sizing.quantity,
-      allocatedCapitalInr: round2(execPrice * sizing.quantity),
-      riskAtStopInr: round2(
-        Math.abs(execPrice - slCalc.stopLossPrice) * sizing.quantity
-      ),
-      dataFreshness: candidate.dataFreshness,
-      maxSimultaneousPositions: 3,
-      openedAtIso: referenceNowIso,
-      metadata: {
-        stopLossSource: slCalc.source,
-        targetSource: tpCalc.source,
-      },
-    });
+    // Authoritative atomic DB creation BEFORE local materialization (fail-closed on timeout/error/invalid response)
+    let rpcRes: { ok: boolean; reason?: string; tradeId?: string; version?: number } | null =
+      null;
+    try {
+      rpcRes = await this.storage.createPaperTradeAtomic({
+        tradeId,
+        signalId,
+        symbol,
+        companyName,
+        sector,
+        strategy: strategyName,
+        side,
+        entryPrice: execPrice,
+        stopLossPrice: slCalc.stopLossPrice,
+        targetPrice: tpCalc.targetPrice,
+        quantity: sizing.quantity,
+        allocatedCapitalInr: round2(execPrice * sizing.quantity),
+        riskAtStopInr: round2(
+          Math.abs(execPrice - slCalc.stopLossPrice) * sizing.quantity
+        ),
+        dataFreshness: candidate.dataFreshness,
+        maxSimultaneousPositions:
+          this.riskEngine.getSettings().maxSimultaneousPositions ?? null,
+        openedAtIso: referenceNowIso,
+        metadata: {
+          stopLossSource: slCalc.source,
+          targetSource: tpCalc.source,
+        },
+      });
+    } catch (rpcErr) {
+      rpcRes = {
+        ok: false,
+        reason: `ATOMIC_RPC_ERROR: ${
+          rpcErr instanceof Error ? rpcErr.message : String(rpcErr)
+        }`,
+      };
+    }
 
-    if (!rpcRes.ok) {
-      // Handle database rejection without creating any local phantom trade
+    if (!rpcRes || typeof rpcRes !== "object" || rpcRes.ok !== true) {
+      // Handle database rejection/timeout without creating any local phantom trade
       return {
         executed: false,
         stage: "RISK_REJECTED",
-        rejectionReason: rpcRes.reason ?? "ATOMIC_RPC_REJECTED",
+        rejectionReason: rpcRes?.reason ?? "ATOMIC_RPC_REJECTED",
         signalRecord: {
           signalId,
           symbol,
@@ -1403,6 +1500,31 @@ export class AutomatedBreakoutPaperTradingEngine {
         stopLossPrice: slCalc.stopLossPrice,
         strategyTargetPrice: candidate.strategyTargetPrice,
       });
+      if (tpCalc.adequateRiskReward !== true) {
+        const rrReason =
+          tpCalc.rejectionReason ??
+          `INADEQUATE_RISK_REWARD: Calculated R:R 1:${tpCalc.riskRewardRatio} is below minimum 1:1.5.`;
+        this.recordLifecycleEvent({
+          signalId,
+          tradeId: null,
+          symbol,
+          stage: "SIGNAL_REJECTED",
+          detail: `${rrReason} (Entry ₹${execPrice}, SL ₹${slCalc.stopLossPrice}, Target ₹${tpCalc.targetPrice}, R:R 1:${tpCalc.riskRewardRatio})`,
+          metadata: {
+            entryPrice: execPrice,
+            stopLossPrice: slCalc.stopLossPrice,
+            targetPrice: tpCalc.targetPrice,
+            riskRewardRatio: tpCalc.riskRewardRatio,
+          },
+          nowIso: referenceNowIso,
+        });
+        return failSignal(
+          "SIGNAL_REJECTED",
+          rrReason,
+          slCalc.stopLossPrice,
+          slCalc.source
+        );
+      }
 
       // Stage 2: SIGNAL_VALIDATED
       this.recordLifecycleEvent({
@@ -2349,25 +2471,32 @@ export class AutomatedBreakoutPaperTradingEngine {
       };
     }
 
-    const maxAllowedTotalOpenRiskInr = Math.min(
-      settings.maxTotalOpenPositionRiskInr,
-      round2(
-        (capBefore.startingPaperCapitalInr *
-          settings.maxTotalOpenPositionRiskPct) /
-          100
-      )
-    );
-    const portfolioRiskAtStopAfterInr = round2(
-      capBefore.riskAtStopInr - pos.riskExposureInr + newPositionRiskAtStopInr
-    );
-    if (portfolioRiskAtStopAfterInr > maxAllowedTotalOpenRiskInr) {
-      return {
-        averaged: false,
-        rejectionCode: "TOTAL_OPEN_RISK_EXCEEDED",
-        rejectionReason: `Resulting portfolio open risk-at-stop (₹${portfolioRiskAtStopAfterInr}) exceeds total open risk limit (₹${maxAllowedTotalOpenRiskInr}).`,
-        transaction: null,
-        openPosition: this.enrichOpenPosition(pos),
-      };
+    if (
+      settings.maxTotalOpenPositionRiskInr !== null ||
+      settings.maxTotalOpenPositionRiskPct !== null
+    ) {
+      const maxAllowedTotalOpenRiskInr = Math.min(
+        settings.maxTotalOpenPositionRiskInr ?? Number.MAX_SAFE_INTEGER,
+        settings.maxTotalOpenPositionRiskPct !== null
+          ? round2(
+              (capBefore.startingPaperCapitalInr *
+                settings.maxTotalOpenPositionRiskPct) /
+                100
+            )
+          : Number.MAX_SAFE_INTEGER
+      );
+      const portfolioRiskAtStopAfterInr = round2(
+        capBefore.riskAtStopInr - pos.riskExposureInr + newPositionRiskAtStopInr
+      );
+      if (portfolioRiskAtStopAfterInr > maxAllowedTotalOpenRiskInr) {
+        return {
+          averaged: false,
+          rejectionCode: "TOTAL_OPEN_RISK_EXCEEDED",
+          rejectionReason: `Resulting portfolio open risk-at-stop (₹${portfolioRiskAtStopAfterInr}) exceeds total open risk limit (₹${maxAllowedTotalOpenRiskInr}).`,
+          transaction: null,
+          openPosition: this.enrichOpenPosition(pos),
+        };
+      }
     }
 
     const maxAllowedPortfolioExpInr = Math.min(
@@ -2774,6 +2903,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     );
 
     const riskUtilizationPct =
+      settings.maxTotalOpenPositionRiskInr !== null &&
       settings.maxTotalOpenPositionRiskInr > 0
         ? round2((cap.riskAtStopInr / settings.maxTotalOpenPositionRiskInr) * 100)
         : 0;

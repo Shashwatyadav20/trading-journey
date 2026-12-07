@@ -139,11 +139,11 @@ export function createDefaultRiskSettings(
     maxConsecutiveLosses: PHASE14_HARD_MAX_CONSECUTIVE_LOSSES, // 2
     maxRiskPerTradeInr: round2(startingCapitalInr * 0.005), // ₹2,500 (0.5%)
     maxRiskPerTradePct: 1.0, // 1.0% max per trade
-    maxTotalOpenPositionRiskInr: 5_000, // ₹5,000 max total risk-at-stop
-    maxTotalOpenPositionRiskPct: 2.0, // 2.0%
+    maxTotalOpenPositionRiskInr: null, // Unlimited (aggregate ₹5,000 open-risk restriction removed)
+    maxTotalOpenPositionRiskPct: null,
     maxPortfolioExposureInr: round2(startingCapitalInr * 0.6), // ₹300,000 (60%)
     maxPortfolioExposurePct: 60.0,
-    maxSimultaneousPositions: 3,
+    maxSimultaneousPositions: null, // Unlimited simultaneous positions (old 3-position restriction removed)
     maxSectorExposureInr: round2(startingCapitalInr * 0.3), // ₹150,000 (30%)
     maxSectorExposurePct: 30.0,
     maxSingleSymbolExposureInr: round2(startingCapitalInr * 0.2), // ₹100,000 (20%)
@@ -365,11 +365,17 @@ export class CentralizedRiskManagementEngine {
 
     checkPositive(updates.maxRiskPerTradeInr, "maxRiskPerTradeInr", 5_000);
     checkPositive(updates.maxRiskPerTradePct, "maxRiskPerTradePct", 5.0);
-    checkPositive(updates.maxTotalOpenPositionRiskInr, "maxTotalOpenPositionRiskInr", 15_000);
-    checkPositive(updates.maxTotalOpenPositionRiskPct, "maxTotalOpenPositionRiskPct", 10.0);
+    if (updates.maxTotalOpenPositionRiskInr !== null) {
+      checkPositive(updates.maxTotalOpenPositionRiskInr, "maxTotalOpenPositionRiskInr", 15_000);
+    }
+    if (updates.maxTotalOpenPositionRiskPct !== null) {
+      checkPositive(updates.maxTotalOpenPositionRiskPct, "maxTotalOpenPositionRiskPct", 10.0);
+    }
     checkPositive(updates.maxPortfolioExposureInr, "maxPortfolioExposureInr", cap);
     checkPositive(updates.maxPortfolioExposurePct, "maxPortfolioExposurePct", 100.0);
-    checkPositive(updates.maxSimultaneousPositions, "maxSimultaneousPositions", 10);
+    if (updates.maxSimultaneousPositions !== null) {
+      checkPositive(updates.maxSimultaneousPositions, "maxSimultaneousPositions", 100);
+    }
     checkPositive(updates.maxSectorExposureInr, "maxSectorExposureInr", cap);
     checkPositive(updates.maxSectorExposurePct, "maxSectorExposurePct", 100.0);
     checkPositive(updates.maxSingleSymbolExposureInr, "maxSingleSymbolExposureInr", cap);
@@ -386,10 +392,20 @@ export class CentralizedRiskManagementEngine {
         ? { maxRiskPerTradePct: round2(updates.maxRiskPerTradePct) }
         : {}),
       ...(updates.maxTotalOpenPositionRiskInr !== undefined
-        ? { maxTotalOpenPositionRiskInr: round2(updates.maxTotalOpenPositionRiskInr) }
+        ? {
+            maxTotalOpenPositionRiskInr:
+              updates.maxTotalOpenPositionRiskInr === null
+                ? null
+                : round2(updates.maxTotalOpenPositionRiskInr),
+          }
         : {}),
       ...(updates.maxTotalOpenPositionRiskPct !== undefined
-        ? { maxTotalOpenPositionRiskPct: round2(updates.maxTotalOpenPositionRiskPct) }
+        ? {
+            maxTotalOpenPositionRiskPct:
+              updates.maxTotalOpenPositionRiskPct === null
+                ? null
+                : round2(updates.maxTotalOpenPositionRiskPct),
+          }
         : {}),
       ...(updates.maxPortfolioExposureInr !== undefined
         ? { maxPortfolioExposureInr: round2(updates.maxPortfolioExposureInr) }
@@ -398,7 +414,12 @@ export class CentralizedRiskManagementEngine {
         ? { maxPortfolioExposurePct: round2(updates.maxPortfolioExposurePct) }
         : {}),
       ...(updates.maxSimultaneousPositions !== undefined
-        ? { maxSimultaneousPositions: Math.floor(updates.maxSimultaneousPositions) }
+        ? {
+            maxSimultaneousPositions:
+              updates.maxSimultaneousPositions === null
+                ? null
+                : Math.floor(updates.maxSimultaneousPositions),
+          }
         : {}),
       ...(updates.maxSectorExposureInr !== undefined
         ? { maxSectorExposureInr: round2(updates.maxSectorExposureInr) }
@@ -933,7 +954,10 @@ export class CentralizedRiskManagementEngine {
       }
     };
 
-    if (positions.length > this.settings.maxSimultaneousPositions) {
+    if (
+      this.settings.maxSimultaneousPositions !== null &&
+      positions.length > this.settings.maxSimultaneousPositions
+    ) {
       recordAnomaly({
         tradeId: null,
         symbol: "PORTFOLIO",
@@ -1297,6 +1321,13 @@ export class CentralizedRiskManagementEngine {
       };
     }
 
+    const openRiskLimitReached =
+      this.settings.maxTotalOpenPositionRiskInr !== null &&
+      cap.riskAtStopInr >= this.settings.maxTotalOpenPositionRiskInr;
+    const positionCountLimitReached =
+      this.settings.maxSimultaneousPositions !== null &&
+      cap.openPositionsCount >= this.settings.maxSimultaneousPositions;
+
     if (
       this.killSwitch.entriesStoppedManually ||
       dr.isDailyLossLocked ||
@@ -1304,13 +1335,13 @@ export class CentralizedRiskManagementEngine {
       dr.isTradeLocked ||
       cap.tradesCountToday >= this.settings.maxTradesPerDay ||
       cap.consecutiveLosses >= this.settings.maxConsecutiveLosses ||
-      cap.riskAtStopInr >= this.settings.maxTotalOpenPositionRiskInr ||
-      cap.openPositionsCount >= this.settings.maxSimultaneousPositions
+      openRiskLimitReached ||
+      positionCountLimitReached
     ) {
       const reason = this.killSwitch.entriesStoppedManually
         ? this.killSwitch.manualStopReason ?? "New entries stopped manually by operator."
         : dr.lockReason ??
-          (cap.riskAtStopInr >= this.settings.maxTotalOpenPositionRiskInr
+          (openRiskLimitReached
             ? `Total open-position risk-at-stop (₹${cap.riskAtStopInr}) reached limit (₹${this.settings.maxTotalOpenPositionRiskInr}).`
             : `Maximum simultaneous positions (${this.settings.maxSimultaneousPositions}) reached.`);
       return {
@@ -1320,10 +1351,11 @@ export class CentralizedRiskManagementEngine {
       };
     }
 
-    // Check warning thresholds (>= 70% of daily loss limit, >= 70% of open risk, or 1 consecutive loss)
+    // Check warning thresholds (>= 70% of daily loss limit, >= 70% of open risk if configured, or 1 consecutive loss)
     if (
       cap.dailyLossRemainingInr <= this.settings.dailyMaxLossInr * 0.3 ||
-      cap.riskAtStopInr >= this.settings.maxTotalOpenPositionRiskInr * 0.7 ||
+      (this.settings.maxTotalOpenPositionRiskInr !== null &&
+        cap.riskAtStopInr >= this.settings.maxTotalOpenPositionRiskInr * 0.7) ||
       cap.consecutiveLosses >= 1 ||
       watchdog.overallWatchdogHealth === "WARNING"
     ) {
@@ -1544,8 +1576,11 @@ export class CentralizedRiskManagementEngine {
       passedChecks.push("DUPLICATE_PROTECTION_PASSED");
     }
 
-    // 9. Position count limit
-    if (openPositions.length + 1 > this.settings.maxSimultaneousPositions) {
+    // 9. Position count limit (only if explicitly configured; null = unlimited)
+    if (
+      this.settings.maxSimultaneousPositions !== null &&
+      openPositions.length + 1 > this.settings.maxSimultaneousPositions
+    ) {
       addFailure(
         "MAX_SIMULTANEOUS_POSITIONS_EXCEEDED",
         `Opening ${symbol} would result in ${openPositions.length + 1} open positions (limit: ${this.settings.maxSimultaneousPositions}).`
@@ -1593,23 +1628,32 @@ export class CentralizedRiskManagementEngine {
       passedChecks.push("SINGLE_SYMBOL_EXPOSURE_PASSED");
     }
 
-    // 11. Maximum total open-position risk, portfolio exposure, and available capital
+    // 11. Maximum total open-position risk (only if explicitly configured; null = removed), portfolio exposure, and available capital
     const portfolioRiskAtStopAfterInr = round2(
       capBefore.riskAtStopInr + proposedTradeRiskAtStopInr
     );
-    const maxAllowedTotalOpenRiskInr = Math.min(
-      this.settings.maxTotalOpenPositionRiskInr,
-      round2(
-        (capBefore.startingPaperCapitalInr *
-          this.settings.maxTotalOpenPositionRiskPct) /
-          100
-      )
-    );
-    if (portfolioRiskAtStopAfterInr > maxAllowedTotalOpenRiskInr) {
-      addFailure(
-        "TOTAL_OPEN_RISK_EXCEEDED",
-        `Portfolio risk-at-stop after trade (₹${portfolioRiskAtStopAfterInr}) exceeds total open-position risk limit (₹${maxAllowedTotalOpenRiskInr}).`
+    if (
+      this.settings.maxTotalOpenPositionRiskInr !== null ||
+      this.settings.maxTotalOpenPositionRiskPct !== null
+    ) {
+      const maxAllowedTotalOpenRiskInr = Math.min(
+        this.settings.maxTotalOpenPositionRiskInr ?? Number.MAX_SAFE_INTEGER,
+        this.settings.maxTotalOpenPositionRiskPct !== null
+          ? round2(
+              (capBefore.startingPaperCapitalInr *
+                this.settings.maxTotalOpenPositionRiskPct) /
+                100
+            )
+          : Number.MAX_SAFE_INTEGER
       );
+      if (portfolioRiskAtStopAfterInr > maxAllowedTotalOpenRiskInr) {
+        addFailure(
+          "TOTAL_OPEN_RISK_EXCEEDED",
+          `Portfolio risk-at-stop after trade (₹${portfolioRiskAtStopAfterInr}) exceeds total open-position risk limit (₹${maxAllowedTotalOpenRiskInr}).`
+        );
+      } else {
+        passedChecks.push("TOTAL_OPEN_RISK_PASSED");
+      }
     } else {
       passedChecks.push("TOTAL_OPEN_RISK_PASSED");
     }

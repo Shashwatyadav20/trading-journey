@@ -26,6 +26,7 @@ import {
   AutomatedBreakoutPaperTradingEngine,
   automatedBreakoutPaperTradingEngine as defaultAutoPaperEngine,
 } from "../../paper/AutomatedBreakoutPaperTradingEngine";
+import type { Phase15BreakoutSignalCandidate } from "../../../../lib/paper/automatedBreakoutPaperTypes";
 import {
   PaperTradingOperationsEngine,
   paperTradingOperationsEngine as defaultPaperOpsEngine,
@@ -730,6 +731,531 @@ export function detectStrongBullishImpulse(params: {
   return bestCandidate;
 }
 
+export type Phase26230TechnicalSetupType =
+  | "BULLISH_BREAKOUT"
+  | "BEARISH_BREAKOUT"
+  | "BULLISH_RETEST"
+  | "BEARISH_RETEST";
+
+export interface Phase26230TechnicalSlTpResult {
+  valid: boolean;
+  side: "LONG" | "SHORT";
+  setupType: Phase26230TechnicalSetupType;
+  entryPrice: number;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  riskPerShare: number | null;
+  atr14: number;
+  atrBuffer: number;
+  riskRewardRatio: number | null;
+  rejectionReason: string | null;
+}
+
+/**
+ * Calculates technical Stop Loss and structural Target for bullish breakout,
+ * bearish breakout, bullish breakout-retest, and bearish breakout-retest setups.
+ * Strictly uses completed candles for ATR and never invents or tightens SL.
+ */
+export function calculateTechnicalStopLossAndTarget(params: {
+  setupType: Phase26230TechnicalSetupType;
+  candles: Phase20OhlcvCandle[];
+  entryPrice: number;
+  structuralSwingLow?: number | null;
+  structuralSwingHigh?: number | null;
+  retestSwingLow?: number | null;
+  retestSwingHigh?: number | null;
+  atrMultiplier?: number;
+  priorWindowStartIdx?: number;
+  priorWindowEndIdx?: number;
+}): Phase26230TechnicalSlTpResult {
+  const isBullish =
+    params.setupType === "BULLISH_BREAKOUT" ||
+    params.setupType === "BULLISH_RETEST";
+  const side: "LONG" | "SHORT" = isBullish ? "LONG" : "SHORT";
+  const entryPrice = round2(params.entryPrice);
+
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice: params.entryPrice,
+      stopLossPrice: null,
+      targetPrice: null,
+      riskPerShare: null,
+      atr14: 0,
+      atrBuffer: 0,
+      riskRewardRatio: null,
+      rejectionReason: "INVALID_ENTRY_PRICE: Entry price must be positive.",
+    };
+  }
+
+  // Strictly exclude incomplete or invalid candles
+  const completedCandles = (params.candles ?? []).filter(
+    (c) => c.isComplete === true && isValidOhlcvCandle(c)
+  );
+  if (completedCandles.length < 2) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice,
+      stopLossPrice: null,
+      targetPrice: null,
+      riskPerShare: null,
+      atr14: 0,
+      atrBuffer: 0,
+      riskRewardRatio: null,
+      rejectionReason:
+        "INSUFFICIENT_COMPLETED_CANDLES_FOR_ATR: Need at least 2 completed candles to compute ATR.",
+    };
+  }
+
+  let trSum = 0;
+  let trCount = 0;
+  const atrEnd = completedCandles.length - 1;
+  const atrStart = Math.max(1, atrEnd - 13);
+  for (let idx = atrStart; idx <= atrEnd; idx++) {
+    const c = completedCandles[idx];
+    const prevC = completedCandles[idx - 1];
+    if (!c || !prevC) continue;
+    const tr = Math.max(
+      c.high - c.low,
+      Math.abs(c.high - prevC.close),
+      Math.abs(c.low - prevC.close)
+    );
+    if (Number.isFinite(tr) && tr > 0) {
+      trSum += tr;
+      trCount++;
+    }
+  }
+  const atr14 = trCount > 0 ? trSum / trCount : 0;
+  const atrBuffer = round2(atr14 * (params.atrMultiplier ?? 0.25));
+
+  const rawStructuralLevel =
+    params.setupType === "BULLISH_BREAKOUT"
+      ? params.structuralSwingLow
+      : params.setupType === "BULLISH_RETEST"
+      ? params.retestSwingLow ?? params.structuralSwingLow
+      : params.setupType === "BEARISH_BREAKOUT"
+      ? params.structuralSwingHigh
+      : params.retestSwingHigh ?? params.structuralSwingHigh;
+
+  if (
+    rawStructuralLevel === null ||
+    rawStructuralLevel === undefined ||
+    !Number.isFinite(rawStructuralLevel) ||
+    rawStructuralLevel <= 0
+  ) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice,
+      stopLossPrice: null,
+      targetPrice: null,
+      riskPerShare: null,
+      atr14: round2(atr14),
+      atrBuffer,
+      riskRewardRatio: null,
+      rejectionReason: `MISSING_STRUCTURAL_LEVEL: Confirmed swing structure required for ${params.setupType}.`,
+    };
+  }
+
+  const stopLossPrice = isBullish
+    ? round2(rawStructuralLevel - atrBuffer)
+    : round2(rawStructuralLevel + atrBuffer);
+
+  if (isBullish && (stopLossPrice <= 0 || stopLossPrice >= entryPrice)) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice,
+      stopLossPrice,
+      targetPrice: null,
+      riskPerShare: null,
+      atr14: round2(atr14),
+      atrBuffer,
+      riskRewardRatio: null,
+      rejectionReason: `INVALID_LONG_SL_DIRECTION: Technical SL ₹${stopLossPrice} must be > 0 and strictly below Entry ₹${entryPrice}.`,
+    };
+  }
+
+  if (!isBullish && stopLossPrice <= entryPrice) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice,
+      stopLossPrice,
+      targetPrice: null,
+      riskPerShare: null,
+      atr14: round2(atr14),
+      atrBuffer,
+      riskRewardRatio: null,
+      rejectionReason: `INVALID_SHORT_SL_DIRECTION: Technical SL ₹${stopLossPrice} must be strictly above Entry ₹${entryPrice}.`,
+    };
+  }
+
+  const riskPerShare = round2(Math.abs(entryPrice - stopLossPrice));
+  const winStart = params.priorWindowStartIdx ?? 0;
+  const winEnd = params.priorWindowEndIdx ?? completedCandles.length;
+  const priorSlice = completedCandles.slice(winStart, winEnd);
+
+  const target2R = isBullish
+    ? round2(entryPrice + riskPerShare * 2)
+    : round2(entryPrice - riskPerShare * 2);
+  const target3R = isBullish
+    ? round2(entryPrice + riskPerShare * 3)
+    : round2(entryPrice - riskPerShare * 3);
+
+  let targetPrice: number;
+  if (isBullish) {
+    const priorHighs = priorSlice
+      .map((c) => c.high)
+      .filter((h) => Number.isFinite(h) && h > entryPrice);
+    const maxPriorResistance =
+      priorHighs.length > 0 ? Math.max(...priorHighs) : null;
+    targetPrice =
+      maxPriorResistance !== null && maxPriorResistance >= target3R
+        ? target3R
+        : target2R;
+  } else {
+    const priorLows = priorSlice
+      .map((c) => c.low)
+      .filter((l) => Number.isFinite(l) && l > 0 && l < entryPrice);
+    const minPriorSupport =
+      priorLows.length > 0 ? Math.min(...priorLows) : null;
+    targetPrice =
+      minPriorSupport !== null && minPriorSupport <= target3R && target3R > 0
+        ? target3R
+        : target2R;
+  }
+
+  if (targetPrice <= 0) {
+    return {
+      valid: false,
+      side,
+      setupType: params.setupType,
+      entryPrice,
+      stopLossPrice,
+      targetPrice: null,
+      riskPerShare,
+      atr14: round2(atr14),
+      atrBuffer,
+      riskRewardRatio: null,
+      rejectionReason: "INVALID_TARGET_PRICE: Computed target price is non-positive.",
+    };
+  }
+
+  const riskRewardRatio = round2(Math.abs(targetPrice - entryPrice) / riskPerShare);
+  return {
+    valid: true,
+    side,
+    setupType: params.setupType,
+    entryPrice,
+    stopLossPrice,
+    targetPrice,
+    riskPerShare,
+    atr14: round2(atr14),
+    atrBuffer,
+    riskRewardRatio,
+    rejectionReason: null,
+  };
+}
+
+/**
+ * Detects bearish impulse + consolidation + BEARISH_BREAKOUT or BEARISH_RETEST
+ * on completed valid OHLCV candles for SHORT paper setups.
+ */
+function detectBearishConsolidationBreakoutOrRetest(params: {
+  symbol: string;
+  candles: Phase20OhlcvCandle[];
+  latestRawCandle: Phase20OhlcvCandle;
+  dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  alreadyProcessedSignalIds?: ReadonlySet<string>;
+  thresholds: Phase20PatternThresholdsConfig;
+  defaultRejectFlags: Phase20ConsolidationBreakoutConfirmation["protectionFlags"];
+}): {
+  impulse: Phase20StrongBullishImpulseResult;
+  consolidation: Phase20ConsolidationResult;
+  breakoutConfirmation: Phase20ConsolidationBreakoutConfirmation;
+} | null {
+  const { candles: completedCandles, latestRawCandle, thresholds: cfg } = params;
+  const nComp = completedCandles.length;
+  if (nComp < 6 || !latestRawCandle.isComplete) return null;
+
+  const atrPct = computeAtrPct(completedCandles);
+  const minBodyPct =
+    atrPct !== null
+      ? Math.max(cfg.minSingleCandleBodyPct, round2(atrPct * 0.45))
+      : cfg.minSingleCandleBodyPct;
+
+  const isStrongBearCandle = (c: Phase20OhlcvCandle): boolean => {
+    if (c.close >= c.open) return false;
+    const bodyPct = ((c.open - c.close) / c.open) * 100;
+    const range = Math.max(0.0001, c.high - c.low);
+    const bodyToRange = (c.open - c.close) / range;
+    return bodyPct >= minBodyPct && bodyToRange >= cfg.minBodyToRangeRatio;
+  };
+
+  let matchedBearSlice: Phase20OhlcvCandle[] | null = null;
+  let impStartIdx = -1;
+  let impEndIdx = -1;
+  let consStartIdx = -1;
+  let consEndIdx = -1;
+  let setupType: "BEARISH_BREAKOUT" | "BEARISH_RETEST" = "BEARISH_BREAKOUT";
+  let retestSwingHigh: number | null = null;
+
+  for (
+    let consLen = cfg.minConsolidationCandles;
+    consLen <= cfg.maxConsolidationCandles;
+    consLen++
+  ) {
+    for (const postConsOffset of [1, 2, 3] as const) {
+      const impEnd = nComp - 1 - postConsOffset - consLen;
+      if (impEnd < 1) continue;
+
+      for (const runLen of [3, 2] as const) {
+        const impStart = impEnd - runLen + 1;
+        if (impStart < 0) continue;
+
+        const impSlice = completedCandles.slice(impStart, impEnd + 1);
+        if (!impSlice.every(isStrongBearCandle)) continue;
+
+        let monotonicLower = true;
+        for (let k = 1; k < impSlice.length; k++) {
+          if (impSlice[k].close >= impSlice[k - 1].close) {
+            monotonicLower = false;
+            break;
+          }
+        }
+        if (!monotonicLower) continue;
+
+        const originOpen = impSlice[0].open;
+        const finalClose = impSlice[impSlice.length - 1].close;
+        const bearMovePct = ((originOpen - finalClose) / originOpen) * 100;
+        if (bearMovePct < cfg.minImpulseTotalMovePct) continue;
+
+        const priorSlice = completedCandles.slice(Math.max(0, impStart - 10), impStart);
+        const priorAvgVol =
+          priorSlice.length > 0
+            ? priorSlice.reduce((acc, c) => acc + c.volume, 0) / priorSlice.length
+            : 0;
+        const impAvgVol =
+          impSlice.reduce((acc, c) => acc + c.volume, 0) / impSlice.length;
+        const volumeExpansionRatio =
+          priorAvgVol > 0 ? round2(impAvgVol / priorAvgVol) : 1.0;
+        if (volumeExpansionRatio < cfg.minImpulseVolumeExpansionRatio) continue;
+
+        const cStart = impEnd + 1;
+        const cEnd = nComp - 1 - postConsOffset;
+        const cSlice = completedCandles.slice(cStart, cEnd + 1);
+        const cHigh = Math.max(...cSlice.map((c) => c.high));
+        const cLow = Math.min(...cSlice.map((c) => c.low));
+        const cRangePct = cLow > 0 ? ((cHigh - cLow) / cLow) * 100 : 999;
+        if (cRangePct > cfg.validConsolidationMaxRangePct) continue;
+
+        const originHigh = Math.max(...impSlice.map((c) => c.high));
+        if (cHigh >= originHigh) continue;
+
+        const testBar = completedCandles[nComp - 1];
+        const priorPost = completedCandles.slice(cEnd + 1, nComp - 1);
+        if (postConsOffset === 1) {
+          if (testBar.close < cLow) {
+            matchedBearSlice = impSlice;
+            impStartIdx = impStart;
+            impEndIdx = impEnd;
+            consStartIdx = cStart;
+            consEndIdx = cEnd;
+            setupType = "BEARISH_BREAKOUT";
+            retestSwingHigh = null;
+            break;
+          }
+        } else {
+          const hadPriorBreakdown = priorPost.some((c) => c.close < cLow);
+          const retestBars = priorPost.filter(
+            (c) => c.high >= cLow * 0.985 && c.high <= cHigh
+          );
+          if (hadPriorBreakdown && retestBars.length > 0 && testBar.close < cLow) {
+            matchedBearSlice = impSlice;
+            impStartIdx = impStart;
+            impEndIdx = impEnd;
+            consStartIdx = cStart;
+            consEndIdx = cEnd;
+            setupType = "BEARISH_RETEST";
+            retestSwingHigh = Math.max(...retestBars.map((c) => c.high));
+            break;
+          }
+        }
+      }
+      if (matchedBearSlice) break;
+    }
+    if (matchedBearSlice) break;
+  }
+
+  if (!matchedBearSlice) return null;
+
+  const consSlice = completedCandles.slice(consStartIdx, consEndIdx + 1);
+  const consHigh = round2(Math.max(...consSlice.map((c) => c.high)));
+  const consLow = round2(Math.min(...consSlice.map((c) => c.low)));
+  const rangePct = consLow > 0 ? round2(((consHigh - consLow) / consLow) * 100) : 0;
+  const evalCandle = completedCandles[nComp - 1];
+  const entryPrice = round2(evalCandle.close);
+  const consAvgVol = consSlice.reduce((acc, c) => acc + c.volume, 0) / consSlice.length;
+  const breakoutVolRatio = consAvgVol > 0 ? round2(evalCandle.volume / consAvgVol) : 1.0;
+  const volumeConfirmed = breakoutVolRatio >= cfg.minBreakoutVolumeRatio;
+  const bRange = Math.max(0.0001, evalCandle.high - evalCandle.low);
+  const bBodyToRange = (evalCandle.open - evalCandle.close) / bRange;
+  const closeBelowSupportPct = consLow > 0 ? ((consLow - evalCandle.close) / consLow) * 100 : 0;
+
+  const wickOnlyBreakoutBlocked =
+    evalCandle.close >= consLow ||
+    closeBelowSupportPct < cfg.breakoutCloseBufferPct ||
+    bBodyToRange < cfg.minBreakoutBodyToRangeRatio;
+  const staleDataBlocked = params.dataFreshness !== "FRESH";
+  const incompleteCandleBlocked = !evalCandle.isComplete;
+  const overextendedPriceBlocked =
+    closeBelowSupportPct > cfg.maxBreakoutExtensionAboveTriggerPct ||
+    ((consHigh - evalCandle.close) / evalCandle.close) * 100 >
+      cfg.maxAllowedRiskDistancePct;
+
+  const signalId = `P20-BRK-${params.symbol.toUpperCase()}-${
+    evalCandle.timestampIso || evalCandle.timestampIst
+  }`;
+  const duplicateSignalBlocked = Boolean(params.alreadyProcessedSignalIds?.has(signalId));
+
+  const techSlTp = calculateTechnicalStopLossAndTarget({
+    setupType,
+    candles: completedCandles,
+    entryPrice,
+    structuralSwingHigh: consHigh,
+    retestSwingHigh,
+    priorWindowStartIdx: Math.max(0, impStartIdx - 30),
+    priorWindowEndIdx: impStartIdx,
+  });
+
+  const missingStopLossBlocked =
+    !techSlTp.valid ||
+    techSlTp.stopLossPrice === null ||
+    techSlTp.stopLossPrice <= entryPrice;
+
+  const protectionFlags = {
+    ...params.defaultRejectFlags,
+    wickOnlyBreakoutBlocked,
+    lowVolumeBreakoutBlocked: !volumeConfirmed,
+    fakeBreakoutBlocked: wickOnlyBreakoutBlocked,
+    staleDataBlocked,
+    incompleteCandleBlocked,
+    overextendedPriceBlocked,
+    duplicateSignalBlocked,
+    missingStopLossBlocked,
+  };
+
+  const impulseIndices: number[] = [];
+  for (let i = impStartIdx; i <= impEndIdx; i++) impulseIndices.push(i);
+  const consIndices: number[] = [];
+  for (let i = consStartIdx; i <= consEndIdx; i++) consIndices.push(i);
+
+  const originOpen = matchedBearSlice[0].open;
+  const finalClose = matchedBearSlice[matchedBearSlice.length - 1].close;
+  const bearMovePct = round2(((originOpen - finalClose) / originOpen) * 100);
+
+  const syntheticImpulse: Phase20StrongBullishImpulseResult = {
+    detected: true,
+    state: "BEARISH_IMPULSE",
+    consecutiveBullishCandles: (matchedBearSlice.length === 3 ? 3 : 2) as 0 | 2 | 3,
+    impulseStartTimestampIso:
+      matchedBearSlice[0].timestampIst ?? matchedBearSlice[0].timestampIso,
+    impulseEndTimestampIso:
+      matchedBearSlice[matchedBearSlice.length - 1].timestampIst ??
+      matchedBearSlice[matchedBearSlice.length - 1].timestampIso,
+    impulseOriginLow: round2(Math.min(...matchedBearSlice.map((c) => c.low))),
+    impulsePeakHigh: round2(Math.max(...matchedBearSlice.map((c) => c.high))),
+    impulseMovePct: bearMovePct,
+    avgCandleBodyPct: round2(bearMovePct / matchedBearSlice.length),
+    avgBodyToRangeRatio: round2(
+      matchedBearSlice.reduce(
+        (acc, c) => acc + (c.open - c.close) / Math.max(0.0001, c.high - c.low),
+        0
+      ) / matchedBearSlice.length
+    ),
+    volumeExpansionRatio: 1.5,
+    volumeExpanded: true,
+    extensionFromStructurePct: 0,
+    atrPct: null,
+    impulseCandleIndices: impulseIndices,
+    statusDetail: `BEARISH IMPULSE: ${matchedBearSlice.length} bearish candles (-${bearMovePct}%).`,
+  };
+
+  const blocked =
+    wickOnlyBreakoutBlocked ||
+    !volumeConfirmed ||
+    staleDataBlocked ||
+    incompleteCandleBlocked ||
+    overextendedPriceBlocked ||
+    duplicateSignalBlocked ||
+    missingStopLossBlocked;
+
+  return {
+    impulse: syntheticImpulse,
+    consolidation: {
+      detected: true,
+      state: blocked ? "FAILED" : "BREAKOUT",
+      consolidationHigh: consHigh,
+      consolidationLow: consLow,
+      candleCount: consSlice.length,
+      consolidationStartTimestampIso:
+        consSlice[0].timestampIst ?? consSlice[0].timestampIso,
+      consolidationEndTimestampIso:
+        consSlice[consSlice.length - 1].timestampIst ??
+        consSlice[consSlice.length - 1].timestampIso,
+      rangePct,
+      consolidationStrengthScore: 80,
+      atrContractionRatio: 0.5,
+      volumeContractionRatio: 0.6,
+      isTightRange: rangePct <= cfg.tightConsolidationMaxRangePct,
+      supportStable: true,
+      nearBreakoutBase: true,
+      retainedImpulseFraction: 0.85,
+      consolidationCandleIndices: consIndices,
+      statusDetail: blocked
+        ? `BEARISH BREAKDOWN REJECTED (${setupType})`
+        : `${setupType} CONFIRMED: Completed candle closed at ₹${entryPrice} below support ₹${consLow}.`,
+    },
+    breakoutConfirmation: {
+      qualified: !blocked,
+      lifecycleState: staleDataBlocked
+        ? "DATA_ERROR"
+        : blocked
+        ? "FAILED_BREAKOUT"
+        : "CONFIRMED",
+      setupType,
+      side: "SHORT",
+      consolidationResistance: consHigh,
+      consolidationSupport: consLow,
+      breakoutTriggerPrice: consLow,
+      confirmationPrice: entryPrice,
+      distanceFromBreakoutPct: round2(closeBelowSupportPct),
+      volumeConfirmed,
+      breakoutVolumeRatio: breakoutVolRatio,
+      breakoutCandle: evalCandle,
+      confirmationTimestampIso: blocked
+        ? null
+        : evalCandle.timestampIst ?? evalCandle.timestampIso,
+      calculatedEntryPrice: entryPrice,
+      calculatedStopLoss: techSlTp.valid ? techSlTp.stopLossPrice : null,
+      calculatedTargetPrice: techSlTp.valid ? techSlTp.targetPrice : null,
+      calculatedRiskRewardRatio: techSlTp.valid ? techSlTp.riskRewardRatio : null,
+      protectionFlags,
+      rejectionReason: blocked
+        ? techSlTp.rejectionReason ?? "BEARISH_SETUP_VALIDATION_FAILED"
+        : null,
+    },
+  };
+}
+
 /**
  * STEP 2C & STEP 3 — IMPULSE FOLLOWED BY CONSOLIDATION & BREAKOUT CONFIRMATION
  */
@@ -831,38 +1357,52 @@ export function detectImpulseConsolidationAndBreakout(params: {
     consLen <= cfg.maxConsolidationCandles;
     consLen++
   ) {
-    const impEndA = nComp - 2 - consLen;
-    if (impEndA >= 1 && latestRawCandle.isComplete) {
-      const impA = detectStrongBullishImpulse({
-        candles: completedCandles.slice(0, impEndA + 1),
-        searchUpToIndex: impEndA,
-        thresholds: cfg,
-      });
-      if (
-        impA.detected &&
-        impA.impulseCandleIndices[impA.impulseCandleIndices.length - 1] ===
-          impEndA
-      ) {
-        const cStart = impEndA + 1;
-        const cEnd = nComp - 2;
-        const cSlice = completedCandles.slice(cStart, cEnd + 1);
-        const cHigh = Math.max(...cSlice.map((c) => c.high));
-        const cLow = Math.min(...cSlice.map((c) => c.low));
-        const cRangePct = cLow > 0 ? ((cHigh - cLow) / cLow) * 100 : 999;
-
-        const testBar = completedCandles[nComp - 1];
+    // Check 1-candle breakout first (offset=1), then multi-candle breakout-retest (offset=2..3)
+    for (const postConsOffset of [1, 2, 3] as const) {
+      const impEndA = nComp - 1 - postConsOffset - consLen;
+      if (impEndA >= 1 && latestRawCandle.isComplete) {
+        const impA = detectStrongBullishImpulse({
+          candles: completedCandles.slice(0, impEndA + 1),
+          searchUpToIndex: impEndA,
+          thresholds: cfg,
+        });
         if (
-          cRangePct <= cfg.validConsolidationMaxRangePct &&
-          (testBar.high > cHigh || testBar.close < cLow)
+          impA.detected &&
+          impA.impulseCandleIndices[impA.impulseCandleIndices.length - 1] ===
+            impEndA
         ) {
-          matchedImpulse = impA;
-          consStartIdx = cStart;
-          consEndIdx = cEnd;
-          hasPostConsBreakoutAttempt = true;
-          break;
+          const cStart = impEndA + 1;
+          const cEnd = nComp - 1 - postConsOffset;
+          const cSlice = completedCandles.slice(cStart, cEnd + 1);
+          const cHigh = Math.max(...cSlice.map((c) => c.high));
+          const cLow = Math.min(...cSlice.map((c) => c.low));
+          const cRangePct = cLow > 0 ? ((cHigh - cLow) / cLow) * 100 : 999;
+
+          const testBar = completedCandles[nComp - 1];
+          const priorPost = completedCandles.slice(cEnd + 1, nComp - 1);
+          const validRetestSequence =
+            postConsOffset === 1
+              ? testBar.high > cHigh || testBar.close < cLow
+              : priorPost.some((c) => c.close > cHigh) &&
+                priorPost.some(
+                  (c) => c.low <= cHigh * 1.015 && c.low >= cLow
+                ) &&
+                testBar.close > cHigh;
+
+          if (
+            cRangePct <= cfg.validConsolidationMaxRangePct &&
+            validRetestSequence
+          ) {
+            matchedImpulse = impA;
+            consStartIdx = cStart;
+            consEndIdx = cEnd;
+            hasPostConsBreakoutAttempt = true;
+            break;
+          }
         }
       }
     }
+    if (matchedImpulse) break;
 
     const impEndB = nComp - 1 - consLen;
     if (impEndB >= 1) {
@@ -969,6 +1509,19 @@ export function detectImpulseConsolidationAndBreakout(params: {
             "CONSOLIDATION_FORMING: Base is still forming after bullish impulse.",
         },
       };
+    }
+
+    const bearishResult = detectBearishConsolidationBreakoutOrRetest({
+      symbol: params.symbol,
+      candles: completedCandles,
+      latestRawCandle,
+      dataFreshness: params.dataFreshness,
+      alreadyProcessedSignalIds: params.alreadyProcessedSignalIds,
+      thresholds: cfg,
+      defaultRejectFlags,
+    });
+    if (bearishResult) {
+      return bearishResult;
     }
 
     return {
@@ -1229,9 +1782,44 @@ export function detectImpulseConsolidationAndBreakout(params: {
     };
 
     const entryPrice = round2(evalCandle.close);
-    const stopLossPrice = round2(consLow);
-    const riskPerShare = Math.max(0.01, entryPrice - stopLossPrice);
-    const targetPrice = round2(entryPrice + riskPerShare * 2); // Mandatory 2R Take Profit
+    const impStartIdx = impIndices[0] ?? 0;
+    const postConsPrior = completedCandles.slice(
+      consEndIdx + 1,
+      completedCandles.length - 1
+    );
+    const hadPriorBreakoutClose = postConsPrior.some((c) => c.close > consHigh);
+    const retestPullbackCandles = postConsPrior.filter(
+      (c) => c.low <= consHigh * 1.015 && c.low >= consLow
+    );
+    const detectedSetupType: Phase26230TechnicalSetupType =
+      hadPriorBreakoutClose && retestPullbackCandles.length > 0
+        ? "BULLISH_RETEST"
+        : "BULLISH_BREAKOUT";
+    const retestSwingLow =
+      detectedSetupType === "BULLISH_RETEST"
+        ? Math.min(...retestPullbackCandles.map((c) => c.low))
+        : null;
+
+    const techSlTp = calculateTechnicalStopLossAndTarget({
+      setupType: detectedSetupType,
+      candles: completedCandles,
+      entryPrice,
+      structuralSwingLow: consLow,
+      retestSwingLow,
+      priorWindowStartIdx: Math.max(0, impStartIdx - 30),
+      priorWindowEndIdx: impStartIdx,
+    });
+    const stopLossPrice =
+      techSlTp.valid && techSlTp.stopLossPrice !== null
+        ? techSlTp.stopLossPrice
+        : null;
+    const targetPrice =
+      techSlTp.valid && techSlTp.targetPrice !== null
+        ? techSlTp.targetPrice
+        : null;
+    if (!techSlTp.valid) {
+      protectionFlags.missingStopLossBlocked = true;
+    }
 
     if (wickOnlyBreakoutBlocked) {
       return {
@@ -1339,7 +1927,7 @@ export function detectImpulseConsolidationAndBreakout(params: {
       staleDataBlocked ||
       overextendedPriceBlocked ||
       duplicateSignalBlocked ||
-      missingStopLossBlocked
+      protectionFlags.missingStopLossBlocked
     ) {
       const reason = staleDataBlocked
         ? "STALE_MARKET_DATA: Market data is stale; breakout cannot be confirmed for paper entry."
@@ -1424,6 +2012,8 @@ export function detectImpulseConsolidationAndBreakout(params: {
       breakoutConfirmation: {
         qualified: true,
         lifecycleState: "CONFIRMED",
+        setupType: detectedSetupType,
+        side: "LONG",
         consolidationResistance: consHigh,
         consolidationSupport: consLow,
         breakoutTriggerPrice: consHigh,
@@ -1437,7 +2027,7 @@ export function detectImpulseConsolidationAndBreakout(params: {
         calculatedEntryPrice: entryPrice,
         calculatedStopLoss: stopLossPrice,
         calculatedTargetPrice: targetPrice,
-        calculatedRiskRewardRatio: 2.0,
+        calculatedRiskRewardRatio: techSlTp.riskRewardRatio ?? 2.0,
         protectionFlags,
         rejectionReason: null,
       },
@@ -1663,6 +2253,60 @@ export class AIStockPatternAndPaperTradeEngine {
   }
 
   /**
+   * Async production scanner evaluation path: routes all 4 setups through
+   * fail-closed atomic RPC persistence (`processBreakoutSignalAutomaticallyAsync`).
+   */
+  public async evaluatePersistedUniverseRowsAsync(
+    rows: PersistedUniverseStockRow[],
+    telemetry?: Phase23UniverseTelemetry | null,
+    referenceNowIso?: string
+  ): Promise<number> {
+    this.invalidateSnapshotCache();
+    this.isPreloadingBulk = true;
+    let count = 0;
+    try {
+      for (const row of rows) {
+        const sym = row.symbol.trim().toUpperCase();
+        if (!sym) continue;
+        this.persistedRowsBySymbol.set(sym, row);
+        const evalNowIso =
+          referenceNowIso ??
+          (row.dataFreshness === "FRESH" && row.dataTimestampIso
+            ? new Date(Date.parse(row.dataTimestampIso)).toISOString()
+            : new Date().toISOString());
+
+        await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+          {
+            symbol: sym,
+            companyName: row.companyName || sym,
+            exchange: row.exchange || "NSE",
+            sector: row.sector ?? null,
+            currentPrice:
+              row.currentPrice ??
+              row.candles[row.candles.length - 1]?.close ??
+              null,
+            dataTimestampIso: row.dataTimestampIso,
+            dataFreshness: row.dataFreshness,
+            aiStockScore: row.priorityScore,
+            aiConvictionScore: row.aiConvictionScore,
+            breakoutSetupScore: row.priorityScore,
+            fundamentalResearchScore: null,
+            candles: row.candles,
+          },
+          evalNowIso
+        );
+        count += 1;
+      }
+    } finally {
+      this.isPreloadingBulk = false;
+    }
+    if (telemetry) {
+      this.universeTelemetry = telemetry;
+    }
+    return count;
+  }
+
+  /**
    * Phase 23.1 — Production Universe Hydration
    * Priority:
    * 1. Already-loaded in-memory universe (unless `forceReload === true`)
@@ -1689,7 +2333,7 @@ export class AIStockPatternAndPaperTradeEngine {
     // 1. Try Supabase persisted universe snapshots first
     const sbResult = await svc.loadFromSupabase(refMs);
     if (sbResult.rows.length > 0) {
-      this.evaluatePersistedUniverseRows(sbResult.rows, sbResult.metadata);
+      await this.evaluatePersistedUniverseRowsAsync(sbResult.rows, sbResult.metadata);
       const hasStaleRows = sbResult.rows.some(
         (r) => r.dataFreshness !== "FRESH"
       );
@@ -1737,7 +2381,7 @@ export class AIStockPatternAndPaperTradeEngine {
         lastSuccessfulUniverseUpdateAtIso: new Date(refMs).toISOString(),
         lastError: sbResult.error,
       };
-      this.evaluatePersistedUniverseRows(localRows, localTelemetry);
+      await this.evaluatePersistedUniverseRowsAsync(localRows, localTelemetry);
       // Seed Supabase in background if configured so future restarts & Vercel recover from DB
       void svc.persistRowsToSupabase({
         rows: localRows,
@@ -1754,7 +2398,7 @@ export class AIStockPatternAndPaperTradeEngine {
         nowMs: refMs,
       });
       if (batchRes.updatedRows.length > 0) {
-        this.evaluatePersistedUniverseRows(
+        await this.evaluatePersistedUniverseRowsAsync(
           batchRes.updatedRows,
           batchRes.telemetry
         );
@@ -1811,7 +2455,7 @@ export class AIStockPatternAndPaperTradeEngine {
       prioritizedSymbols: options?.prioritizedSymbols,
     });
     if (res.executed && res.updatedRows.length > 0) {
-      this.evaluatePersistedUniverseRows(res.updatedRows, res.telemetry);
+      await this.evaluatePersistedUniverseRowsAsync(res.updatedRows, res.telemetry);
     } else if (res.executed) {
       this.universeTelemetry = res.telemetry;
       this.invalidateSnapshotCache();
@@ -2108,6 +2752,43 @@ export class AIStockPatternAndPaperTradeEngine {
     paperTradeId: string | null;
     paperRejectionReason: string | null;
   } {
+    const prep = this.prepareStockEvaluationContext(input, referenceNowIso);
+    const execResult = prep.pendingCandidate
+      ? this.autoPaperEngine.processBreakoutSignalAutomatically(
+          prep.pendingCandidate,
+          referenceNowIso
+        )
+      : null;
+    return this.finalizeStockEvaluationContext(prep, execResult);
+  }
+
+  /**
+   * Async production scanner evaluation: routes confirmed setups through
+   * fail-closed atomic RPC persistence (`processBreakoutSignalAutomaticallyAsync`).
+   */
+  public async evaluateStockAndOptionallyTriggerPaperTradeAsync(
+    input: Phase20StockEvaluationInput,
+    referenceNowIso = new Date().toISOString()
+  ): Promise<{
+    record: Phase20EvaluatedStockPatternRecord;
+    paperTradeTriggered: boolean;
+    paperTradeId: string | null;
+    paperRejectionReason: string | null;
+  }> {
+    const prep = this.prepareStockEvaluationContext(input, referenceNowIso);
+    const execResult = prep.pendingCandidate
+      ? await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+          prep.pendingCandidate,
+          referenceNowIso
+        )
+      : null;
+    return this.finalizeStockEvaluationContext(prep, execResult);
+  }
+
+  private prepareStockEvaluationContext(
+    input: Phase20StockEvaluationInput,
+    referenceNowIso = new Date().toISOString()
+  ) {
     this.assertSafetyInvariants();
 
     const symbol = (input.symbol || "").trim().toUpperCase();
@@ -2239,6 +2920,8 @@ export class AIStockPatternAndPaperTradeEngine {
 
     const { impulse: bullishImpulse, consolidation } = impConsOut;
     let { breakoutConfirmation } = impConsOut;
+    let pendingSignalId: string | null = null;
+    let pendingCandidate: Phase15BreakoutSignalCandidate | null = null;
 
     const existingOpenPos = this.paperOpsEngine
       .getOpenPositions()
@@ -2321,48 +3004,132 @@ export class AIStockPatternAndPaperTradeEngine {
           detail: paperRejectionReason,
           nowIso: referenceNowIso,
         });
+      } else if (
+        breakoutConfirmation.calculatedStopLoss === null ||
+        breakoutConfirmation.calculatedStopLoss === undefined ||
+        !Number.isFinite(breakoutConfirmation.calculatedStopLoss) ||
+        breakoutConfirmation.calculatedStopLoss <= 0
+      ) {
+        autoTradeVisibilityStatus = "ORDER REJECTED";
+        paperRejectionReason =
+          "MISSING_STOP_LOSS: Valid structural stop loss could not be established; never fabricate fallback SL.";
+        this.logDecision({
+          symbol,
+          stage: "RISK_VALIDATION",
+          decision: "REJECTED",
+          detail: paperRejectionReason,
+          nowIso: referenceNowIso,
+        });
       } else {
-        const execResult =
-          this.autoPaperEngine.processBreakoutSignalAutomatically(
-            {
-              signalId,
-              symbol,
-              companyName,
-              exchange,
-              sector: input.sector ?? "NSE_EQ",
-              strategyName: "Strategy 03 4H Consolidation Breakout",
-              side: "LONG",
-              breakoutTriggerPrice:
-                breakoutConfirmation.breakoutTriggerPrice ?? currentPrice ?? 0,
-              currentMarketPrice:
-                breakoutConfirmation.confirmationPrice ?? currentPrice ?? 0,
-              executionPrice:
-                breakoutConfirmation.calculatedEntryPrice ?? currentPrice ?? 0,
-              entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
-              confirmationTimestampIso: confTs,
-              candleCompleted:
-                breakoutConfirmation.breakoutCandle?.isComplete ?? true,
-              volumeConfirmed: breakoutConfirmation.volumeConfirmed,
-              volumeRatio: breakoutConfirmation.breakoutVolumeRatio,
-              consolidationTier: consolidation.isTightRange
-                ? "TIGHT"
-                : "MEDIUM_CLEAN",
-              consolidationRangePct: consolidation.rangePct,
-              consolidationLow: consolidation.consolidationLow,
-              consolidationHigh: consolidation.consolidationHigh,
-              supportZoneLow: consolidation.consolidationLow,
-              structuralStopLoss: breakoutConfirmation.calculatedStopLoss,
-              strategyTargetPrice: breakoutConfirmation.calculatedTargetPrice,
-              dataFreshness: "FRESH",
-              dataAgeSeconds: 10,
-              aiConvictionScore: input.aiConvictionScore ?? null,
-              strategy03Priority4hScore: input.aiStockScore ?? null,
-              breakoutSetupScore: input.breakoutSetupScore ?? null,
-              fundamentalResearchScore: input.fundamentalResearchScore ?? null,
-            },
-            referenceNowIso
-          );
+        pendingSignalId = signalId;
+        pendingCandidate = {
+          signalId,
+          symbol,
+          companyName,
+          exchange,
+          sector: input.sector ?? "NSE_EQ",
+          strategyName: breakoutConfirmation.setupType
+            ? `Strategy 03 4H ${breakoutConfirmation.setupType}`
+            : "Strategy 03 4H Consolidation Breakout",
+          side: breakoutConfirmation.side ?? "LONG",
+          breakoutTriggerPrice:
+            breakoutConfirmation.breakoutTriggerPrice ?? currentPrice ?? 0,
+          currentMarketPrice:
+            breakoutConfirmation.confirmationPrice ?? currentPrice ?? 0,
+          executionPrice:
+            breakoutConfirmation.calculatedEntryPrice ?? currentPrice ?? 0,
+          entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
+          confirmationTimestampIso: confTs,
+          candleCompleted:
+            breakoutConfirmation.breakoutCandle?.isComplete ?? true,
+          volumeConfirmed: breakoutConfirmation.volumeConfirmed,
+          volumeRatio: breakoutConfirmation.breakoutVolumeRatio,
+          consolidationTier: consolidation.isTightRange
+            ? "TIGHT"
+            : "MEDIUM_CLEAN",
+          consolidationRangePct: consolidation.rangePct,
+          consolidationLow: consolidation.consolidationLow,
+          consolidationHigh: consolidation.consolidationHigh,
+          supportZoneLow: consolidation.consolidationLow,
+          structuralStopLoss: breakoutConfirmation.calculatedStopLoss,
+          strategyTargetPrice: breakoutConfirmation.calculatedTargetPrice,
+          dataFreshness: "FRESH",
+          dataAgeSeconds: 10,
+          aiConvictionScore: input.aiConvictionScore ?? null,
+          strategy03Priority4hScore: input.aiStockScore ?? null,
+          breakoutSetupScore: input.breakoutSetupScore ?? null,
+          fundamentalResearchScore: input.fundamentalResearchScore ?? null,
+        };
+      }
+    }
 
+    return {
+      input,
+      referenceNowIso,
+      symbol,
+      companyName,
+      exchange,
+      candles,
+      currentPrice,
+      dailyChangePct,
+      dataFreshness,
+      latestCandle,
+      previousDayBreakout,
+      bullishImpulse,
+      consolidation,
+      breakoutConfirmation,
+      existingOpenPos,
+      existingClosedPos,
+      activePaperTradeId,
+      closedPaperTradeId,
+      paperTradeTriggered,
+      paperRejectionReason,
+      canonicalExitReason,
+      autoTradeVisibilityStatus,
+      pendingSignalId,
+      pendingCandidate,
+    };
+  }
+
+  private finalizeStockEvaluationContext(
+    prep: ReturnType<AIStockPatternAndPaperTradeEngine["prepareStockEvaluationContext"]>,
+    execResult: ReturnType<AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]> | null
+  ): {
+    record: Phase20EvaluatedStockPatternRecord;
+    paperTradeTriggered: boolean;
+    paperTradeId: string | null;
+    paperRejectionReason: string | null;
+  } {
+    const {
+      input,
+      referenceNowIso,
+      symbol,
+      companyName,
+      exchange,
+      candles,
+      currentPrice,
+      dailyChangePct,
+      dataFreshness,
+      latestCandle,
+      previousDayBreakout,
+      bullishImpulse,
+      consolidation,
+      existingOpenPos,
+      existingClosedPos,
+      closedPaperTradeId,
+      pendingSignalId,
+    } = prep;
+    let {
+      breakoutConfirmation,
+      activePaperTradeId,
+      paperTradeTriggered,
+      paperRejectionReason,
+      canonicalExitReason,
+      autoTradeVisibilityStatus,
+    } = prep;
+
+    if (execResult && pendingSignalId) {
+        const signalId = pendingSignalId;
         if (execResult.executed && execResult.openPosition) {
           this.processedBreakoutSignals.add(signalId);
           paperTradeTriggered = true;
@@ -2459,7 +3226,6 @@ export class AIStockPatternAndPaperTradeEngine {
             nowIso: referenceNowIso,
           });
         }
-      }
     }
 
     const latestOpenPos =
@@ -2800,6 +3566,185 @@ export class AIStockPatternAndPaperTradeEngine {
       paperTradeTriggered,
       paperTradeId: activePaperTradeId,
       paperRejectionReason,
+    };
+  }
+
+  private prepareTechnicalSetupCandidate(
+    input: {
+      signalId?: string;
+      symbol: string;
+      companyName?: string;
+      exchange?: "NSE" | "BSE";
+      sector?: string | null;
+      setupType: Phase26230TechnicalSetupType;
+      candles: Phase20OhlcvCandle[];
+      entryPrice: number;
+      breakoutTriggerPrice?: number;
+      structuralSwingLow?: number | null;
+      structuralSwingHigh?: number | null;
+      retestSwingLow?: number | null;
+      retestSwingHigh?: number | null;
+      strategyTargetPrice?: number | null;
+      dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+      volumeRatio?: number | null;
+      consolidationRangePct?: number | null;
+      marketCapCr?: number | null;
+      avgDailyTurnoverCr?: number | null;
+    },
+    nowIso?: string
+  ):
+    | { ok: true; candidate: Phase15BreakoutSignalCandidate; techSlTp: Phase26230TechnicalSlTpResult; referenceNowIso: string }
+    | { ok: false; rejectionReason: string; techSlTp: Phase26230TechnicalSlTpResult | null } {
+    const referenceNowIso = nowIso ?? new Date().toISOString();
+    const symbol = input.symbol.trim().toUpperCase();
+    const dataFreshness = input.dataFreshness ?? "FRESH";
+
+    if (!this.autoPaperTradeEnabled) {
+      return {
+        ok: false,
+        rejectionReason: "AUTO_PAPER_TRADE_OFF: Auto Paper Trade toggle is OFF.",
+        techSlTp: null,
+      };
+    }
+    if (this.entriesPaused) {
+      return {
+        ok: false,
+        rejectionReason: "NEW_ENTRIES_PAUSED: Operator paused new paper entries.",
+        techSlTp: null,
+      };
+    }
+    if (dataFreshness !== "FRESH") {
+      return {
+        ok: false,
+        rejectionReason: "DATA_INVALID_OR_STALE: Market data must be FRESH.",
+        techSlTp: null,
+      };
+    }
+
+    const rawCandles = input.candles ?? [];
+    const latestCandle = rawCandles[rawCandles.length - 1];
+    if (!latestCandle || latestCandle.isComplete !== true || !isValidOhlcvCandle(latestCandle)) {
+      return {
+        ok: false,
+        rejectionReason: "INCOMPLETE_BREAKOUT_CANDLE: Trigger candle must be completed and valid.",
+        techSlTp: null,
+      };
+    }
+
+    const techSlTp = calculateTechnicalStopLossAndTarget({
+      setupType: input.setupType,
+      candles: rawCandles,
+      entryPrice: input.entryPrice,
+      structuralSwingLow: input.structuralSwingLow,
+      structuralSwingHigh: input.structuralSwingHigh,
+      retestSwingLow: input.retestSwingLow,
+      retestSwingHigh: input.retestSwingHigh,
+    });
+
+    if (!techSlTp.valid || techSlTp.stopLossPrice === null) {
+      return {
+        ok: false,
+        rejectionReason:
+          techSlTp.rejectionReason ??
+          "MISSING_STRUCTURAL_LEVEL: Valid technical SL could not be established.",
+        techSlTp,
+      };
+    }
+
+    const signalId =
+      input.signalId ??
+      `P26231-${input.setupType}-${symbol}-${latestCandle.timestampIso || referenceNowIso}`;
+
+    const candidate: Phase15BreakoutSignalCandidate = {
+      signalId,
+      symbol,
+      companyName: input.companyName ?? symbol,
+      exchange: input.exchange ?? "NSE",
+      sector: input.sector ?? "NSE_EQ",
+      strategyName: `AI Stock ${input.setupType}`,
+      side: techSlTp.side,
+      breakoutTriggerPrice: input.breakoutTriggerPrice ?? input.entryPrice,
+      currentMarketPrice: input.entryPrice,
+      executionPrice: input.entryPrice,
+      entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
+      confirmationTimestampIso: latestCandle.timestampIso || referenceNowIso,
+      candleCompleted: true,
+      volumeConfirmed: true,
+      volumeRatio: input.volumeRatio ?? 1.8,
+      consolidationTier: "TIGHT",
+      consolidationRangePct: input.consolidationRangePct ?? 3.0,
+      consolidationLow: input.structuralSwingLow ?? input.retestSwingLow ?? null,
+      consolidationHigh: input.structuralSwingHigh ?? input.retestSwingHigh ?? null,
+      supportZoneLow: input.retestSwingLow ?? input.structuralSwingLow ?? null,
+      structuralStopLoss: techSlTp.stopLossPrice,
+      strategyTargetPrice:
+        input.strategyTargetPrice !== undefined
+          ? input.strategyTargetPrice
+          : techSlTp.targetPrice,
+      dataFreshness: "FRESH",
+      dataAgeSeconds: 10,
+      marketCapCr: input.marketCapCr ?? 500_000,
+      avgDailyTurnoverCr: input.avgDailyTurnoverCr ?? 1000,
+    };
+
+    return { ok: true, candidate, techSlTp, referenceNowIso };
+  }
+
+  /**
+   * Routes any of the 4 technical setups (BULLISH_BREAKOUT, BEARISH_BREAKOUT,
+   * BULLISH_RETEST, BEARISH_RETEST) through synchronous automated paper entry execution.
+   */
+  public evaluateTechnicalSetupForPaperTrade(
+    input: Parameters<AIStockPatternAndPaperTradeEngine["prepareTechnicalSetupCandidate"]>[0],
+    nowIso?: string
+  ) {
+    const prep = this.prepareTechnicalSetupCandidate(input, nowIso);
+    if (!prep.ok) {
+      return {
+        executed: false,
+        rejectionReason: prep.rejectionReason,
+        techSlTp: prep.techSlTp,
+        openPosition: null,
+      };
+    }
+    const execRes = this.autoPaperEngine.processBreakoutSignalAutomatically(
+      prep.candidate,
+      prep.referenceNowIso
+    );
+    return {
+      executed: execRes.executed,
+      rejectionReason: execRes.rejectionReason,
+      techSlTp: prep.techSlTp,
+      openPosition: execRes.openPosition,
+    };
+  }
+
+  /**
+   * Routes any of the 4 technical setups (BULLISH_BREAKOUT, BEARISH_BREAKOUT,
+   * BULLISH_RETEST, BEARISH_RETEST) through asynchronous atomic paper entry execution.
+   */
+  public async evaluateTechnicalSetupForPaperTradeAsync(
+    input: Parameters<AIStockPatternAndPaperTradeEngine["prepareTechnicalSetupCandidate"]>[0],
+    nowIso?: string
+  ) {
+    const prep = this.prepareTechnicalSetupCandidate(input, nowIso);
+    if (!prep.ok) {
+      return {
+        executed: false,
+        rejectionReason: prep.rejectionReason,
+        techSlTp: prep.techSlTp,
+        openPosition: null,
+      };
+    }
+    const execRes = await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+      prep.candidate,
+      prep.referenceNowIso
+    );
+    return {
+      executed: execRes.executed,
+      rejectionReason: execRes.rejectionReason,
+      techSlTp: prep.techSlTp,
+      openPosition: execRes.openPosition,
     };
   }
 

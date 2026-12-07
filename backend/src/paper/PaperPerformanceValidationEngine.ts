@@ -1521,12 +1521,18 @@ export class PaperPerformanceValidationEngine {
       }
     }
 
-    if (cap.openPositionsCount > settings.maxSimultaneousPositions) {
+    if (
+      settings.maxSimultaneousPositions !== null &&
+      cap.openPositionsCount > settings.maxSimultaneousPositions
+    ) {
       violationDetails.push(
         `Open positions count (${cap.openPositionsCount}) exceeded maxSimultaneousPositions (${settings.maxSimultaneousPositions}).`
       );
     }
-    if (cap.riskAtStopInr > settings.maxTotalOpenPositionRiskInr + 1) {
+    if (
+      settings.maxTotalOpenPositionRiskInr !== null &&
+      cap.riskAtStopInr > settings.maxTotalOpenPositionRiskInr + 1
+    ) {
       violationDetails.push(
         `Current open risk-at-stop (₹${cap.riskAtStopInr}) exceeded maxTotalOpenPositionRiskInr (₹${settings.maxTotalOpenPositionRiskInr}).`
       );
@@ -1574,12 +1580,12 @@ export class PaperPerformanceValidationEngine {
       riskViolationsCount: violationDetails.length,
       configuredMaxRiskPerTradeInr: settings.maxRiskPerTradeInr,
       observedMaxRiskPerTradeInr: round2(observedMaxRiskPerTradeInr),
-      configuredMaxTotalOpenRiskInr: settings.maxTotalOpenPositionRiskInr,
+      configuredMaxTotalOpenRiskInr: settings.maxTotalOpenPositionRiskInr ?? 0,
       observedCurrentOpenRiskInr: cap.riskAtStopInr,
       configuredDailyLossLimitInr: settings.dailyMaxLossInr,
       observedDailyRealizedPnlInr: cap.dailyRealizedPnlInr,
       configuredDailyProfitTargetInr: settings.dailyProfitTargetInr,
-      configuredMaxOpenPositions: settings.maxSimultaneousPositions,
+      configuredMaxOpenPositions: settings.maxSimultaneousPositions ?? 0,
       observedOpenPositionsCount: cap.openPositionsCount,
       configuredMaxConsecutiveLosses: settings.maxConsecutiveLosses,
       observedMaxConsecutiveLosses: cap.consecutiveLosses,

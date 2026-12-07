@@ -422,8 +422,12 @@ describe("Phase 21 — All AI Stocks Consolidation Auto Detection + Complete Pap
     expect(onRes.paperTradeTriggered).toBe(true);
     expect(onRes.record.consolidationLifecycleState).toBe("PAPER_TRADE_OPEN");
     expect(onRes.record.entryPrice).toBe(1075);
-    expect(onRes.record.stopLossPrice).toBe(1046); // Mandatory structural SL
-    expect(onRes.record.takeProfitPrice).toBe(1133); // Mandatory 2R TP (1075 + 2*(1075-1046))
+    expect(onRes.record.stopLossPrice).toBeLessThanOrEqual(1046); // Structural SL with ATR buffer
+    expect(onRes.record.stopLossPrice).toBeGreaterThanOrEqual(1035);
+    expect(onRes.record.takeProfitPrice).toBeCloseTo(
+      1075 + 2 * (1075 - (onRes.record.stopLossPrice ?? 1046)),
+      1
+    ); // Mandatory 2R TP
     expect(onRes.record.riskRewardRatio).toBe(2);
 
     // 3. Duplicate-entry prevention
@@ -452,11 +456,11 @@ describe("Phase 21 — All AI Stocks Consolidation Auto Detection + Complete Pap
     const midSnap = phase21Engine.getSnapshot("2026-11-28T11:20:00.000Z");
     expect(midSnap.paperPnlSummary.totalUnrealizedPnlInr).toBeGreaterThan(0);
 
-    // 5. Price reaches Take Profit (1135 >= 1133) -> automatic TP exit
+    // 5. Price reaches Take Profit -> automatic TP exit
     const tpExit = phase21Engine.monitorPositionPriceUpdate({
       symbol: "INFY",
-      price: 1135,
-      high: 1136,
+      price: 1150,
+      high: 1152,
       low: 1125,
       timestampIso: "2026-11-28T11:25:00.000Z",
     });
@@ -515,17 +519,21 @@ describe("Phase 21 — All AI Stocks Consolidation Auto Detection + Complete Pap
       "2026-11-28T11:17:00.000Z"
     );
     expect(entryRes.paperTradeTriggered).toBe(true);
-    // For basePrice=500: Entry = 537.5, SL = 523, TP = 566.5
-    expect(entryRes.record.stopLossPrice).toBe(523);
-    expect(entryRes.record.takeProfitPrice).toBe(566.5);
+    // For basePrice=500: Entry = 537.5, Structural SL <= 523 (with ATR buffer), 2R TP
+    expect(entryRes.record.stopLossPrice).toBeLessThanOrEqual(523);
+    expect(entryRes.record.stopLossPrice).toBeGreaterThanOrEqual(515);
+    expect(entryRes.record.takeProfitPrice).toBeCloseTo(
+      537.5 + 2 * (537.5 - (entryRes.record.stopLossPrice ?? 523)),
+      1
+    );
 
-    // Send a wide volatile candle where BOTH low <= 523 (SL) AND high >= 566.5 (TP) are touched in the same candle
+    // Send a wide volatile candle where BOTH low <= SL AND high >= TP are touched in the same candle
     // Per Phase 21 Section 6: conservative handling must assume SL occurred first!
     const sameCandleExit = phase21Engine.monitorPositionPriceUpdate({
       symbol: "WIPRO",
       price: 530,
-      high: 570, // Touches TP 566.5
-      low: 520, // Touches SL 523
+      high: 575, // Touches TP
+      low: 515, // Touches SL
       timestampIso: "2026-11-28T11:25:00.000Z",
     });
 

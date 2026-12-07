@@ -255,7 +255,8 @@ describe("Phase 26.2.9 — Execution Readiness Audit (12 Controlled Fixtures)", 
   });
 
   it("10. Risk limit rejection (portfolio risk-at-stop limit reached) blocks entry", () => {
-    const { engine } = makeIsolatedStack();
+    const { engine, risk } = makeIsolatedStack();
+    risk.updateRiskSettings({ maxTotalOpenPositionRiskInr: 5_000 });
     engine.updateAutomationControls({ autoPaperTradeEnabled: true });
     const first = engine.evaluateFiveMinuteBreakoutAndTriggerPaperTrade({
       symbol: "TESTRISK1",

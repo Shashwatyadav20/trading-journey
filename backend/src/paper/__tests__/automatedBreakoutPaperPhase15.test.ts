@@ -392,7 +392,7 @@ describe("Phase 15 — Automated Breakout Paper Trading Engine (16 Required Test
         symbol: "ITC",
         breakoutTriggerPrice: 398,
         currentMarketPrice: 400,
-        structuralStopLoss: 390, // ₹10 risk -> 250 shares, but ₹1,00,000 symbol cap -> 250 shares (₹1,00,000)
+        structuralStopLoss: 398, // ₹2 risk -> 250 shares (₹1,00,000 symbol cap, ₹500 risk), R:R = 1:1.6
         strategyTargetPrice: 403.2, // +3.2 * 250 = +₹800
       }),
       "2026-11-28T09:20:00.000Z"
@@ -580,6 +580,7 @@ describe("Phase 15 — Automated Breakout Paper Trading Engine (16 Required Test
         breakoutTriggerPrice: 795,
         currentMarketPrice: 800,
         structuralStopLoss: 790, // 125 shares (₹1,00,000 symbol cap), Risk = ₹1,250
+        strategyTargetPrice: null,
       })
     );
     const p2 = autoEngine.processBreakoutSignalAutomatically(
@@ -590,6 +591,7 @@ describe("Phase 15 — Automated Breakout Paper Trading Engine (16 Required Test
         breakoutTriggerPrice: 495,
         currentMarketPrice: 500,
         structuralStopLoss: 495, // 200 shares (₹1,00,000 symbol cap), Risk = ₹1,000
+        strategyTargetPrice: null,
       })
     );
     const p3 = autoEngine.processBreakoutSignalAutomatically(
@@ -600,6 +602,7 @@ describe("Phase 15 — Automated Breakout Paper Trading Engine (16 Required Test
         breakoutTriggerPrice: 3980,
         currentMarketPrice: 4000,
         structuralStopLoss: 3950, // 25 shares (₹1,00,000 symbol cap), Risk = ₹1,250
+        strategyTargetPrice: null,
       })
     );
 
@@ -617,6 +620,7 @@ describe("Phase 15 — Automated Breakout Paper Trading Engine (16 Required Test
         breakoutTriggerPrice: 3480,
         currentMarketPrice: 3500,
         structuralStopLoss: 3420,
+        strategyTargetPrice: null,
       })
     );
     expect(p4.executed).toBe(false);

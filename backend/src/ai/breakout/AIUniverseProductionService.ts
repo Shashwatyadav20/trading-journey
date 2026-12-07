@@ -1235,7 +1235,7 @@ export class AIUniverseProductionService {
    * Starts a single guarded background refresh scheduler (used by Render server.ts).
    */
   public startBackgroundRefreshScheduler(params: {
-    onBatchRefreshed: (rows: PersistedUniverseStockRow[], telemetry: Phase23UniverseTelemetry) => void;
+    onBatchRefreshed: (rows: PersistedUniverseStockRow[], telemetry: Phase23UniverseTelemetry) => void | Promise<void>;
     getExistingRowsBySymbol: () => Map<string, PersistedUniverseStockRow>;
     intervalMs?: number;
     batchSize?: number;
@@ -1257,9 +1257,9 @@ export class AIUniverseProductionService {
       void this.refreshUniverseBatch({
         existingRowsBySymbol: existing,
         batchSize: params.batchSize ?? 25,
-      }).then((res) => {
+      }).then(async (res) => {
         if (res.executed && res.updatedRows.length > 0) {
-          params.onBatchRefreshed(res.updatedRows, res.telemetry);
+          await params.onBatchRefreshed(res.updatedRows, res.telemetry);
         }
       });
     }, interval);

@@ -77,13 +77,12 @@ function WatchdogPill({
     <div className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between text-xs">
       <span className="text-[11px] text-slate-300">{label}</span>
       <span
-        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
-          health === "HEALTHY"
-            ? "bg-emerald-500/15 text-emerald-300"
-            : health === "WARNING"
+        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${health === "HEALTHY"
+          ? "bg-emerald-500/15 text-emerald-300"
+          : health === "WARNING"
             ? "bg-amber-500/20 text-amber-300"
             : "bg-rose-500/20 text-rose-300"
-        }`}
+          }`}
       >
         {health}
       </span>
@@ -105,11 +104,11 @@ const DEFAULT_PHASE14_SNAPSHOT: Phase14RiskControlSnapshot = {
     maxConsecutiveLosses: PHASE14_HARD_MAX_CONSECUTIVE_LOSSES,
     maxRiskPerTradeInr: 2500,
     maxRiskPerTradePct: 1.0,
-    maxTotalOpenPositionRiskInr: 5000,
-    maxTotalOpenPositionRiskPct: 2.0,
+    maxTotalOpenPositionRiskInr: null,
+    maxTotalOpenPositionRiskPct: null,
     maxPortfolioExposureInr: 300000,
     maxPortfolioExposurePct: 60.0,
-    maxSimultaneousPositions: 3,
+    maxSimultaneousPositions: null,
     maxSectorExposureInr: 150000,
     maxSectorExposurePct: 30.0,
     maxSingleSymbolExposureInr: 100000,
@@ -279,11 +278,10 @@ export function RiskEmergencyControlDashboard({
                 STATE: {snapshot.riskLockState}
               </span>
               <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
-                  ks.isActive
-                    ? "bg-rose-500/25 text-rose-200 border-rose-500"
-                    : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                }`}
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${ks.isActive
+                  ? "bg-rose-500/25 text-rose-200 border-rose-500"
+                  : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                  }`}
               >
                 KILL SWITCH: {ks.state}
               </span>
@@ -335,9 +333,8 @@ export function RiskEmergencyControlDashboard({
           <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
             <div className="text-[10px] text-slate-400">Daily P&amp;L (Realized / Total)</div>
             <div
-              className={`text-sm font-bold font-mono ${
-                cap.dailyRealizedPnlInr >= 0 ? "text-emerald-300" : "text-rose-300"
-              }`}
+              className={`text-sm font-bold font-mono ${cap.dailyRealizedPnlInr >= 0 ? "text-emerald-300" : "text-rose-300"
+                }`}
             >
               {fmtInr(cap.dailyRealizedPnlInr)} / {fmtInr(cap.totalDailyPnlInr)}
             </div>
@@ -363,7 +360,7 @@ export function RiskEmergencyControlDashboard({
               {fmtInr(cap.riskAtStopInr)} ({cap.riskAtStopPct}%)
             </div>
             <div className="text-[10px] text-slate-500 font-mono">
-              Limit: {fmtInr(settings.maxTotalOpenPositionRiskInr)}
+              Limit: {settings.maxTotalOpenPositionRiskInr !== null ? fmtInr(settings.maxTotalOpenPositionRiskInr) : "Unlimited"}
             </div>
           </div>
 
@@ -410,7 +407,7 @@ export function RiskEmergencyControlDashboard({
             <div className="text-[10px] text-slate-400">Trades Today / Open Positions</div>
             <div className="text-sm font-bold font-mono text-cyan-300">
               {cap.tradesCountToday} / {settings.maxTradesPerDay} Trades ·{" "}
-              {cap.openPositionsCount} / {settings.maxSimultaneousPositions} Open
+              {cap.openPositionsCount} / {settings.maxSimultaneousPositions ?? "Unlimited"} Open
             </div>
           </div>
         </div>
@@ -554,11 +551,10 @@ export function RiskEmergencyControlDashboard({
             <span>System Health Watchdog (Fail-Closed Protection)</span>
           </h4>
           <span
-            className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold ${
-              watchdog.failClosedActive
-                ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-            }`}
+            className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold ${watchdog.failClosedActive
+              ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+              : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+              }`}
           >
             FAIL-CLOSED: {watchdog.failClosedActive ? "ACTIVE (ENTRIES BLOCKED)" : "STANDBY"}
           </span>
@@ -618,13 +614,12 @@ export function RiskEmergencyControlDashboard({
                     </td>
                     <td className="py-2 px-2.5 font-mono">
                       <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                          ev.severity === "CRITICAL"
-                            ? "bg-rose-500/20 text-rose-300"
-                            : ev.severity === "WARNING"
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${ev.severity === "CRITICAL"
+                          ? "bg-rose-500/20 text-rose-300"
+                          : ev.severity === "WARNING"
                             ? "bg-amber-500/20 text-amber-300"
                             : "bg-cyan-500/15 text-cyan-300"
-                        }`}
+                          }`}
                       >
                         {ev.severity}
                       </span>

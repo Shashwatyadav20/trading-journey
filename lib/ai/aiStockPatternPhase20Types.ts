@@ -49,6 +49,7 @@ export type Phase20PreviousDayBreakoutState =
 export type Phase20BullishImpulseState =
   | "BULLISH_IMPULSE"
   | "STRONG_BULLISH_IMPULSE"
+  | "BEARISH_IMPULSE"
   | "EXTENDED"
   | "INVALID";
 
@@ -199,6 +200,8 @@ export interface Phase20ConsolidationResult {
 export interface Phase20ConsolidationBreakoutConfirmation {
   qualified: boolean;
   lifecycleState: Phase20BreakoutLifecycleState;
+  setupType?: "BULLISH_BREAKOUT" | "BEARISH_BREAKOUT" | "BULLISH_RETEST" | "BEARISH_RETEST";
+  side?: "LONG" | "SHORT";
   consolidationResistance: number | null;
   consolidationSupport: number | null;
   breakoutTriggerPrice: number | null;

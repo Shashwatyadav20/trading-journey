@@ -587,7 +587,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     allocatedCapitalInr: number;
     riskAtStopInr: number;
     dataFreshness: string;
-    maxSimultaneousPositions?: number;
+    maxSimultaneousPositions?: number | null;
     openedAtIso?: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; reason?: string; tradeId?: string; version?: number }> {
@@ -613,7 +613,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       p_allocated_capital_inr: params.allocatedCapitalInr,
       p_risk_at_stop_inr: params.riskAtStopInr,
       p_data_freshness: params.dataFreshness,
-      p_max_simultaneous_positions: params.maxSimultaneousPositions ?? 3,
+      p_max_simultaneous_positions: params.maxSimultaneousPositions ?? null,
       p_opened_at: params.openedAtIso ?? new Date().toISOString(),
       p_metadata: params.metadata ?? {},
     });

@@ -604,8 +604,9 @@ describe("Phase 20 — AI Stock Pattern Detection, Consolidation & Automatic Pap
     expect(confirmed.breakoutConfirmation.qualified).toBe(true);
     expect(confirmed.breakoutConfirmation.lifecycleState).toBe("CONFIRMED");
     expect(confirmed.breakoutConfirmation.calculatedEntryPrice).toBe(1075);
-    expect(confirmed.breakoutConfirmation.calculatedStopLoss).toBe(1046);
-    expect(confirmed.breakoutConfirmation.calculatedTargetPrice).toBe(1133); // 1075 + 2*(1075-1046)
+    expect(confirmed.breakoutConfirmation.calculatedStopLoss).toBeLessThanOrEqual(1046);
+    expect(confirmed.breakoutConfirmation.calculatedStopLoss).toBeGreaterThanOrEqual(1035);
+    expect(confirmed.breakoutConfirmation.calculatedRiskRewardRatio).toBeGreaterThanOrEqual(2);
 
     // B. Wick-only false breakout blocked
     const wickOnly = detectImpulseConsolidationAndBreakout({
@@ -772,8 +773,12 @@ describe("Phase 20 — AI Stock Pattern Detection, Consolidation & Automatic Pap
     expect(openPositions.length).toBe(1);
     expect(openPositions[0].symbol).toBe("TCS");
     expect(openPositions[0].entryPrice).toBe(1075);
-    expect(openPositions[0].stopLossPrice).toBe(1046);
-    expect(openPositions[0].targetPrice).toBe(1133);
+    expect(openPositions[0].stopLossPrice).toBeLessThanOrEqual(1046);
+    expect(openPositions[0].stopLossPrice).toBeGreaterThanOrEqual(1035);
+    expect(openPositions[0].targetPrice).toBeCloseTo(
+      1075 + 2 * (1075 - openPositions[0].stopLossPrice),
+      1
+    );
 
     // 3. Duplicate signal & duplicate order prevention
     const dupAttempt = phase20Engine.evaluateStockAndOptionallyTriggerPaperTrade(
@@ -804,11 +809,11 @@ describe("Phase 20 — AI Stock Pattern Detection, Consolidation & Automatic Pap
     });
     expect(recoveredPaperEngine.getOpenPositions().length).toBe(1);
 
-    // 6. Price update hitting Target (1135 >= 1133) closes position and updates visibility to TARGET HIT
+    // 6. Price update hitting Target closes position and updates visibility to TARGET HIT
     const monitorRes = phase20Engine.monitorPositionPriceUpdate({
       symbol: "TCS",
-      price: 1135,
-      high: 1136,
+      price: 1150,
+      high: 1152,
       low: 1125,
       timestampIso: "2026-11-28T11:25:00.000Z",
     });

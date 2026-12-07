@@ -95,11 +95,11 @@ export interface ConfigurableRiskSettings {
   /** Configurable portfolio & per-trade guardrails with safe defaults */
   maxRiskPerTradeInr: number; // default ₹2,500
   maxRiskPerTradePct: number; // default 1.0%
-  maxTotalOpenPositionRiskInr: number; // default ₹5,000
-  maxTotalOpenPositionRiskPct: number; // default 2.0%
+  maxTotalOpenPositionRiskInr: number | null; // null = unlimited (aggregate ₹5k open-risk cap removed)
+  maxTotalOpenPositionRiskPct: number | null; // null = unlimited
   maxPortfolioExposureInr: number; // default ₹300,000
   maxPortfolioExposurePct: number; // default 60%
-  maxSimultaneousPositions: number; // default 3
+  maxSimultaneousPositions: number | null; // null = unlimited (old 3-position cap removed)
   maxSectorExposureInr: number; // default ₹150,000
   maxSectorExposurePct: number; // default 30%
   maxSingleSymbolExposureInr: number; // default ₹100,000
