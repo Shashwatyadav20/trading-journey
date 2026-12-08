@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   aiStockPatternAndPaperTradeEngine,
+  AIStockPatternAndPaperTradeEngine,
   type Phase20StockEvaluationInput,
 } from "../../../../backend/src/ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { LifecyclePersistenceError } from "../../../../backend/src/ai/breakout/BreakoutRetestLifecycleManager";
 import { automatedBreakoutPaperTradingEngine } from "../../../../backend/src/paper/AutomatedBreakoutPaperTradingEngine";
 import { fiveMinuteObservationScheduler } from "../../../../backend/src/ai/breakout/FiveMinuteObservationScheduler";
 import {
@@ -13,12 +15,21 @@ import {
 
 export const dynamic = "force-dynamic";
 
+export interface PatternScannerRouteDeps extends VerifyNextApiDeps {
+  engine?: AIStockPatternAndPaperTradeEngine;
+  requireDurablePersistence?: boolean;
+}
+
 export async function handlePatternScannerGet(
   req: NextRequest,
-  authDeps?: VerifyNextApiDeps
+  authDeps?: PatternScannerRouteDeps
 ) {
   try {
-    await verifyNextApiAuth(req, authDeps);
+    const authUser = await verifyNextApiAuth(req, authDeps);
+    const engine = authDeps?.engine ?? aiStockPatternAndPaperTradeEngine;
+    const requireDurable =
+      authDeps?.requireDurablePersistence ??
+      engine.getLifecycleManager().hasSupabaseClient();
     const url = new URL(req.url);
     const includeAll = url.searchParams.get("all") === "true";
     const forceReload = url.searchParams.get("refresh") === "true";
@@ -28,26 +39,42 @@ export async function handlePatternScannerGet(
         ? Math.min(limitParam, 2500)
         : 120;
 
+    if (requireDurable) {
+      const hydration = await engine.hydrateLifecycleForUserAsync(
+        authUser.userId
+      );
+      if (!hydration.hydrated) {
+        return NextResponse.json(
+          {
+            ok: false,
+            code: "LIFECYCLE_PERSISTENCE_UNAVAILABLE",
+            error:
+              hydration.error ??
+              "Durable breakout/retest lifecycle persistence is unavailable.",
+          },
+          { status: 503 }
+        );
+      }
+    }
+
     await Promise.all([
-      aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
+      engine.hydrateFromProductionSourcesAsync({
         forceReload,
       }),
       automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync(),
     ]);
 
     const paperSnap = automatedBreakoutPaperTradingEngine.getSnapshot();
-    aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+    engine.updateAutomationControls({
       autoPaperTradeEnabled: paperSnap.autoPaperTradingEnabled,
       entriesPaused: paperSnap.entriesPaused,
     });
 
-    const snapshot = aiStockPatternAndPaperTradeEngine.getSnapshot(
-      new Date().toISOString(),
-      {
-        includeAllUniverseStocks: includeAll,
-        limit: includeAll ? undefined : limit,
-      }
-    );
+    const snapshot = engine.getSnapshot(new Date().toISOString(), {
+      includeAllUniverseStocks: includeAll,
+      limit: includeAll ? undefined : limit,
+      userId: authUser.userId,
+    });
     return NextResponse.json({
       ok: true,
       liveTrading: false,
@@ -61,6 +88,12 @@ export async function handlePatternScannerGet(
   } catch (err: unknown) {
     const authResp = authErrorToResponse(err);
     if (authResp) return authResp;
+    if (err instanceof LifecyclePersistenceError) {
+      return NextResponse.json(
+        { ok: false, code: err.code, error: err.message },
+        { status: err.statusCode }
+      );
+    }
     return NextResponse.json(
       {
         ok: false,
@@ -80,10 +113,14 @@ export async function GET(req: NextRequest) {
 
 export async function handlePatternScannerPost(
   req: NextRequest,
-  authDeps?: VerifyNextApiDeps
+  authDeps?: PatternScannerRouteDeps
 ) {
   try {
-    await verifyNextApiAuth(req, authDeps);
+    const authUser = await verifyNextApiAuth(req, authDeps);
+    const engine = authDeps?.engine ?? aiStockPatternAndPaperTradeEngine;
+    const requireDurable =
+      authDeps?.requireDurablePersistence ??
+      engine.getLifecycleManager().hasSupabaseClient();
     const rawBody: unknown = await req.json();
     if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
       return NextResponse.json(
@@ -117,39 +154,63 @@ export async function handlePatternScannerPost(
             { status: 400 }
           );
         }
-        const result =
-          aiStockPatternAndPaperTradeEngine.evaluateStockAndOptionallyTriggerPaperTrade(
-            body.stockInput
+        if (requireDurable) {
+          const hydration = await engine.hydrateLifecycleForUserAsync(
+            authUser.userId
           );
+          if (!hydration.hydrated) {
+            return NextResponse.json(
+              {
+                ok: false,
+                code: "LIFECYCLE_PERSISTENCE_UNAVAILABLE",
+                error:
+                  hydration.error ??
+                  "Durable breakout/retest lifecycle persistence is unavailable.",
+              },
+              { status: 503 }
+            );
+          }
+        }
+        // Never trust client-supplied userId; always bind exclusively to verified authUser.userId
+        const { userId: _ignoredClientUserId, ...sanitizedInput } =
+          body.stockInput as Phase20StockEvaluationInput & { userId?: unknown };
+        const result = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+          {
+            ...sanitizedInput,
+            userId: authUser.userId,
+            requireDurableLifecyclePersistence: requireDurable,
+          }
+        );
         return NextResponse.json({
           ok: true,
           ...result,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
       case "UPDATE_CONTROLS": {
-        const controls =
-          aiStockPatternAndPaperTradeEngine.updateAutomationControls({
-            patternDetectionEnabled: body.patternDetectionEnabled,
-            breakoutMonitoringEnabled: body.breakoutMonitoringEnabled,
-            autoPaperTradeEnabled: body.autoPaperTradeEnabled,
-            entriesPaused: body.entriesPaused,
-            triggerKillSwitch: body.triggerKillSwitch,
-            killSwitchReason: body.killSwitchReason,
-            liquidateOpenPositionsOnKillSwitch:
-              body.liquidateOpenPositionsOnKillSwitch,
-          });
+        const controls = engine.updateAutomationControls({
+          patternDetectionEnabled: body.patternDetectionEnabled,
+          breakoutMonitoringEnabled: body.breakoutMonitoringEnabled,
+          autoPaperTradeEnabled: body.autoPaperTradeEnabled,
+          entriesPaused: body.entriesPaused,
+          triggerKillSwitch: body.triggerKillSwitch,
+          killSwitchReason: body.killSwitchReason,
+          liquidateOpenPositionsOnKillSwitch:
+            body.liquidateOpenPositionsOnKillSwitch,
+        });
         return NextResponse.json({
           ok: true,
           controls,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
@@ -160,49 +221,53 @@ export async function handlePatternScannerPost(
             { status: 400 }
           );
         }
-        const monitorRes =
-          aiStockPatternAndPaperTradeEngine.monitorPositionPriceUpdate({
-            symbol: body.symbol,
-            price: body.price,
-            high: body.high,
-            low: body.low,
-            timestampIso: body.timestampIso,
-          });
+        const monitorRes = engine.monitorPositionPriceUpdate({
+          symbol: body.symbol,
+          price: body.price,
+          high: body.high,
+          low: body.low,
+          timestampIso: body.timestampIso,
+        });
         return NextResponse.json({
           ok: true,
           ...monitorRes,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
       case "RELOAD_PERSISTED_UNIVERSE": {
-        await aiStockPatternAndPaperTradeEngine.hydrateFromProductionSourcesAsync({
+        if (requireDurable) {
+          await engine.hydrateLifecycleForUserAsync(authUser.userId);
+        }
+        await engine.hydrateFromProductionSourcesAsync({
           forceReload: true,
         });
         return NextResponse.json({
           ok: true,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
       case "REFRESH_UNIVERSE": {
-        const refreshRes =
-          await aiStockPatternAndPaperTradeEngine.refreshProductionUniverseBatchAsync(
-            { batchSize: 25 }
-          );
+        const refreshRes = await engine.refreshProductionUniverseBatchAsync({
+          batchSize: 25,
+        });
         return NextResponse.json({
           ok: true,
           refresh: refreshRes,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
@@ -218,17 +283,15 @@ export async function handlePatternScannerPost(
             { status: 400 }
           );
         }
-        const refreshRes =
-          await aiStockPatternAndPaperTradeEngine.refreshSymbolsAsync(
-            targetSymbols
-          );
+        const refreshRes = await engine.refreshSymbolsAsync(targetSymbols);
         return NextResponse.json({
           ok: true,
           refresh: refreshRes,
-          snapshot: aiStockPatternAndPaperTradeEngine.getSnapshot(
-            new Date().toISOString(),
-            { includeAllUniverseStocks: false, limit: 120 }
-          ),
+          snapshot: engine.getSnapshot(new Date().toISOString(), {
+            includeAllUniverseStocks: false,
+            limit: 120,
+            userId: authUser.userId,
+          }),
         });
       }
 
@@ -244,6 +307,12 @@ export async function handlePatternScannerPost(
   } catch (err: unknown) {
     const authResp = authErrorToResponse(err);
     if (authResp) return authResp;
+    if (err instanceof LifecyclePersistenceError) {
+      return NextResponse.json(
+        { ok: false, code: err.code, error: err.message },
+        { status: err.statusCode }
+      );
+    }
     return NextResponse.json(
       {
         ok: false,

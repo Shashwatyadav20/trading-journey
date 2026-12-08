@@ -22,6 +22,7 @@ import type {
   DashboardRiskStatusBadge,
   KillSwitchLifecycleState,
 } from "../risk/centralizedRiskTypes";
+import type { CanonicalPriceStatus } from "../market/canonicalPriceTypes";
 
 export const PHASE20_LIVE_TRADING = false as const;
 export const PHASE20_BROKER_EXECUTION = false as const;
@@ -268,12 +269,62 @@ export interface Phase20AIExplanation {
   dataQualityAndTimestampSummary: string;
 }
 
+/** Phase 26.2.49 — Persistent Breakout-to-Retest Lifecycle States */
+export type BreakoutRetestLifecycleState =
+  | "BREAKOUT_WATCH"
+  | "BREAKOUT_CONFIRMED"
+  | "RETEST_PENDING"
+  | "RETEST_CONFIRMED"
+  | "RETEST_FAILED"
+  | "RETEST_EXPIRED";
+
+export type BreakoutRetestDirection = "BULLISH" | "BEARISH";
+
+export interface BreakoutRetestLifecycleRecord {
+  cycleId: string;
+  userId?: string | null;
+  symbol: string;
+  direction: BreakoutRetestDirection;
+  state: BreakoutRetestLifecycleState;
+  breakoutLevel: number;
+  retestToleranceInr: number;
+  currentLtp: number | null;
+  priceStatus: CanonicalPriceStatus;
+  quoteTimestampIso: string | null;
+  breakoutConfirmedAtIso: string | null;
+  breakoutConfirmedSessionDateIst: string | null;
+  retestTouchedAtIso: string | null;
+  retestConfirmedAtIso: string | null;
+  failedAtIso: string | null;
+  expiredAtIso: string | null;
+  sessionsElapsed: number;
+  sessionsRemaining: number;
+  maxSessions: number;
+  confirmationReason: string | null;
+  retestReason: string | null;
+  failureReason: string | null;
+  expiryReason: string | null;
+  updatedAtIso: string;
+  version: number;
+}
+
 export interface Phase20EvaluatedStockPatternRecord {
   symbol: string;
   companyName: string;
   exchange: string;
   sector: string | null;
   currentPrice: number | null;
+  ltp?: number | null;
+  priceStatus?: CanonicalPriceStatus;
+  quoteTimestampIso?: string | null;
+  retrievedAtIso?: string | null;
+  candleClose?: number | null;
+  bid?: number | null;
+  ask?: number | null;
+  priceSource?: string | null;
+  latestCompleted4hCandle?: Phase20OhlcvCandle | null;
+  inProgress4hCandle?: Phase20OhlcvCandle | null;
+  retestLifecycle?: BreakoutRetestLifecycleRecord | null;
   dailyChangePct: number | null;
   dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
   dataTimestampIso: string | null;
@@ -450,6 +501,9 @@ export interface Phase20PatternScannerSnapshot {
   /** Returned stocks in current page/query (default includes active patterns + paginated universe) */
   evaluatedStocks: Phase20EvaluatedStockPatternRecord[];
   totalEvaluatedUniverseCount: number;
+  breakoutCategoryRecords?: BreakoutRetestLifecycleRecord[];
+  retestCategoryRecords?: BreakoutRetestLifecycleRecord[];
+  retestHistoryRecords?: BreakoutRetestLifecycleRecord[];
   breakoutWatchlist: Phase20BreakoutWatchlistRow[];
   autoTradeVisibilityRows: Phase20AutoTradeVisibilityRow[];
   decisionAuditLog: Array<{

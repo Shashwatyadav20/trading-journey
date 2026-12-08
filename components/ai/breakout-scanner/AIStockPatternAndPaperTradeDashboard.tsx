@@ -353,6 +353,9 @@ export function AIStockPatternAndPaperTradeDashboard({
   const [watchlistStatusFilter, setWatchlistStatusFilter] = useState<
     "ALL" | Phase21ConsolidationLifecycleState
   >("ALL");
+  const [retestCategoryTab, setRetestCategoryTab] = useState<
+    "BREAKOUT" | "RETEST" | "HISTORY"
+  >("RETEST");
 
   const loadSnapshot = async () => {
     setLoading(true);
@@ -450,6 +453,47 @@ export function AIStockPatternAndPaperTradeDashboard({
       setError(
         err instanceof Error ? err.message : "Failed to update controls"
       );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRefreshSingleSymbol = async (symbol: string): Promise<void> => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { authenticatedFetch } = await import(
+        "../../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/ai/pattern-scanner", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "REFRESH_SYMBOL",
+          symbol,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        snapshot?: Phase20PatternScannerSnapshot;
+      };
+      if (!res.ok || !json.ok || !json.snapshot) {
+        throw new Error(json.error ?? `Failed to refresh ${symbol}`);
+      }
+      setSnapshot(json.snapshot);
+      dashboardDataStore.setModuleData("aiPatternScanner", json.snapshot);
+      const refreshed = json.snapshot.evaluatedStocks.find(
+        (s) => s.symbol === symbol
+      );
+      if (refreshed) {
+        setSelectedDetailStock(refreshed);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : `Failed to refresh ${symbol}`;
+      setError(msg);
+      dashboardDataStore.setModuleError("aiPatternScanner", msg);
     } finally {
       setLoading(false);
     }
@@ -1082,6 +1126,135 @@ export function AIStockPatternAndPaperTradeDashboard({
         )}
       </div>
 
+      {/* PHASE 26.2.49: BREAKOUT-TO-RETEST LIFECYCLE CATEGORIES */}
+      <div
+        data-testid="phase26249-breakout-retest-panel"
+        className="p-4 rounded-xl bg-[#0d1322] border border-cyan-500/30 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center gap-1.5">
+              <Activity className="w-4 h-4 text-cyan-400" />
+              <span>Breakout → Retest Lifecycle &amp; 5-Session Expiry</span>
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Confirmed breakouts leave Breakout and enter Retest (max 5 NSE trading sessions, excluding weekends &amp; holidays).
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] font-mono">
+            {(
+              [
+                {
+                  id: "BREAKOUT",
+                  label: `Breakout (${(snapshot.breakoutCategoryRecords ?? []).length})`,
+                },
+                {
+                  id: "RETEST",
+                  label: `Retest (${(snapshot.retestCategoryRecords ?? []).length})`,
+                },
+                {
+                  id: "HISTORY",
+                  label: `Expired/Failed (${(snapshot.retestHistoryRecords ?? []).length})`,
+                },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setRetestCategoryTab(t.id)}
+                className={`px-2.5 py-1 rounded border transition-colors ${
+                  retestCategoryTab === t.id
+                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50 font-bold"
+                    : "bg-slate-900 text-slate-400 border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {(() => {
+          const rows =
+            retestCategoryTab === "BREAKOUT"
+              ? snapshot.breakoutCategoryRecords ?? []
+              : retestCategoryTab === "RETEST"
+              ? snapshot.retestCategoryRecords ?? []
+              : snapshot.retestHistoryRecords ?? [];
+          if (rows.length === 0) {
+            return (
+              <div className="text-xs font-mono text-slate-500 py-2">
+                No stocks currently in {retestCategoryTab} category.
+              </div>
+            );
+          }
+          return (
+            <div className="overflow-x-auto">
+              <table className="w-full text-[11px] font-mono">
+                <thead>
+                  <tr className="text-slate-400 border-b border-slate-800 text-left">
+                    <th className="py-1.5 px-2">Symbol</th>
+                    <th className="py-1.5 px-2">Dir</th>
+                    <th className="py-1.5 px-2">State</th>
+                    <th className="py-1.5 px-2">Breakout Lvl</th>
+                    <th className="py-1.5 px-2">Current LTP</th>
+                    <th className="py-1.5 px-2">Tolerance</th>
+                    <th className="py-1.5 px-2">Session Expiry</th>
+                    <th className="py-1.5 px-2">Detail</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {rows.map((r) => (
+                    <tr key={r.cycleId} className="hover:bg-slate-900/50">
+                      <td className="py-1.5 px-2 font-bold text-cyan-300">
+                        {r.symbol}
+                      </td>
+                      <td className="py-1.5 px-2">{r.direction}</td>
+                      <td className="py-1.5 px-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            r.state === "RETEST_CONFIRMED"
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                              : r.state === "RETEST_PENDING"
+                              ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                              : r.state === "RETEST_EXPIRED" ||
+                                r.state === "RETEST_FAILED"
+                              ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                              : "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
+                          }`}
+                        >
+                          {r.state}
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-2">{fmtPrice(r.breakoutLevel)}</td>
+                      <td className="py-1.5 px-2">
+                        {fmtPrice(r.currentLtp)}{" "}
+                        <span className="text-[9px] text-slate-400">
+                          ({r.priceStatus})
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-2">
+                        ±{fmtPrice(r.retestToleranceInr)}
+                      </td>
+                      <td className="py-1.5 px-2">
+                        {r.sessionsRemaining}/{r.maxSessions} sessions left
+                      </td>
+                      <td className="py-1.5 px-2 text-slate-400 truncate max-w-[260px]">
+                        {r.expiryReason ??
+                          r.failureReason ??
+                          r.retestReason ??
+                          r.confirmationReason ??
+                          "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })()}
+      </div>
+
       {/* STOCK CARDS GRID + INTERACTIVE STOCK DETAIL PANEL */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left 7 Columns: Stock Cards Grid */}
@@ -1181,6 +1354,12 @@ export function AIStockPatternAndPaperTradeDashboard({
                     <div className="text-right font-mono">
                       <div className="text-sm font-bold text-slate-100">
                         {fmtPrice(stock.currentPrice)}
+                      </div>
+                      <div className="text-[9px] text-slate-400">
+                        {stock.priceStatus ?? stock.dataFreshness}
+                        {stock.quoteTimestampIso
+                          ? ` · ${stock.quoteTimestampIso.slice(11, 16)} UTC`
+                          : ""}
                       </div>
                       <div
                         className={`text-[10px] font-bold ${
@@ -1343,16 +1522,63 @@ export function AIStockPatternAndPaperTradeDashboard({
                     {selectedDetailStock.primaryPatternDetected}
                   </div>
                 </div>
-                <div className="text-right font-mono">
-                  <div className="text-sm font-bold text-slate-100">
-                    {fmtPrice(selectedDetailStock.currentPrice)}
+                <div className="text-right font-mono space-y-1">
+                  <div className="flex items-center justify-end gap-2">
+                    <div className="text-sm font-bold text-slate-100">
+                      {fmtPrice(selectedDetailStock.ltp ?? selectedDetailStock.currentPrice)}{" "}
+                      <span
+                        className={`text-[10px] ${
+                          selectedDetailStock.priceStatus === "LIVE"
+                            ? "text-emerald-300"
+                            : selectedDetailStock.priceStatus === "DELAYED"
+                            ? "text-cyan-300"
+                            : "text-amber-300"
+                        }`}
+                      >
+                        ({selectedDetailStock.priceStatus ?? selectedDetailStock.dataFreshness})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() =>
+                        void handleRefreshSingleSymbol(selectedDetailStock.symbol)
+                      }
+                      className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[10px] font-bold disabled:opacity-50"
+                    >
+                      Refresh Quote
+                    </button>
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    {selectedDetailStock.dataTimestampIso?.slice(0, 19) ??
+                    Quote:{" "}
+                    {selectedDetailStock.quoteTimestampIso?.slice(0, 19) ??
+                      selectedDetailStock.dataTimestampIso?.slice(0, 19) ??
                       "Unavailable"}
+                    {selectedDetailStock.retrievedAtIso
+                      ? ` · Refreshed: ${selectedDetailStock.retrievedAtIso.slice(0, 19)}`
+                      : ""}
+                    {selectedDetailStock.candleClose != null
+                      ? ` · Candle Close: ${fmtPrice(selectedDetailStock.candleClose)}`
+                      : ""}
+                  </div>
+                  <div className="text-[9px] text-slate-500">
+                    Provider: {selectedDetailStock.priceSource ?? "YAHOO_FINANCE_NSE"}
                   </div>
                 </div>
               </div>
+
+              {(selectedDetailStock.priceStatus === "STALE" ||
+                selectedDetailStock.priceStatus === "UNAVAILABLE" ||
+                selectedDetailStock.dataFreshness !== "FRESH") && (
+                <div
+                  data-testid="stale-price-warning-banner"
+                  className="p-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[11px] font-mono"
+                >
+                  Market Data Warning: {selectedDetailStock.symbol} quote is{" "}
+                  {selectedDetailStock.priceStatus ?? selectedDetailStock.dataFreshness}.
+                  Click Refresh Quote to fetch latest available data. Paper entries remain blocked on stale/unavailable quotes.
+                </div>
+              )}
 
               {/* Phase 21 Complete Lifecycle Stepper */}
               <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-1.5">

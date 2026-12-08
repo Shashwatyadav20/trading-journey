@@ -105,8 +105,11 @@ server.register(strategy03DataRoutes);
 
 // Graceful shutdown
 const closeListeners = ['SIGINT', 'SIGTERM'];
+let shutdownInFlight = false;
 closeListeners.forEach(signal => {
   process.on(signal, async () => {
+    if (shutdownInFlight) return;
+    shutdownInFlight = true;
     server.log.info(`${signal} signal received: closing HTTP server`);
     marketDataService.stop();
     scanScheduler.stop();
@@ -141,6 +144,15 @@ closeListeners.forEach(signal => {
         "./ai/breakout/FiveMinuteObservationScheduler"
       );
       fiveMinuteObservationScheduler.stop();
+    } catch {}
+    try {
+      const { getSingletonNseMarketDataRefreshEngine } = await import(
+        "./market/NseMarketDataRefreshEngine"
+      );
+      const stopRes = await getSingletonNseMarketDataRefreshEngine().stopSchedulerAsync(10_000);
+      if (stopRes.timedOut) {
+        server.log.warn("[MarketDataRefreshEngine] Shutdown drain timed out; uncommitted cursors preserved for restart recovery.");
+      }
     } catch {}
     try {
       await server.close();
@@ -284,6 +296,48 @@ const start = async () => {
       });
     } catch (aiUnivErr) {
       server.log.warn(`[AIUniverse] Failed to bootstrap production universe: ${aiUnivErr}`);
+    }
+
+    // ─── Step 2i: Initialize Singleton NSE Market Data Refresh Engine (data-only) ─
+    try {
+      const { getSingletonNseMarketDataRefreshEngine } = await import(
+        "./market/NseMarketDataRefreshEngine"
+      );
+      const { aiStockPatternAndPaperTradeEngine } = await import(
+        "./ai/breakout/AIStockPatternAndPaperTradeEngine"
+      );
+      const { paperTradingOperationsEngine } = await import(
+        "./paper/PaperTradingOperationsEngine"
+      );
+      const refreshEngine = getSingletonNseMarketDataRefreshEngine({
+        getUniverseSymbols: () =>
+          Array.from(
+            aiStockPatternAndPaperTradeEngine.getPersistedRowsBySymbol().keys()
+          ),
+        getOpenPositionSymbols: () =>
+          paperTradingOperationsEngine
+            .getOpenPositions()
+            .map((p) => p.symbol),
+        getExistingRow: (sym) =>
+          aiStockPatternAndPaperTradeEngine
+            .getPersistedRowsBySymbol()
+            .get(sym) ?? null,
+        upsertRow: (row) => {
+          aiStockPatternAndPaperTradeEngine
+            .getPersistedRowsBySymbol()
+            .set(row.symbol, row);
+        },
+      });
+      await refreshEngine.hydrateStateAsync();
+      const schedRes = refreshEngine.startScheduler({
+        intervalMs: 30_000,
+        enabled: process.env.ENABLE_NSE_MARKET_DATA_SCHEDULER === "true",
+      });
+      server.log.info(
+        `[MarketDataRefreshEngine] Initialized (schedulerStarted=${schedRes.started}, reason=${schedRes.reason}).`
+      );
+    } catch (mdErr) {
+      server.log.warn(`[MarketDataRefreshEngine] Startup initialization failed: ${mdErr}`);
     }
 
     // ─── Step 2h: Start Live Open-Position Paper Trading Monitor ─────────────

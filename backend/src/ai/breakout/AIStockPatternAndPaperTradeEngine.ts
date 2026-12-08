@@ -69,8 +69,19 @@ import {
   type Phase21CanonicalExitReason,
   type Phase21ConsolidationLifecycleState,
   type Phase21PaperPnlSummary,
+  type BreakoutRetestLifecycleRecord,
   type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
+import {
+  isTrustedPriceForPaperEntry,
+  type CanonicalPriceStatus,
+} from "../../../../lib/market/canonicalPriceTypes";
+import {
+  breakoutRetestLifecycleManager,
+  BreakoutRetestLifecycleManager,
+  LifecyclePersistenceError,
+  type EvaluateBreakoutRetestInput,
+} from "./BreakoutRetestLifecycleManager";
 import {
   AIUniverseProductionService,
   aiUniverseProductionService,
@@ -2104,6 +2115,13 @@ export interface Phase20StockEvaluationInput {
   exchange?: "NSE" | "BSE";
   sector?: string | null;
   currentPrice?: number | null;
+  priceStatus?: CanonicalPriceStatus;
+  quoteTimestampIso?: string | null;
+  bid?: number | null;
+  ask?: number | null;
+  priceSource?: string | null;
+  userId?: string | null;
+  requireDurableLifecyclePersistence?: boolean;
   dataTimestampIso?: string | null;
   dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
   aiStockScore?: number | null;
@@ -2117,6 +2135,7 @@ export class AIStockPatternAndPaperTradeEngine {
   private readonly autoPaperEngine: AutomatedBreakoutPaperTradingEngine;
   private readonly paperOpsEngine: PaperTradingOperationsEngine;
   private readonly riskEngine: CentralizedRiskManagementEngine;
+  private readonly lifecycleManager: BreakoutRetestLifecycleManager;
   private readonly thresholds: Phase20PatternThresholdsConfig;
 
   private patternDetectionEnabled = true;
@@ -2151,6 +2170,7 @@ export class AIStockPatternAndPaperTradeEngine {
     autoPaperEngine?: AutomatedBreakoutPaperTradingEngine;
     paperOpsEngine?: PaperTradingOperationsEngine;
     riskEngine?: CentralizedRiskManagementEngine;
+    lifecycleManager?: BreakoutRetestLifecycleManager;
     thresholds?: Partial<Phase20PatternThresholdsConfig>;
     autoPaperTradeEnabled?: boolean;
     preloadFromPersistedScan?: boolean;
@@ -2158,6 +2178,8 @@ export class AIStockPatternAndPaperTradeEngine {
     this.autoPaperEngine = options?.autoPaperEngine ?? defaultAutoPaperEngine;
     this.paperOpsEngine = options?.paperOpsEngine ?? defaultPaperOpsEngine;
     this.riskEngine = options?.riskEngine ?? defaultRiskEngine;
+    this.lifecycleManager =
+      options?.lifecycleManager ?? breakoutRetestLifecycleManager;
     this.thresholds = {
       ...DEFAULT_PHASE20_THRESHOLDS,
       ...(options?.thresholds ?? {}),
@@ -2231,6 +2253,7 @@ export class AIStockPatternAndPaperTradeEngine {
               row.currentPrice ??
               row.candles[row.candles.length - 1]?.close ??
               null,
+            requireDurableLifecyclePersistence: false,
             dataTimestampIso: row.dataTimestampIso,
             dataFreshness: row.dataFreshness,
             aiStockScore: row.priorityScore,
@@ -2285,6 +2308,7 @@ export class AIStockPatternAndPaperTradeEngine {
               row.currentPrice ??
               row.candles[row.candles.length - 1]?.close ??
               null,
+            requireDurableLifecyclePersistence: false,
             dataTimestampIso: row.dataTimestampIso,
             dataFreshness: row.dataFreshness,
             aiStockScore: row.priorityScore,
@@ -2762,9 +2786,20 @@ export class AIStockPatternAndPaperTradeEngine {
     return this.finalizeStockEvaluationContext(prep, execResult);
   }
 
+  public getLifecycleManager(): BreakoutRetestLifecycleManager {
+    return this.lifecycleManager;
+  }
+
+  public async hydrateLifecycleForUserAsync(
+    userId: string,
+    nowIso = new Date().toISOString()
+  ): Promise<{ hydrated: boolean; restoredCount: number; error: string | null }> {
+    return this.lifecycleManager.hydrateFromSupabaseAsync(userId, nowIso);
+  }
+
   /**
    * Async production scanner evaluation: routes confirmed setups through
-   * fail-closed atomic RPC persistence (`processBreakoutSignalAutomaticallyAsync`).
+   * fail-closed atomic paper persistence AND fail-closed durable lifecycle persistence.
    */
   public async evaluateStockAndOptionallyTriggerPaperTradeAsync(
     input: Phase20StockEvaluationInput,
@@ -2782,7 +2817,7 @@ export class AIStockPatternAndPaperTradeEngine {
           referenceNowIso
         )
       : null;
-    return this.finalizeStockEvaluationContext(prep, execResult);
+    return this.finalizeStockEvaluationContextAsync(prep, execResult);
   }
 
   private prepareStockEvaluationContext(
@@ -2821,9 +2856,18 @@ export class AIStockPatternAndPaperTradeEngine {
     const prevCandle =
       candles.length > 1 ? candles[candles.length - 2] : null;
     const currentPrice =
-      dataFreshness === "DATA_INVALID"
+      dataFreshness === "DATA_INVALID" ||
+      input.priceStatus === "UNAVAILABLE" ||
+      input.currentPrice === null
         ? null
         : round2(input.currentPrice ?? latestCandle?.close ?? 0);
+    const priceStatus: CanonicalPriceStatus =
+      input.priceStatus ??
+      (dataFreshness === "DATA_INVALID" || currentPrice === null
+        ? "UNAVAILABLE"
+        : dataFreshness === "STALE"
+        ? "STALE"
+        : "DELAYED");
 
     const dailyChangePct =
       currentPrice !== null &&
@@ -2983,7 +3027,10 @@ export class AIStockPatternAndPaperTradeEngine {
           detail: paperRejectionReason,
           nowIso: referenceNowIso,
         });
-      } else if (dataFreshness !== "FRESH") {
+      } else if (
+        dataFreshness !== "FRESH" ||
+        !isTrustedPriceForPaperEntry(priceStatus, currentPrice)
+      ) {
         autoTradeVisibilityStatus = "ORDER REJECTED";
         paperRejectionReason =
           "DATA_INVALID_OR_STALE: Never create a paper order with stale or invalid data.";
@@ -3071,6 +3118,7 @@ export class AIStockPatternAndPaperTradeEngine {
       exchange,
       candles,
       currentPrice,
+      priceStatus,
       dailyChangePct,
       dataFreshness,
       latestCandle,
@@ -3091,13 +3139,14 @@ export class AIStockPatternAndPaperTradeEngine {
     };
   }
 
-  private finalizeStockEvaluationContext(
+  private finalizeStockEvaluationContextBase(
     prep: ReturnType<AIStockPatternAndPaperTradeEngine["prepareStockEvaluationContext"]>,
     execResult: ReturnType<AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]> | null
   ): {
-    record: Phase20EvaluatedStockPatternRecord;
+    recordWithoutLifecycle: Omit<Phase20EvaluatedStockPatternRecord, "retestLifecycle">;
+    lifecycleEvalInput: EvaluateBreakoutRetestInput | null;
     paperTradeTriggered: boolean;
-    paperTradeId: string | null;
+    activePaperTradeId: string | null;
     paperRejectionReason: string | null;
   } {
     const {
@@ -3108,6 +3157,7 @@ export class AIStockPatternAndPaperTradeEngine {
       exchange,
       candles,
       currentPrice,
+      priceStatus,
       dailyChangePct,
       dataFreshness,
       latestCandle,
@@ -3487,12 +3537,66 @@ export class AIStockPatternAndPaperTradeEngine {
         ? "REJECTED"
         : "NONE";
 
-    const record: Phase20EvaluatedStockPatternRecord = {
+    const breakoutLevelForLifecycle =
+      consolidation.consolidationHigh ??
+      previousDayBreakout.previousDayHigh ??
+      currentPrice ??
+      0;
+    const isBreakoutConfirmedForLifecycle =
+      breakoutConfirmation.qualified ||
+      breakoutConfirmation.lifecycleState === "CONFIRMED" ||
+      consolidationLifecycleState === "BREAKOUT_CONFIRMED";
+    const lifecycleDirection =
+      breakoutConfirmation.setupType === "BEARISH_BREAKOUT" ||
+      breakoutConfirmation.setupType === "BEARISH_RETEST"
+        ? "BEARISH"
+        : "BULLISH";
+    const shouldTrackLifecycle =
+      breakoutLevelForLifecycle > 0 &&
+      (isBreakoutConfirmedForLifecycle ||
+        consolidationLifecycleState === "BREAKOUT_READY" ||
+        breakoutConfirmation.lifecycleState === "BREAKOUT_READY" ||
+        consolidation.detected);
+    const lifecycleEvalInput: EvaluateBreakoutRetestInput | null =
+      shouldTrackLifecycle
+        ? {
+            userId: input.userId ?? null,
+            symbol,
+            direction: lifecycleDirection,
+            breakoutLevel: breakoutLevelForLifecycle,
+            isBreakoutConfirmed: isBreakoutConfirmedForLifecycle,
+            breakoutConfirmedAtIso:
+              breakoutConfirmation.confirmationTimestampIso ??
+              breakoutConfirmation.breakoutCandle?.timestampIso ??
+              input.dataTimestampIso ??
+              referenceNowIso,
+            confirmationReason:
+              aiExplanation.breakoutConfirmationPriceSummary ?? null,
+            candles,
+            currentLtp: currentPrice,
+            priceStatus,
+            quoteTimestampIso:
+              input.quoteTimestampIso ?? input.dataTimestampIso ?? null,
+            nowIso: referenceNowIso,
+          }
+        : null;
+
+    const recordWithoutLifecycle: Omit<
+      Phase20EvaluatedStockPatternRecord,
+      "retestLifecycle"
+    > = {
       symbol,
       companyName,
       exchange,
       sector: input.sector ?? null,
       currentPrice,
+      priceStatus,
+      quoteTimestampIso:
+        input.quoteTimestampIso ?? input.dataTimestampIso ?? null,
+      candleClose: latestCandle?.close ?? null,
+      bid: input.bid ?? null,
+      ask: input.ask ?? null,
+      priceSource: input.priceSource ?? null,
       dailyChangePct,
       dataFreshness,
       dataTimestampIso:
@@ -3556,16 +3660,86 @@ export class AIStockPatternAndPaperTradeEngine {
       realizedPnlPct: latestClosedPos?.realizedPnlPct ?? null,
     };
 
-    this.evaluatedBySymbol.set(symbol, record);
+    return {
+      recordWithoutLifecycle,
+      lifecycleEvalInput,
+      paperTradeTriggered,
+      activePaperTradeId,
+      paperRejectionReason,
+    };
+  }
+
+  private finalizeStockEvaluationContext(
+    prep: ReturnType<AIStockPatternAndPaperTradeEngine["prepareStockEvaluationContext"]>,
+    execResult: ReturnType<AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]> | null
+  ): {
+    record: Phase20EvaluatedStockPatternRecord;
+    paperTradeTriggered: boolean;
+    paperTradeId: string | null;
+    paperRejectionReason: string | null;
+  } {
+    const base = this.finalizeStockEvaluationContextBase(prep, execResult);
+    const retestLifecycle = base.lifecycleEvalInput
+      ? this.lifecycleManager.evaluate(base.lifecycleEvalInput)
+      : null;
+    const record: Phase20EvaluatedStockPatternRecord = {
+      ...base.recordWithoutLifecycle,
+      retestLifecycle,
+    };
+    this.evaluatedBySymbol.set(prep.symbol, record);
     if (!this.isPreloadingBulk) {
       this.invalidateSnapshotCache();
     }
-
     return {
       record,
-      paperTradeTriggered,
-      paperTradeId: activePaperTradeId,
-      paperRejectionReason,
+      paperTradeTriggered: base.paperTradeTriggered,
+      paperTradeId: base.activePaperTradeId,
+      paperRejectionReason: base.paperRejectionReason,
+    };
+  }
+
+  private async finalizeStockEvaluationContextAsync(
+    prep: ReturnType<AIStockPatternAndPaperTradeEngine["prepareStockEvaluationContext"]>,
+    execResult: ReturnType<AutomatedBreakoutPaperTradingEngine["processBreakoutSignalAutomatically"]> | null
+  ): Promise<{
+    record: Phase20EvaluatedStockPatternRecord;
+    paperTradeTriggered: boolean;
+    paperTradeId: string | null;
+    paperRejectionReason: string | null;
+  }> {
+    const base = this.finalizeStockEvaluationContextBase(prep, execResult);
+    let retestLifecycle: BreakoutRetestLifecycleRecord | null = null;
+    if (base.lifecycleEvalInput) {
+      const requireDurable =
+        prep.input.requireDurableLifecyclePersistence !== false;
+      const persistRes = await this.lifecycleManager.evaluateAndPersistAsync(
+        base.lifecycleEvalInput,
+        { requireDurablePersistence: requireDurable }
+      );
+      if (persistRes.blockedByPersistence) {
+        this.evaluatedBySymbol.delete(prep.symbol);
+        this.invalidateSnapshotCache();
+        throw new LifecyclePersistenceError(
+          persistRes.error ??
+            "Durable breakout/retest persistence failed; transition blocked."
+        );
+      }
+      retestLifecycle = persistRes.record;
+    }
+
+    const record: Phase20EvaluatedStockPatternRecord = {
+      ...base.recordWithoutLifecycle,
+      retestLifecycle,
+    };
+    this.evaluatedBySymbol.set(prep.symbol, record);
+    if (!this.isPreloadingBulk) {
+      this.invalidateSnapshotCache();
+    }
+    return {
+      record,
+      paperTradeTriggered: base.paperTradeTriggered,
+      paperTradeId: base.activePaperTradeId,
+      paperRejectionReason: base.paperRejectionReason,
     };
   }
 
@@ -4216,6 +4390,7 @@ export class AIStockPatternAndPaperTradeEngine {
     options?: {
       includeAllUniverseStocks?: boolean;
       limit?: number;
+      userId?: string | null;
     }
   ): Phase20PatternScannerSnapshot {
     this.assertSafetyInvariants();
@@ -4233,11 +4408,17 @@ export class AIStockPatternAndPaperTradeEngine {
             ? fullStocks.slice(0, options.limit)
             : fullStocks
           : fullStocks.slice(0, options?.limit ?? 250);
+      const cachedLifecycleViews = this.lifecycleManager.getCategoryViews(
+        options?.userId
+      );
       return {
         ...this.cachedFullSnapshot,
         generatedAtIso: nowIso,
         controls: this.getControlState(nowIso),
         evaluatedStocks: returnedStocks,
+        breakoutCategoryRecords: cachedLifecycleViews.breakoutCategory,
+        retestCategoryRecords: cachedLifecycleViews.retestCategory,
+        retestHistoryRecords: cachedLifecycleViews.retestHistory,
       };
     }
 
@@ -4524,6 +4705,10 @@ export class AIStockPatternAndPaperTradeEngine {
       return (b.aiStockScore ?? -1) - (a.aiStockScore ?? -1);
     });
 
+    const lifecycleViews = this.lifecycleManager.getCategoryViews(
+      options?.userId
+    );
+
     const fullSnapshot: Phase20PatternScannerSnapshot = {
       version: "PHASE20_AI_STOCK_PATTERN_SCANNER_V1",
       phase21Version: "PHASE21_FULL_UNIVERSE_CONSOLIDATION_PAPER_LIFECYCLE_V1",
@@ -4535,6 +4720,9 @@ export class AIStockPatternAndPaperTradeEngine {
       universeTelemetry: this.buildCurrentUniverseTelemetry(),
       evaluatedStocks: sortedForUi,
       totalEvaluatedUniverseCount: allUniverseRecords.length,
+      breakoutCategoryRecords: lifecycleViews.breakoutCategory,
+      retestCategoryRecords: lifecycleViews.retestCategory,
+      retestHistoryRecords: lifecycleViews.retestHistory,
       breakoutWatchlist,
       autoTradeVisibilityRows: visibilityRows,
       decisionAuditLog: [...this.decisionAuditLog],

@@ -12,7 +12,7 @@ import { Phase25MarketSessionStatus } from "../types";
  */
 
 // List of official NSE Trading Holidays (YYYY-MM-DD in IST)
-const NSE_TRADING_HOLIDAYS: Set<string> = new Set([
+export const NSE_TRADING_HOLIDAYS: Set<string> = new Set([
   "2026-01-26", // Republic Day
   "2026-03-03", // Holi
   "2026-03-27", // Good Friday

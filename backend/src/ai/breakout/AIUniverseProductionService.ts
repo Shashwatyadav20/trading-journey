@@ -9,6 +9,11 @@ import type {
   Phase20OhlcvCandle,
   Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
+import type { CanonicalNsePriceQuote } from "../../../../lib/market/canonicalPriceTypes";
+import {
+  buildCanonicalNseQuoteFromYahooMeta,
+  type YahooMetaLike,
+} from "../../market/canonicalNsePrice";
 import { evaluateNseMarketSession } from "./AIUniverseScannerEngine";
 
 export interface PersistedUniverseStockRow {
@@ -230,6 +235,7 @@ export async function fetchYahoo4hCandlesForSymbol(
   candles: Phase20OhlcvCandle[];
   currentPrice: number | null;
   lastTimestampIso: string | null;
+  canonicalQuote?: CanonicalNsePriceQuote;
 }> {
   const clean = symbol.trim().toUpperCase();
   const yahooSym = encodeURIComponent(`${clean}.NS`);
@@ -251,7 +257,7 @@ export async function fetchYahoo4hCandlesForSymbol(
   const json = (await res.json()) as {
     chart?: {
       result?: Array<{
-        meta?: { regularMarketPrice?: number };
+        meta?: YahooMetaLike;
         timestamp?: number[];
         indicators?: {
           quote?: Array<{
@@ -312,16 +318,23 @@ export async function fetchYahoo4hCandlesForSymbol(
   );
 
   const lastCandle = candles[candles.length - 1];
-  const currentPrice =
-    typeof result.meta?.regularMarketPrice === "number" &&
-    Number.isFinite(result.meta.regularMarketPrice)
-      ? result.meta.regularMarketPrice
-      : lastCandle?.close ?? null;
+  const canonicalQuote = buildCanonicalNseQuoteFromYahooMeta({
+    requestedSymbol: clean,
+    meta: result.meta,
+    candleClose: lastCandle?.close ?? null,
+    candleTimestampIso: lastCandle?.timestampIso ?? null,
+    provider: "YAHOO_FINANCE_NSE",
+  });
 
   return {
     candles,
-    currentPrice,
-    lastTimestampIso: lastCandle?.timestampIst ?? lastCandle?.timestampIso ?? null,
+    currentPrice: canonicalQuote.ltp,
+    lastTimestampIso:
+      canonicalQuote.quoteTimestampIso ??
+      lastCandle?.timestampIst ??
+      lastCandle?.timestampIso ??
+      null,
+    canonicalQuote,
   };
 }
 
@@ -343,6 +356,7 @@ export async function fetchYahoo5mCandlesForSymbol(
   currentPrice: number | null;
   lastTimestampIso: string | null;
   dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  canonicalQuote?: CanonicalNsePriceQuote;
 }> {
   const clean = symbol.trim().toUpperCase();
   const yahooSym = encodeURIComponent(`${clean}.NS`);
@@ -364,7 +378,7 @@ export async function fetchYahoo5mCandlesForSymbol(
   const json = (await res.json()) as {
     chart?: {
       result?: Array<{
-        meta?: { regularMarketPrice?: number };
+        meta?: YahooMetaLike;
         timestamp?: number[];
         indicators?: {
           quote?: Array<{
@@ -444,20 +458,28 @@ export async function fetchYahoo5mCandlesForSymbol(
   const lastBar = candles5m[candles5m.length - 1];
   const lastMs = Date.parse(lastBar.timestampIso);
   const ageHours = (nowMs - lastMs) / 3_600_000;
-  const dataFreshness: "FRESH" | "STALE" | "DATA_INVALID" =
-    ageHours <= DEFAULT_MAX_FRESH_AGE_HOURS ? "FRESH" : "STALE";
+  const canonicalQuote = buildCanonicalNseQuoteFromYahooMeta({
+    requestedSymbol: clean,
+    meta: result.meta,
+    candleClose: lastBar.close,
+    candleTimestampIso: lastBar.timestampIso,
+    nowMs,
+    provider: "YAHOO_FINANCE_NSE",
+  });
 
-  const currentPrice =
-    typeof result.meta?.regularMarketPrice === "number" &&
-    Number.isFinite(result.meta.regularMarketPrice)
-      ? result.meta.regularMarketPrice
-      : lastBar.close;
+  const dataFreshness: "FRESH" | "STALE" | "DATA_INVALID" =
+    canonicalQuote.status === "UNAVAILABLE"
+      ? "DATA_INVALID"
+      : canonicalQuote.status === "STALE" || ageHours > DEFAULT_MAX_FRESH_AGE_HOURS
+        ? "STALE"
+        : "FRESH";
 
   return {
     candles5m,
-    currentPrice,
-    lastTimestampIso: lastBar.timestampIso,
+    currentPrice: canonicalQuote.ltp,
+    lastTimestampIso: canonicalQuote.quoteTimestampIso ?? lastBar.timestampIso,
     dataFreshness,
+    canonicalQuote,
   };
 }
 

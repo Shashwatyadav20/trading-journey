@@ -2,6 +2,11 @@ import {
   AutomatedBreakoutPaperTradingEngine,
   automatedBreakoutPaperTradingEngine as defaultAutoPaperEngine,
 } from "./AutomatedBreakoutPaperTradingEngine";
+import {
+  buildCanonicalNseQuoteFromYahooMeta,
+  type YahooMetaLike,
+} from "../market/canonicalNsePrice";
+import type { CanonicalNsePriceQuote } from "../../../lib/market/canonicalPriceTypes";
 
 export interface LiveIntradayPricePoint {
   timestampIso: string;
@@ -14,6 +19,7 @@ export interface LiveQuoteFetchResult {
   timestampIso: string;
   intradayPoints: LiveIntradayPricePoint[];
   source: string;
+  canonicalQuote?: CanonicalNsePriceQuote;
 }
 
 export type LivePaperQuoteFetcher = (
@@ -45,10 +51,7 @@ export async function fetchYahooLiveQuoteForNseSymbol(
   const json = (await res.json()) as {
     chart?: {
       result?: Array<{
-        meta?: {
-          regularMarketPrice?: number;
-          regularMarketTime?: number;
-        };
+        meta?: YahooMetaLike;
         timestamp?: number[];
         indicators?: {
           quote?: Array<{
@@ -80,23 +83,29 @@ export async function fetchYahooLiveQuoteForNseSymbol(
     }
   }
 
-  const metaPrice = result?.meta?.regularMarketPrice;
-  const metaTimeSec = result?.meta?.regularMarketTime;
   const lastBar = intradayPoints[intradayPoints.length - 1];
+  const canonicalQuote = buildCanonicalNseQuoteFromYahooMeta({
+    requestedSymbol: clean,
+    meta: result?.meta,
+    candleClose: lastBar?.price ?? null,
+    candleTimestampIso: lastBar?.timestampIso ?? null,
+    provider: "YAHOO_FINANCE_NSE",
+  });
 
-  const price =
-    typeof metaPrice === "number" && Number.isFinite(metaPrice) && metaPrice > 0
-      ? Math.round(metaPrice * 100) / 100
-      : lastBar?.price ?? NaN;
-
-  if (!Number.isFinite(price) || price <= 0) {
-    throw new Error(`No valid live market price returned for ${clean}`);
+  if (
+    canonicalQuote.status === "UNAVAILABLE" ||
+    canonicalQuote.ltp === null ||
+    !canonicalQuote.quoteTimestampIso
+  ) {
+    throw new Error(
+      `No valid canonical live market price returned for ${clean}: ${
+        canonicalQuote.rejectionReason ?? "UNAVAILABLE"
+      }`
+    );
   }
 
-  const timestampIso =
-    typeof metaTimeSec === "number" && Number.isFinite(metaTimeSec)
-      ? new Date(metaTimeSec * 1000).toISOString()
-      : lastBar?.timestampIso ?? new Date().toISOString();
+  const price = canonicalQuote.ltp;
+  const timestampIso = canonicalQuote.quoteTimestampIso;
 
   // Append latest market price point if newer than last bar
   if (!lastBar || timestampIso > lastBar.timestampIso) {
@@ -108,7 +117,8 @@ export async function fetchYahooLiveQuoteForNseSymbol(
     price,
     timestampIso,
     intradayPoints: intradayPoints.slice(-120),
-    source: "YAHOO_FINANCE_LIVE",
+    source: canonicalQuote.provider,
+    canonicalQuote,
   };
 }
 
