@@ -26,6 +26,7 @@ import {
   PHASE15_REAL_BROKER_ORDERS,
   type Phase15AutomatedPaperSnapshot,
 } from "../../lib/paper/automatedBreakoutPaperTypes";
+import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 
 function fmtInr(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -112,11 +113,16 @@ export function AutomatedBreakoutPaperDashboard({
 }: {
   initialSnapshot?: Phase15AutomatedPaperSnapshot;
 }) {
+  const cachedEntry = !initialSnapshot
+    ? dashboardDataStore.getModuleEntry<Phase15AutomatedPaperSnapshot>(
+        "autoBreakoutPaper"
+      )
+    : null;
   const [snapshot, setSnapshot] = useState<Phase15AutomatedPaperSnapshot>(
-    initialSnapshot ?? DEFAULT_PHASE15_SNAPSHOT
+    initialSnapshot ?? cachedEntry?.data ?? DEFAULT_PHASE15_SNAPSHOT
   );
   const [loading, setLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadSnapshot = async () => {
@@ -134,14 +140,21 @@ export function AutomatedBreakoutPaperDashboard({
         throw new Error(json.error ?? "Failed to fetch Automated Breakout Paper snapshot");
       }
       if (json.snapshot) {
-        setSnapshot(json.snapshot as Phase15AutomatedPaperSnapshot);
+        const nextSnap = json.snapshot as Phase15AutomatedPaperSnapshot;
+        setSnapshot(nextSnap);
+        if (!initialSnapshot) {
+          dashboardDataStore.setModuleData("autoBreakoutPaper", nextSnap);
+        }
       }
     } catch (err: unknown) {
-      setError(
+      const msg =
         err instanceof Error
           ? err.message
-          : "Failed to load Automated Breakout Paper dashboard"
-      );
+          : "Failed to load Automated Breakout Paper dashboard";
+      setError(msg);
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleError("autoBreakoutPaper", msg);
+      }
     } finally {
       setLoading(false);
     }

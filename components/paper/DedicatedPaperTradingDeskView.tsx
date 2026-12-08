@@ -33,6 +33,7 @@ import {
   authenticatedFetch,
   ApiClientError,
 } from "../../lib/auth/authenticatedFetch";
+import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 import {
   PHASE15_BROKER_EXECUTION,
   PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
@@ -261,6 +262,21 @@ function formatDataFreshnessLabel(
   };
 }
 
+interface CachedDedicatedPaperDeskState {
+  snapshot: Phase15AutomatedPaperSnapshot;
+  scannerControls: Phase22ScannerMonitoringStatus;
+  fiveMinuteObservation: {
+    observationOnly: boolean;
+    paperTradeExecutionDisabled: boolean;
+    schedulerExecutionEnabled: boolean;
+  };
+  intradaySeriesBySymbol: Record<string, PaperChartPricePoint[]>;
+  feedConnection: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+  lastLiveSyncIso: string | null;
+  dataStatus: "LOADED" | "NOT LOADED" | "STALE" | "ERROR";
+  lastManualRefreshIso: string | null;
+}
+
 export function DedicatedPaperTradingDeskView({
   initialSnapshot,
   initialScannerControls,
@@ -270,45 +286,56 @@ export function DedicatedPaperTradingDeskView({
   initialScannerControls?: Partial<Phase22ScannerMonitoringStatus>;
   initialFilter?: Phase22PaperStockFilter;
 }) {
+  const cachedEntry = !initialSnapshot
+    ? dashboardDataStore.getModuleEntry<CachedDedicatedPaperDeskState>(
+        "dedicatedPaperDesk"
+      )
+    : null;
+  const cachedData = cachedEntry?.data ?? null;
+
   const [snapshot, setSnapshot] = useState<Phase15AutomatedPaperSnapshot>(
-    initialSnapshot ?? DEFAULT_EMPTY_DESK_SNAPSHOT
+    initialSnapshot ?? cachedData?.snapshot ?? DEFAULT_EMPTY_DESK_SNAPSHOT
   );
   const [scannerControls, setScannerControls] =
-    useState<Phase22ScannerMonitoringStatus>({
-      autoPaperTradeEnabled:
-        initialScannerControls?.autoPaperTradeEnabled ??
-        initialSnapshot?.autoPaperTradingEnabled ??
-        false,
-      patternDetectionEnabled:
-        initialScannerControls?.patternDetectionEnabled ?? true,
-      breakoutMonitoringEnabled:
-        initialScannerControls?.breakoutMonitoringEnabled ?? true,
-      entriesPaused:
-        initialScannerControls?.entriesPaused ??
-        initialSnapshot?.entriesPaused ??
-        false,
-      killSwitchActive:
-        initialScannerControls?.killSwitchActive ??
-        initialSnapshot?.killSwitchActive ??
-        false,
-      killSwitchState:
-        initialScannerControls?.killSwitchState ??
-        initialSnapshot?.killSwitchState ??
-        "ARMED",
-    });
+    useState<Phase22ScannerMonitoringStatus>(() =>
+      cachedData?.scannerControls ?? {
+        autoPaperTradeEnabled:
+          initialScannerControls?.autoPaperTradeEnabled ??
+          initialSnapshot?.autoPaperTradingEnabled ??
+          false,
+        patternDetectionEnabled:
+          initialScannerControls?.patternDetectionEnabled ?? true,
+        breakoutMonitoringEnabled:
+          initialScannerControls?.breakoutMonitoringEnabled ?? true,
+        entriesPaused:
+          initialScannerControls?.entriesPaused ??
+          initialSnapshot?.entriesPaused ??
+          false,
+        killSwitchActive:
+          initialScannerControls?.killSwitchActive ??
+          initialSnapshot?.killSwitchActive ??
+          false,
+        killSwitchState:
+          initialScannerControls?.killSwitchState ??
+          initialSnapshot?.killSwitchState ??
+          "ARMED",
+      }
+    );
 
   const [loading, setLoading] = useState<boolean>(false);
   const [fiveMinuteObservation, setFiveMinuteObservation] = useState<{
     observationOnly: boolean;
     paperTradeExecutionDisabled: boolean;
     schedulerExecutionEnabled: boolean;
-  }>({
-    observationOnly: true,
-    paperTradeExecutionDisabled: true,
-    schedulerExecutionEnabled: false,
-  });
+  }>(
+    cachedData?.fiveMinuteObservation ?? {
+      observationOnly: true,
+      paperTradeExecutionDisabled: true,
+      schedulerExecutionEnabled: false,
+    }
+  );
   const [actionLoading, setActionLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [activeFilter, setActiveFilter] =
@@ -320,11 +347,12 @@ export function DedicatedPaperTradingDeskView({
     | { kind: "CLOSED"; trade: Phase15ClosedTradeJournalRecord }
     | null
   >(() => {
-    if (initialSnapshot && initialSnapshot.openPaperPositions.length > 0) {
-      return { kind: "OPEN", trade: initialSnapshot.openPaperPositions[0] };
+    const seedSnap = initialSnapshot ?? cachedData?.snapshot ?? null;
+    if (seedSnap && seedSnap.openPaperPositions.length > 0) {
+      return { kind: "OPEN", trade: seedSnap.openPaperPositions[0] };
     }
-    if (initialSnapshot && initialSnapshot.tradeHistory.length > 0) {
-      return { kind: "CLOSED", trade: initialSnapshot.tradeHistory[0] };
+    if (seedSnap && seedSnap.tradeHistory.length > 0) {
+      return { kind: "CLOSED", trade: seedSnap.tradeHistory[0] };
     }
     return null;
   });
@@ -332,11 +360,13 @@ export function DedicatedPaperTradingDeskView({
 
   const [intradaySeriesBySymbol, setIntradaySeriesBySymbol] = useState<
     Record<string, PaperChartPricePoint[]>
-  >({});
+  >(cachedData?.intradaySeriesBySymbol ?? {});
   const [feedConnection, setFeedConnection] = useState<
     "CONNECTED" | "RECONNECTING" | "DISCONNECTED"
-  >("CONNECTED");
-  const [lastLiveSyncIso, setLastLiveSyncIso] = useState<string | null>(null);
+  >(cachedData?.feedConnection ?? "CONNECTED");
+  const [lastLiveSyncIso, setLastLiveSyncIso] = useState<string | null>(
+    cachedData?.lastLiveSyncIso ?? null
+  );
   const [priceTickDirection, setPriceTickDirection] = useState<
     Record<string, "UP" | "DOWN" | "FLAT">
   >({});
@@ -416,6 +446,53 @@ export function DedicatedPaperTradingDeskView({
       });
     }
 
+    const nextLastLiveSync =
+      payload.feedStatus?.lastSyncAtIso ??
+      payload.serverTimestampIso ??
+      nextSnap.generatedAtIso;
+    const nextFeedConn =
+      payload.feedStatus?.connectionStatus ?? feedConnection;
+    const nextScannerControls = payload.scannerControls ?? {
+      ...scannerControls,
+      autoPaperTradeEnabled: nextSnap.autoPaperTradingEnabled,
+      entriesPaused: nextSnap.entriesPaused,
+      killSwitchActive: nextSnap.killSwitchActive,
+      killSwitchState: nextSnap.killSwitchState,
+    };
+    const nextFiveMin = payload.fiveMinuteObservation
+      ? {
+          observationOnly:
+            payload.fiveMinuteObservation.observationOnly !== false,
+          paperTradeExecutionDisabled:
+            payload.fiveMinuteObservation.paperTradeExecutionDisabled !== false,
+          schedulerExecutionEnabled:
+            payload.fiveMinuteObservation.schedulerExecutionEnabled === true,
+        }
+      : fiveMinuteObservation;
+    const hasStalePos = (nextSnap.openPaperPositions ?? []).some(
+      (p) => p.dataFreshness !== "FRESH"
+    );
+    const nextDataStatus: "LOADED" | "STALE" = hasStalePos ? "STALE" : "LOADED";
+    const nowIso = new Date().toISOString();
+
+    if (!initialSnapshot) {
+      dashboardDataStore.setModuleData<CachedDedicatedPaperDeskState>(
+        "dedicatedPaperDesk",
+        {
+          snapshot: nextSnap,
+          scannerControls: nextScannerControls,
+          fiveMinuteObservation: nextFiveMin,
+          intradaySeriesBySymbol:
+            payload.intradaySeriesBySymbol ?? intradaySeriesBySymbol,
+          feedConnection: nextFeedConn,
+          lastLiveSyncIso: nextLastLiveSync,
+          dataStatus: nextDataStatus,
+          lastManualRefreshIso: nowIso,
+        },
+        nowIso
+      );
+    }
+
     const curSelected = selectedTradeRef.current;
     if (curSelected) {
       if (curSelected.kind === "OPEN") {
@@ -454,13 +531,17 @@ export function DedicatedPaperTradingDeskView({
   };
 
   const [hasLoadedData, setHasLoadedData] = useState<boolean>(
-    Boolean(initialSnapshot)
+    Boolean(initialSnapshot ?? cachedData?.snapshot)
   );
   const [dataStatus, setDataStatus] = useState<
     "LOADED" | "NOT LOADED" | "STALE" | "ERROR"
-  >(initialSnapshot ? "LOADED" : "NOT LOADED");
+  >(
+    initialSnapshot
+      ? "LOADED"
+      : cachedData?.dataStatus ?? "NOT LOADED"
+  );
   const [lastManualRefreshIso, setLastManualRefreshIso] = useState<string | null>(
-    initialSnapshot?.generatedAtIso ?? null
+    initialSnapshot?.generatedAtIso ?? cachedData?.lastManualRefreshIso ?? null
   );
   const inFlightManualFetchRef = useRef<boolean>(false);
   const lastErrorRef = useRef<string | null>(null);
@@ -560,6 +641,9 @@ export function DedicatedPaperTradingDeskView({
       setErrorOnce(msg);
       setDataStatus((prev) => (hasLoadedData ? prev : "ERROR"));
       setFeedConnection("DISCONNECTED");
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleError("dedicatedPaperDesk", msg);
+      }
     } finally {
       clearTimeout(timer);
       inFlightManualFetchRef.current = false;

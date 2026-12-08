@@ -27,6 +27,7 @@ import {
   type Phase14RiskControlSnapshot,
   type WatchdogComponentHealth,
 } from "../../lib/risk/centralizedRiskTypes";
+import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 
 function fmtInr(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -187,12 +188,17 @@ export function RiskEmergencyControlDashboard({
 }: {
   initialSnapshot?: Phase14RiskControlSnapshot;
 }) {
+  const cachedEntry = !initialSnapshot
+    ? dashboardDataStore.getModuleEntry<Phase14RiskControlSnapshot>(
+        "riskEmergencyControl"
+      )
+    : null;
   const [snapshot, setSnapshot] = useState<Phase14RiskControlSnapshot>(
-    initialSnapshot ?? DEFAULT_PHASE14_SNAPSHOT
+    initialSnapshot ?? cachedEntry?.data ?? DEFAULT_PHASE14_SNAPSHOT
   );
   const [loading, setLoading] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
 
   // Kill Switch Reset Form
   const [resetReason, setResetReason] = useState<string>("");
@@ -216,12 +222,19 @@ export function RiskEmergencyControlDashboard({
         throw new Error(json.error ?? "Failed to load Phase 14 Risk Control");
       }
       if (json.snapshot) {
-        setSnapshot(json.snapshot as Phase14RiskControlSnapshot);
+        const nextSnap = json.snapshot as Phase14RiskControlSnapshot;
+        setSnapshot(nextSnap);
+        if (!initialSnapshot) {
+          dashboardDataStore.setModuleData("riskEmergencyControl", nextSnap);
+        }
       }
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : "Failed to fetch risk control state"
-      );
+      const msg =
+        err instanceof Error ? err.message : "Failed to fetch risk control state";
+      setError(msg);
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleError("riskEmergencyControl", msg);
+      }
     } finally {
       setLoading(false);
     }

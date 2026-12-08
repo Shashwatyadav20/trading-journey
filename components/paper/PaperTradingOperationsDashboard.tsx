@@ -29,6 +29,7 @@ import { AI_BREAKOUT_AUTO_PAPER_ENABLED } from "../../lib/ai/aiBreakoutPaperStor
 import { RiskEmergencyControlDashboard } from "../risk/RiskEmergencyControlDashboard";
 import { AutomatedBreakoutPaperDashboard } from "./AutomatedBreakoutPaperDashboard";
 import { PaperTradingPerformanceValidationDashboard } from "./PaperTradingPerformanceValidationDashboard";
+import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 
 function fmtInr(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -168,11 +169,16 @@ export function PaperTradingOperationsDashboard({
 }: {
   initialSnapshot?: PaperTradingOperationsSnapshot;
 }) {
+  const cachedEntry = !initialSnapshot
+    ? dashboardDataStore.getModuleEntry<PaperTradingOperationsSnapshot>(
+        "paperOperations"
+      )
+    : null;
   const [snapshot, setSnapshot] = useState<PaperTradingOperationsSnapshot>(
-    initialSnapshot ?? DEFAULT_INITIAL_SNAPSHOT
+    initialSnapshot ?? cachedEntry?.data ?? DEFAULT_INITIAL_SNAPSHOT
   );
   const [loading, setLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
 
   const loadSnapshot = async () => {
     setLoading(true);
@@ -189,14 +195,21 @@ export function PaperTradingOperationsDashboard({
         throw new Error(json.error ?? "Failed to fetch Paper Operations status");
       }
       if (json.snapshot) {
-        setSnapshot(json.snapshot as PaperTradingOperationsSnapshot);
+        const nextSnap = json.snapshot as PaperTradingOperationsSnapshot;
+        setSnapshot(nextSnap);
+        if (!initialSnapshot) {
+          dashboardDataStore.setModuleData("paperOperations", nextSnap);
+        }
       }
     } catch (err: unknown) {
-      setError(
+      const msg =
         err instanceof Error
           ? err.message
-          : "Failed to refresh Paper Operations status"
-      );
+          : "Failed to refresh Paper Operations status";
+      setError(msg);
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleError("paperOperations", msg);
+      }
     } finally {
       setLoading(false);
     }

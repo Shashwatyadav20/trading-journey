@@ -1,8 +1,9 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import { dashboardDataStore } from "@/lib/stores/dashboardDataStore";
 
 interface AuthContextType {
   user: User | null;
@@ -11,6 +12,7 @@ interface AuthContextType {
   /** null = not yet fetched, true/false = actual server value */
   approved: boolean | null;
   approvalLoading: boolean;
+  authWarning: string | null;
   signUp: (email: string, password: string) => Promise<{ error: Error | null }>;
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
   signOut: () => Promise<{ error: Error | null }>;
@@ -26,7 +28,7 @@ const DEV_USER: User = {
   email: "trader@local.dev",
 } as unknown as User;
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+export const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -34,45 +36,101 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [approved, setApproved] = useState<boolean | null>(null);
   const [approvalLoading, setApprovalLoading] = useState<boolean>(false);
+  const [authWarning, setAuthWarning] = useState<string | null>(null);
 
-  /** Fetches the server-side approval status for the current user.
-   *  This ALWAYS reads from Supabase — never from localStorage or client metadata. */
+  const approvedUserIdRef = useRef<string | null>(null);
+  const approvedValueRef = useRef<boolean | null>(null);
+  const inFlightApprovalRef = useRef<{
+    userId: string;
+    promise: Promise<void>;
+  } | null>(null);
+
+  /** Fetches the server-side approval status for the current user using single-flight
+   *  deduplication. Reuses already-resolved approval during token refreshes so tabs
+   *  do not flash "Checking account authorization..." or lose mounted state. */
   async function fetchApprovalStatus(userId: string) {
+    dashboardDataStore.setAuthenticatedUser(userId);
+
     if (userId === "local-trader-01") {
+      approvedUserIdRef.current = userId;
+      approvedValueRef.current = true;
       setApproved(true);
+      setAuthWarning(null);
       return;
     }
-    setApprovalLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("approved")
-        .eq("id", userId)
-        .maybeSingle();
 
-      if (error) {
-        console.error("[AUTH] Failed to fetch approval status:", error.message);
-        // Deny access on any fetch error — fail closed, not open
-        setApproved(false);
-      } else {
-        const approvedValue = data?.approved ?? false;
-        console.log(`[AUTH] approval status for ${userId}: ${approvedValue}`);
-        setApproved(approvedValue);
-      }
-    } catch (err) {
-      console.error("[AUTH] Exception fetching approval status:", err);
-      setApproved(false);
-    } finally {
-      setApprovalLoading(false);
+    if (inFlightApprovalRef.current?.userId === userId) {
+      return inFlightApprovalRef.current.promise;
     }
+
+    const alreadyResolvedForUser =
+      approvedUserIdRef.current === userId && approvedValueRef.current !== null;
+
+    if (!alreadyResolvedForUser) {
+      setApprovalLoading(true);
+    }
+
+    const run = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("approved")
+          .eq("id", userId)
+          .maybeSingle();
+
+        if (error) {
+          console.error("[AUTH] Failed to fetch approval status:", error.message);
+          if (alreadyResolvedForUser && approvedValueRef.current === true) {
+            setAuthWarning(
+              "Temporary authorization check issue; retained verified session."
+            );
+          } else {
+            approvedUserIdRef.current = userId;
+            approvedValueRef.current = false;
+            setApproved(false);
+          }
+        } else {
+          const approvedValue = data?.approved ?? false;
+          approvedUserIdRef.current = userId;
+          approvedValueRef.current = approvedValue;
+          setApproved(approvedValue);
+          setAuthWarning(null);
+        }
+      } catch (err) {
+        console.error("[AUTH] Exception fetching approval status:", err);
+        if (alreadyResolvedForUser && approvedValueRef.current === true) {
+          setAuthWarning(
+            "Temporary authorization check issue; retained verified session."
+          );
+        } else {
+          approvedUserIdRef.current = userId;
+          approvedValueRef.current = false;
+          setApproved(false);
+        }
+      } finally {
+        if (!alreadyResolvedForUser) {
+          setApprovalLoading(false);
+        }
+        if (inFlightApprovalRef.current?.userId === userId) {
+          inFlightApprovalRef.current = null;
+        }
+      }
+    })();
+
+    inFlightApprovalRef.current = { userId, promise: run };
+    return run;
   }
 
   const loginAsLocalDev = () => {
     if (typeof window !== "undefined") {
       localStorage.setItem("tj-dev-user", "true");
     }
+    dashboardDataStore.setAuthenticatedUser(DEV_USER.id);
+    approvedUserIdRef.current = DEV_USER.id;
+    approvedValueRef.current = true;
     setUser(DEV_USER);
     setApproved(true);
+    setAuthWarning(null);
     setLoading(false);
   };
 
@@ -107,7 +165,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (u) {
           await fetchApprovalStatus(u.id);
         } else {
+          dashboardDataStore.setAuthenticatedUser(null);
+          approvedUserIdRef.current = null;
+          approvedValueRef.current = null;
           setApproved(null);
+          setAuthWarning(null);
         }
       } catch (err) {
         console.error("[AUTH] Error getting initial session:", err);
@@ -132,7 +194,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (u) {
           await fetchApprovalStatus(u.id);
         } else {
+          dashboardDataStore.setAuthenticatedUser(null);
+          approvedUserIdRef.current = null;
+          approvedValueRef.current = null;
           setApproved(null);
+          setAuthWarning(null);
         }
       }
     );
@@ -168,9 +234,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (typeof window !== "undefined") {
         localStorage.removeItem("tj-dev-user");
       }
+      dashboardDataStore.setAuthenticatedUser(null);
+      approvedUserIdRef.current = null;
+      approvedValueRef.current = null;
       setUser(null);
       setSession(null);
       setApproved(null);
+      setAuthWarning(null);
       const { error } = await supabase.auth.signOut();
       return { error };
     } catch (err: any) {
@@ -186,6 +256,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         approved,
         approvalLoading,
+        authWarning,
         signUp,
         signIn,
         signOut,

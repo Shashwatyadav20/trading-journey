@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useContext } from "react";
 import Sidebar, {
   NavTabId,
   MarketMode,
@@ -37,7 +37,7 @@ import AIResearchCommandCenter from "../ai/AIResearchCommandCenter";
 
 // ── Providers ─────────────────────────────────────────────────────────────────
 import { TradeProvider, useTrades } from "../../context/TradeContext";
-import { AuthProvider, useAuth } from "../../context/AuthContext";
+import { AuthContext, AuthProvider, useAuth } from "../../context/AuthContext";
 import { MarketDataProvider } from "../../context/MarketDataContext";
 import AuthModal from "../auth/AuthModal";
 import MigrationModal from "../auth/MigrationModal";
@@ -151,7 +151,7 @@ class MainContentErrorBoundary extends React.Component<
 export { FOREX_TABS, INDIAN_TABS };
 
 function MainContent() {
-  const { user, loading, approved, approvalLoading } = useAuth();
+  const { user, loading, approved, approvalLoading, authWarning } = useAuth();
   const { refreshCloudData } = useTrades();
 
   // ── Persistent market mode ─────────────────────────────────────────────────
@@ -239,8 +239,10 @@ function MainContent() {
     return <AuthModal />;
   }
 
-  // STEP 3: Logged in, but approval status is still loading → show spinner
-  if (approvalLoading || approved === null) {
+  // STEP 3: Logged in, but initial approval status is not yet resolved → show spinner
+  // Note: When `approved` is already resolved (e.g., true), background re-checks
+  // or token refreshes must never unmount mounted tabs.
+  if (approved === null) {
     return (
       <div className="min-h-screen bg-[#090d16] flex flex-col items-center justify-center space-y-4">
         <div className="w-12 h-12 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 animate-pulse">
@@ -248,7 +250,7 @@ function MainContent() {
         </div>
         <div className="flex items-center gap-2 text-slate-400 font-mono text-xs">
           <Loader2 className="w-4 h-4 text-cyan-400 animate-spin" />
-          <span>Checking account authorization...</span>
+          <span>{approvalLoading ? "Checking account authorization..." : "Resolving account authorization..."}</span>
         </div>
       </div>
     );
@@ -361,6 +363,14 @@ function MainContent() {
           data-active-tab={resolvedActiveTab}
           className="flex-1 min-w-0 p-4 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6"
         >
+          {authWarning && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200 font-mono"
+            >
+              {authWarning}
+            </div>
+          )}
           {visitedTabs
             .filter((tab) => resolveValidActiveTab(marketMode, tab) === tab)
             .map((tab) => (
@@ -406,13 +416,18 @@ function MainContent() {
 }
 
 export default function MainLayout() {
-  return (
-    <AuthProvider>
-      <TradeProvider>
-        <MarketDataProvider>
-          <MainContent />
-        </MarketDataProvider>
-      </TradeProvider>
-    </AuthProvider>
+  const existingAuth = useContext(AuthContext);
+  const content = (
+    <TradeProvider>
+      <MarketDataProvider>
+        <MainContent />
+      </MarketDataProvider>
+    </TradeProvider>
   );
+
+  if (existingAuth) {
+    return content;
+  }
+
+  return <AuthProvider>{content}</AuthProvider>;
 }

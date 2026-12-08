@@ -22,6 +22,7 @@ import {
   PHASE18_REAL_BROKER_ORDERS,
   type Phase18PerformanceValidationReport,
 } from "../../lib/paper/paperPerformanceValidationTypes";
+import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 
 function fmtInr(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -46,10 +47,17 @@ export function PaperTradingPerformanceValidationDashboard({
 }: {
   initialReport?: Phase18PerformanceValidationReport;
 }) {
+  const cachedEntry = !initialReport
+    ? dashboardDataStore.getModuleEntry<Phase18PerformanceValidationReport>(
+        "paperPerformanceValidation"
+      )
+    : null;
   const [report, setReport] =
-    useState<Phase18PerformanceValidationReport | null>(initialReport ?? null);
-  const [loading, setLoading] = useState<boolean>(!initialReport);
-  const [error, setError] = useState<string | null>(null);
+    useState<Phase18PerformanceValidationReport | null>(
+      initialReport ?? cachedEntry?.data ?? null
+    );
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
   const [selectedCohortView, setSelectedCohortView] = useState<
     "REAL_PAPER" | "HISTORICAL_BENCHMARK"
   >("REAL_PAPER");
@@ -75,12 +83,21 @@ export function PaperTradingPerformanceValidationDashboard({
         );
       }
       setReport(json.report);
+      if (!initialReport) {
+        dashboardDataStore.setModuleData(
+          "paperPerformanceValidation",
+          json.report
+        );
+      }
     } catch (err: unknown) {
-      setError(
+      const msg =
         err instanceof Error
           ? err.message
-          : "Failed to load Phase 18 Performance Validation Report"
-      );
+          : "Failed to load Phase 18 Performance Validation Report";
+      setError(msg);
+      if (!initialReport) {
+        dashboardDataStore.setModuleError("paperPerformanceValidation", msg);
+      }
     } finally {
       setLoading(false);
     }

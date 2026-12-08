@@ -32,6 +32,7 @@ import {
   type Phase20PatternScannerSnapshot,
   type Phase21ConsolidationLifecycleState,
 } from "../../../lib/ai/aiStockPatternPhase20Types";
+import { dashboardDataStore } from "../../../lib/stores/dashboardDataStore";
 
 function fmtPrice(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -308,17 +309,24 @@ export function AIStockPatternAndPaperTradeDashboard({
   initialSnapshot?: Phase20PatternScannerSnapshot;
   onSelectSymbolForDrawer?: (symbol: string) => void;
 }) {
+  const cachedEntry = !initialSnapshot
+    ? dashboardDataStore.getModuleEntry<Phase20PatternScannerSnapshot>(
+        "aiPatternScanner"
+      )
+    : null;
+  const cachedSnapshot = cachedEntry?.data ?? null;
+
   const [snapshot, setSnapshot] = useState<Phase20PatternScannerSnapshot>(
-    initialSnapshot ?? DEFAULT_EMPTY_SNAPSHOT
+    initialSnapshot ?? cachedSnapshot ?? DEFAULT_EMPTY_SNAPSHOT
   );
   const [loading, setLoading] = useState<boolean>(false);
   const [hasLoadedData, setHasLoadedData] = useState<boolean>(
-    Boolean(initialSnapshot)
+    Boolean(initialSnapshot ?? cachedSnapshot)
   );
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(cachedEntry?.error ?? null);
   const [selectedDetailStock, setSelectedDetailStock] =
     useState<Phase20EvaluatedStockPatternRecord | null>(
-      initialSnapshot?.evaluatedStocks[0] ?? null
+      (initialSnapshot ?? cachedSnapshot)?.evaluatedStocks[0] ?? null
     );
 
   const [cardSearch, setCardSearch] = useState("");
@@ -381,6 +389,9 @@ export function AIStockPatternAndPaperTradeDashboard({
       }
       setSnapshot(json.snapshot);
       setHasLoadedData(true);
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleData("aiPatternScanner", json.snapshot);
+      }
       if (!selectedDetailStock && json.snapshot.evaluatedStocks.length > 0) {
         setSelectedDetailStock(json.snapshot.evaluatedStocks[0]);
       }
@@ -398,6 +409,9 @@ export function AIStockPatternAndPaperTradeDashboard({
           ? err.message
           : "Failed to load Phase 20/21 AI Stock Pattern snapshot";
       setError(msg);
+      if (!initialSnapshot) {
+        dashboardDataStore.setModuleError("aiPatternScanner", msg);
+      }
     } finally {
       clearTimeout(timer);
       setLoading(false);
