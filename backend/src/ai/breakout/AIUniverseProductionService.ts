@@ -483,6 +483,157 @@ export async function fetchYahoo5mCandlesForSymbol(
   };
 }
 
+export async function fetchYahoo15mCandlesForSymbol(
+  symbol: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 10_000,
+  nowMs = Date.now()
+): Promise<{
+  candles15m: Array<{
+    timestampIso: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    isComplete: boolean;
+  }>;
+  currentPrice: number | null;
+  lastTimestampIso: string | null;
+  dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  canonicalQuote?: CanonicalNsePriceQuote;
+}> {
+  const clean = symbol.trim().toUpperCase();
+  const yahooSym = encodeURIComponent(`${clean}.NS`);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=5d&interval=15m&includePrePost=false`;
+
+  const res = await fetchImpl(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Yahoo Finance 15m HTTP ${res.status} for ${clean}`);
+  }
+
+  const json = (await res.json()) as {
+    chart?: {
+      result?: Array<{
+        meta?: YahooMetaLike;
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
+    };
+  };
+
+  const result = json.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const quote = result?.indicators?.quote?.[0];
+  if (!result || !quote || timestamps.length === 0) {
+    return {
+      candles15m: [],
+      currentPrice: null,
+      lastTimestampIso: null,
+      dataFreshness: "DATA_INVALID",
+    };
+  }
+
+  const candles15m: Array<{
+    timestampIso: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    isComplete: boolean;
+  }> = [];
+
+  for (let i = 0; i < timestamps.length; i++) {
+    const tSec = timestamps[i];
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    const v = quote.volume?.[i];
+
+    if (
+      typeof tSec === "number" &&
+      typeof o === "number" &&
+      typeof h === "number" &&
+      typeof l === "number" &&
+      typeof c === "number" &&
+      Number.isFinite(o) &&
+      Number.isFinite(h) &&
+      Number.isFinite(l) &&
+      Number.isFinite(c) &&
+      o > 0 &&
+      h > 0 &&
+      l > 0 &&
+      c > 0 &&
+      h >= l
+    ) {
+      const barStartMs = tSec * 1000;
+      candles15m.push({
+        timestampIso: new Date(barStartMs).toISOString(),
+        open: Math.round(o * 100) / 100,
+        high: Math.round(h * 100) / 100,
+        low: Math.round(l * 100) / 100,
+        close: Math.round(c * 100) / 100,
+        volume: typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0,
+        isComplete: nowMs >= barStartMs + 15 * 60_000,
+      });
+    }
+  }
+
+  if (candles15m.length === 0) {
+    return {
+      candles15m: [],
+      currentPrice: null,
+      lastTimestampIso: null,
+      dataFreshness: "DATA_INVALID",
+    };
+  }
+
+  const lastBar = candles15m[candles15m.length - 1];
+  const lastMs = Date.parse(lastBar.timestampIso);
+  const ageHours = (nowMs - lastMs) / 3_600_000;
+  const canonicalQuote = buildCanonicalNseQuoteFromYahooMeta({
+    requestedSymbol: clean,
+    meta: result.meta,
+    candleClose: lastBar.close,
+    candleTimestampIso: lastBar.timestampIso,
+    nowMs,
+    provider: "YAHOO_FINANCE_NSE",
+  });
+
+  const dataFreshness: "FRESH" | "STALE" | "DATA_INVALID" =
+    canonicalQuote.status === "UNAVAILABLE"
+      ? "DATA_INVALID"
+      : canonicalQuote.status === "STALE" || ageHours > DEFAULT_MAX_FRESH_AGE_HOURS
+        ? "STALE"
+        : "FRESH";
+
+  return {
+    candles15m,
+    currentPrice: canonicalQuote.ltp,
+    lastTimestampIso: canonicalQuote.quoteTimestampIso ?? lastBar.timestampIso,
+    dataFreshness,
+    canonicalQuote,
+  };
+}
+
 export class AIUniverseProductionService {
   private readonly getSupabaseClient: () => SupabaseClient | null;
   private readonly fetchImpl: typeof fetch;
@@ -496,6 +647,7 @@ export class AIUniverseProductionService {
   }>;
 
   private isRefreshLocked = false;
+  private isPriority15mLocked = false;
   private schedulerTimer: NodeJS.Timeout | null = null;
   private refreshCursor = 0;
   private staleCursor = 0;
@@ -1258,6 +1410,7 @@ export class AIUniverseProductionService {
    */
   public startBackgroundRefreshScheduler(params: {
     onBatchRefreshed: (rows: PersistedUniverseStockRow[], telemetry: Phase23UniverseTelemetry) => void | Promise<void>;
+    onPriority15mCycle?: () => void | Promise<void>;
     getExistingRowsBySymbol: () => Map<string, PersistedUniverseStockRow>;
     intervalMs?: number;
     batchSize?: number;
@@ -1275,6 +1428,14 @@ export class AIUniverseProductionService {
       ).length;
       if (!session.isMarketOpen && existing.size >= 2000 && staleCount === 0) {
         return;
+      }
+      if (params.onPriority15mCycle && !this.isPriority15mLocked) {
+        this.isPriority15mLocked = true;
+        void Promise.resolve(params.onPriority15mCycle())
+          .catch(() => undefined)
+          .finally(() => {
+            this.isPriority15mLocked = false;
+          });
       }
       void this.refreshUniverseBatch({
         existingRowsBySymbol: existing,

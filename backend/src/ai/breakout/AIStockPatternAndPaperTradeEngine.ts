@@ -73,7 +73,12 @@ import {
   type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
 import {
+  getAdminSupabaseClient,
+  isSupabaseConfigured,
+} from "../../db/supabaseClient";
+import {
   isTrustedPriceForPaperEntry,
+  type CanonicalNsePriceQuote,
   type CanonicalPriceStatus,
 } from "../../../../lib/market/canonicalPriceTypes";
 import {
@@ -86,6 +91,7 @@ import {
   AIUniverseProductionService,
   aiUniverseProductionService,
   fetchYahoo5mCandlesForSymbol,
+  fetchYahoo15mCandlesForSymbol,
   type PersistedUniverseStockRow,
 } from "./AIUniverseProductionService";
 
@@ -2109,10 +2115,250 @@ export function detectImpulseConsolidationAndBreakout(params: {
   };
 }
 
+export interface Breakout15mConfirmationResult {
+  confirmed: boolean;
+  signalId: string | null;
+  direction: "BULLISH" | "BEARISH";
+  locked4hBreakoutLevel: number | null;
+  triggerClose: number | null;
+  triggerCandle: Phase20OhlcvCandle | null;
+  confirmationTimestampIso: string | null;
+  wickOnlyBlocked: boolean;
+  incompleteCandleBlocked: boolean;
+  staleDataBlocked: boolean;
+  duplicateBlocked: boolean;
+  setupInvalidatedBlocked: boolean;
+  identityMismatchBlocked: boolean;
+  rejectionReason: string | null;
+}
+
+const INVALIDATED_OR_EXPIRED_4H_STATES = new Set([
+  "INVALIDATED",
+  "FAILED",
+  "FAILED_BREAKOUT",
+  "RETEST_EXPIRED",
+  "RETEST_FAILED",
+  "SL_HIT",
+  "TP_HIT",
+]);
+
+/**
+ * Phase 26.2.83 — 15-Minute Completed-Candle Breakout Confirmation
+ * ------------------------------------------------------------------
+ * Evaluates a locked 4H setup against completed 15m candles.
+ * Never uses incomplete candles, wick highs/lows, or LTP; never fabricates prices.
+ */
+export function evaluate15mBreakoutConfirmation(params: {
+  symbol: string;
+  expectedSymbol?: string;
+  exchange?: "NSE" | "BSE";
+  expectedExchange?: "NSE" | "BSE";
+  direction?: "BULLISH" | "BEARISH";
+  breakoutLevel: number | null;
+  setupState: string;
+  candles15m: Phase20OhlcvCandle[];
+  candles15mFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  alreadyConfirmedSignalIds?: ReadonlySet<string>;
+  minTimestampIso?: string | null;
+}): Breakout15mConfirmationResult {
+  const cleanSym = params.symbol.trim().toUpperCase().replace(/\.NS$/i, "");
+  const direction = params.direction ?? "BULLISH";
+  const baseFail = (
+    reason: string,
+    flags?: Partial<
+      Pick<
+        Breakout15mConfirmationResult,
+        | "wickOnlyBlocked"
+        | "incompleteCandleBlocked"
+        | "staleDataBlocked"
+        | "duplicateBlocked"
+        | "setupInvalidatedBlocked"
+        | "identityMismatchBlocked"
+      >
+    >
+  ): Breakout15mConfirmationResult => ({
+    confirmed: false,
+    signalId: null,
+    direction,
+    locked4hBreakoutLevel: params.breakoutLevel,
+    triggerClose: null,
+    triggerCandle: null,
+    confirmationTimestampIso: null,
+    wickOnlyBlocked: flags?.wickOnlyBlocked ?? false,
+    incompleteCandleBlocked: flags?.incompleteCandleBlocked ?? false,
+    staleDataBlocked: flags?.staleDataBlocked ?? false,
+    duplicateBlocked: flags?.duplicateBlocked ?? false,
+    setupInvalidatedBlocked: flags?.setupInvalidatedBlocked ?? false,
+    identityMismatchBlocked: flags?.identityMismatchBlocked ?? false,
+    rejectionReason: reason,
+  });
+
+  if (
+    params.expectedSymbol &&
+    params.expectedSymbol.trim().toUpperCase().replace(/\.NS$/i, "") !== cleanSym
+  ) {
+    return baseFail(`SYMBOL_MISMATCH: expected ${params.expectedSymbol}, got ${cleanSym}`, {
+      identityMismatchBlocked: true,
+    });
+  }
+  if (
+    params.expectedExchange &&
+    params.exchange &&
+    params.exchange !== params.expectedExchange
+  ) {
+    return baseFail(
+      `EXCHANGE_MISMATCH: expected ${params.expectedExchange}, got ${params.exchange}`,
+      { identityMismatchBlocked: true }
+    );
+  }
+
+  if (INVALIDATED_OR_EXPIRED_4H_STATES.has(params.setupState)) {
+    return baseFail(`SETUP_INACTIVE: 4H setup is ${params.setupState}`, {
+      setupInvalidatedBlocked: true,
+    });
+  }
+
+  if (
+    params.breakoutLevel === null ||
+    !Number.isFinite(params.breakoutLevel) ||
+    params.breakoutLevel <= 0
+  ) {
+    return baseFail("INVALID_BREAKOUT_LEVEL: locked 4H level missing or <= 0");
+  }
+
+  if (params.candles15mFreshness !== "FRESH") {
+    return baseFail(`STALE_15M_DATA: 15m data freshness is ${params.candles15mFreshness}`, {
+      staleDataBlocked: true,
+    });
+  }
+
+  const raw15m = Array.isArray(params.candles15m) ? params.candles15m : [];
+  if (raw15m.length === 0) {
+    return baseFail("MISSING_15M_CANDLES: no 15m candles available", {
+      staleDataBlocked: true,
+    });
+  }
+
+  const minMs =
+    params.minTimestampIso && Number.isFinite(Date.parse(params.minTimestampIso))
+      ? Date.parse(params.minTimestampIso)
+      : null;
+
+  const validCompleted = raw15m.filter((c) => {
+    if (!c.isComplete || !isValidOhlcvCandle(c)) return false;
+    if (minMs !== null) {
+      const ts = Date.parse(c.timestampIso);
+      if (Number.isFinite(ts) && ts < minMs) return false;
+    }
+    return true;
+  });
+
+  const latestRaw = raw15m[raw15m.length - 1];
+  const latestIsIncomplete = latestRaw && latestRaw.isComplete === false;
+
+  if (validCompleted.length === 0) {
+    return baseFail(
+      latestIsIncomplete
+        ? "INCOMPLETE_15M_CANDLE: waiting for 15m candle close"
+        : "MISSING_15M_CANDLES: no valid completed 15m candles",
+      {
+        incompleteCandleBlocked: Boolean(latestIsIncomplete),
+        staleDataBlocked: !latestIsIncomplete,
+      }
+    );
+  }
+
+  const level = params.breakoutLevel;
+  // Evaluate completed 15m candles in chronological order for first valid close break
+  let matchedCandle: Phase20OhlcvCandle | null = null;
+  let sawWickOnly = false;
+  for (const c of validCompleted) {
+    if (direction === "BULLISH") {
+      if (c.close > level) {
+        matchedCandle = c;
+        break;
+      }
+      if (c.high > level && c.close <= level) {
+        sawWickOnly = true;
+      }
+    } else {
+      if (c.close < level) {
+        matchedCandle = c;
+        break;
+      }
+      if (c.low < level && c.close >= level) {
+        sawWickOnly = true;
+      }
+    }
+  }
+
+  if (!matchedCandle) {
+    if (latestIsIncomplete) {
+      return baseFail("INCOMPLETE_15M_CANDLE: 15m candle has not closed", {
+        incompleteCandleBlocked: true,
+        wickOnlyBlocked: sawWickOnly,
+      });
+    }
+    if (sawWickOnly) {
+      return baseFail(
+        direction === "BULLISH"
+          ? `WICK_ONLY_15M_REJECTED: 15m high crossed ${level}, but close remained <= ${level}`
+          : `WICK_ONLY_15M_REJECTED: 15m low crossed ${level}, but close remained >= ${level}`,
+        { wickOnlyBlocked: true }
+      );
+    }
+    return baseFail(
+      direction === "BULLISH"
+        ? `WAITING_15M_CLOSE_ABOVE_${level.toFixed(2)}`
+        : `WAITING_15M_CLOSE_BELOW_${level.toFixed(2)}`
+    );
+  }
+
+  const signalId = `15M_BO:${cleanSym}:${direction}:${level.toFixed(2)}:${matchedCandle.timestampIso}`;
+  if (params.alreadyConfirmedSignalIds?.has(signalId)) {
+    return baseFail(`DUPLICATE_15M_CONFIRMATION: ${signalId}`, {
+      duplicateBlocked: true,
+    });
+  }
+
+  return {
+    confirmed: true,
+    signalId,
+    direction,
+    locked4hBreakoutLevel: level,
+    triggerClose: matchedCandle.close,
+    triggerCandle: matchedCandle,
+    confirmationTimestampIso: matchedCandle.timestampIso,
+    wickOnlyBlocked: false,
+    incompleteCandleBlocked: false,
+    staleDataBlocked: false,
+    duplicateBlocked: false,
+    setupInvalidatedBlocked: false,
+    identityMismatchBlocked: false,
+    rejectionReason: null,
+  };
+}
+
+export interface Fetched15mCandlesOutput {
+  candles15m: Phase20OhlcvCandle[];
+  currentPrice: number | null;
+  lastTimestampIso: string | null;
+  dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+  canonicalQuote?: CanonicalNsePriceQuote;
+}
+
+interface Cached15mCandlesEntry {
+  fetchedAtMs: number;
+  latestCompletedBarIso: string | null;
+  output: Fetched15mCandlesOutput;
+}
+
 export interface Phase20StockEvaluationInput {
   symbol: string;
   companyName: string;
   exchange?: "NSE" | "BSE";
+  expectedSymbol?: string;
+  expectedExchange?: "NSE" | "BSE";
   sector?: string | null;
   currentPrice?: number | null;
   priceStatus?: CanonicalPriceStatus;
@@ -2129,6 +2375,8 @@ export interface Phase20StockEvaluationInput {
   breakoutSetupScore?: number | null;
   fundamentalResearchScore?: number | null;
   candles: Phase20OhlcvCandle[];
+  candles15m?: Phase20OhlcvCandle[];
+  candles15mFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
 }
 
 export class AIStockPatternAndPaperTradeEngine {
@@ -2165,6 +2413,24 @@ export class AIStockPatternAndPaperTradeEngine {
   private cachedFullSnapshot: Phase20PatternScannerSnapshot | null = null;
   private cachedFullSnapshotBuiltAtMs = 0;
   private readonly snapshotCacheTtlMs = 30_000;
+  private readonly fetch15mCandlesFn: (
+    symbol: string,
+    nowMs: number
+  ) => Promise<Fetched15mCandlesOutput>;
+  private readonly candles15mCacheBySymbol = new Map<
+    string,
+    Cached15mCandlesEntry
+  >();
+  private readonly candles15mInFlightBySymbol = new Map<
+    string,
+    Promise<Fetched15mCandlesOutput | null>
+  >();
+  private readonly max15mCacheEntries = 500;
+  private readonly candles15mCacheTtlMs: number;
+  private readonly candles15mSpacingMs: number;
+  private last15mRequestAtMs = 0;
+  private readyPriorityCursor = 0;
+  private readonly resolveApprovedUserIdsFn: () => Promise<string[]>;
 
   constructor(options?: {
     autoPaperEngine?: AutomatedBreakoutPaperTradingEngine;
@@ -2174,12 +2440,48 @@ export class AIStockPatternAndPaperTradeEngine {
     thresholds?: Partial<Phase20PatternThresholdsConfig>;
     autoPaperTradeEnabled?: boolean;
     preloadFromPersistedScan?: boolean;
+    fetch15mCandles?: (
+      symbol: string,
+      nowMs: number
+    ) => Promise<Fetched15mCandlesOutput>;
+    candles15mCacheTtlMs?: number;
+    candles15mSpacingMs?: number;
+    resolveApprovedUserIds?: () => Promise<string[]>;
   }) {
     this.autoPaperEngine = options?.autoPaperEngine ?? defaultAutoPaperEngine;
     this.paperOpsEngine = options?.paperOpsEngine ?? defaultPaperOpsEngine;
     this.riskEngine = options?.riskEngine ?? defaultRiskEngine;
     this.lifecycleManager =
       options?.lifecycleManager ?? breakoutRetestLifecycleManager;
+    this.fetch15mCandlesFn =
+      options?.fetch15mCandles ??
+      ((symbol: string, nowMs: number) =>
+        fetchYahoo15mCandlesForSymbol(symbol, fetch, 10_000, nowMs));
+    this.candles15mCacheTtlMs = Math.max(
+      0,
+      options?.candles15mCacheTtlMs ?? 3 * 60_000
+    );
+    this.candles15mSpacingMs = Math.max(0, options?.candles15mSpacingMs ?? 250);
+    this.resolveApprovedUserIdsFn =
+      options?.resolveApprovedUserIds ??
+      (async () => {
+        if (!isSupabaseConfigured()) return [];
+        try {
+          const sb = getAdminSupabaseClient();
+          const { data, error } = await sb
+            .from("profiles")
+            .select("id")
+            .eq("approved", true);
+          if (error || !Array.isArray(data)) return [];
+          const uuidRe =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          return data
+            .map((r) => String((r as Record<string, unknown>).id ?? "").trim())
+            .filter((id) => uuidRe.test(id));
+        } catch {
+          return [];
+        }
+      });
     this.thresholds = {
       ...DEFAULT_PHASE20_THRESHOLDS,
       ...(options?.thresholds ?? {}),
@@ -2279,15 +2581,309 @@ export class AIStockPatternAndPaperTradeEngine {
    * Async production scanner evaluation path: routes all 4 setups through
    * fail-closed atomic RPC persistence (`processBreakoutSignalAutomaticallyAsync`).
    */
+  private prune15mCache(nowMs: number): void {
+    const current15mBucket = Math.floor(nowMs / 900_000);
+    for (const [sym, entry] of this.candles15mCacheBySymbol.entries()) {
+      const ttlExpired =
+        this.candles15mCacheTtlMs > 0 &&
+        nowMs - entry.fetchedAtMs >= this.candles15mCacheTtlMs;
+      const new15mBarCrossed =
+        current15mBucket > Math.floor(entry.fetchedAtMs / 900_000);
+      if (ttlExpired || new15mBarCrossed) {
+        this.candles15mCacheBySymbol.delete(sym);
+      }
+    }
+    while (this.candles15mCacheBySymbol.size >= this.max15mCacheEntries) {
+      const oldestKey = this.candles15mCacheBySymbol.keys().next().value;
+      if (!oldestKey) break;
+      this.candles15mCacheBySymbol.delete(oldestKey);
+    }
+  }
+
+  private isRowEligibleFor15mBreakoutCheck(row: PersistedUniverseStockRow): boolean {
+    if (!this.patternDetectionEnabled) return false;
+    if (row.dataFreshness === "DATA_INVALID" || row.candles.length < 6) {
+      return false;
+    }
+    const sym = row.symbol.trim().toUpperCase();
+    if (!sym) return false;
+    const prev = this.evaluatedBySymbol.get(sym);
+    if (
+      prev &&
+      (prev.consolidationLifecycleState === "INVALIDATED" ||
+        prev.consolidationLifecycleState === "SL_HIT" ||
+        prev.consolidationLifecycleState === "TP_HIT" ||
+        prev.consolidationLifecycleState === "PAPER_TRADE_OPEN")
+    ) {
+      return false;
+    }
+    const impCons = detectImpulseConsolidationAndBreakout({
+      symbol: sym,
+      candles: row.candles,
+      currentPrice: row.currentPrice,
+      dataFreshness: row.dataFreshness,
+      alreadyProcessedSignalIds: this.processedBreakoutSignals,
+      thresholds: this.thresholds,
+    });
+    if (!impCons.consolidation.detected) return false;
+    if (
+      impCons.breakoutConfirmation.qualified ||
+      impCons.breakoutConfirmation.lifecycleState === "FAILED_BREAKOUT" ||
+      impCons.breakoutConfirmation.lifecycleState === "INVALIDATED" ||
+      impCons.breakoutConfirmation.lifecycleState === "DATA_ERROR"
+    ) {
+      return false;
+    }
+    return (
+      impCons.consolidation.state === "BREAKOUT_READY" ||
+      impCons.consolidation.state === "VALID" ||
+      impCons.consolidation.state === "TIGHT"
+    );
+  }
+
+  private async fetchSingle15mWithCacheAsync(
+    symbol: string,
+    nowMs: number
+  ): Promise<Fetched15mCandlesOutput | null> {
+    this.prune15mCache(nowMs);
+    const cached = this.candles15mCacheBySymbol.get(symbol);
+    if (
+      cached &&
+      this.candles15mCacheTtlMs > 0 &&
+      nowMs - cached.fetchedAtMs < this.candles15mCacheTtlMs
+    ) {
+      return cached.output;
+    }
+    const inFlight = this.candles15mInFlightBySymbol.get(symbol);
+    if (inFlight) {
+      return inFlight;
+    }
+    const p = (async (): Promise<Fetched15mCandlesOutput | null> => {
+      try {
+        if (this.candles15mSpacingMs > 0 && this.last15mRequestAtMs > 0) {
+          const waitMs =
+            this.candles15mSpacingMs - (Date.now() - this.last15mRequestAtMs);
+          if (waitMs > 0) {
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+        this.last15mRequestAtMs = Date.now();
+        const out = await this.fetch15mCandlesFn(symbol, nowMs);
+        const completed = out.candles15m.filter((c) => c.isComplete !== false);
+        const latestCompletedBarIso =
+          completed.length > 0
+            ? completed[completed.length - 1].timestampIso
+            : null;
+        this.candles15mCacheBySymbol.set(symbol, {
+          fetchedAtMs: nowMs,
+          latestCompletedBarIso,
+          output: out,
+        });
+        return out;
+      } catch {
+        return null;
+      } finally {
+        this.candles15mInFlightBySymbol.delete(symbol);
+      }
+    })();
+    this.candles15mInFlightBySymbol.set(symbol, p);
+    return p;
+  }
+
+  private async fetch15mCandlesForEligibleSymbolsAsync(
+    eligibleSymbols: string[],
+    nowMs: number
+  ): Promise<Map<string, Fetched15mCandlesOutput | null>> {
+    const outMap = new Map<string, Fetched15mCandlesOutput | null>();
+    if (eligibleSymbols.length === 0) return outMap;
+    const concurrency = 3;
+    for (let i = 0; i < eligibleSymbols.length; i += concurrency) {
+      const chunk = eligibleSymbols.slice(i, i + concurrency);
+      const results = await Promise.all(
+        chunk.map(async (sym) => ({
+          sym,
+          res: await this.fetchSingle15mWithCacheAsync(sym, nowMs),
+        }))
+      );
+      for (const item of results) {
+        outMap.set(item.sym, item.res);
+      }
+    }
+    return outMap;
+  }
+
+  public getReadyPriorityCursor(): number {
+    return this.readyPriorityCursor;
+  }
+
+  /**
+   * Blocker 1 + Blocker 2 Remediation:
+   * Resolves trusted approved user IDs from server-side `profiles (approved = true)`,
+   * fails closed if Supabase or user scope is unavailable, hydrates each user's
+   * durable lifecycle independently, and evaluates the starvation-free 15M priority queue.
+   */
+  public async runBackgroundPriority15mCycleForApprovedUsersAsync(options?: {
+    maxSymbolsPerCycle?: number;
+    referenceNowIso?: string;
+  }): Promise<{
+    executed: boolean;
+    reason: "OK" | "PERSISTENCE_UNAVAILABLE" | "NO_TRUSTED_USER_SCOPE";
+    processedUsers: number;
+    persistenceBlockedCount: number;
+  }> {
+    if (!this.lifecycleManager.hasSupabaseClient()) {
+      return {
+        executed: false,
+        reason: "PERSISTENCE_UNAVAILABLE",
+        processedUsers: 0,
+        persistenceBlockedCount: 0,
+      };
+    }
+
+    const approvedUserIds = await this.resolveApprovedUserIdsFn();
+    if (!Array.isArray(approvedUserIds) || approvedUserIds.length === 0) {
+      return {
+        executed: false,
+        reason: "NO_TRUSTED_USER_SCOPE",
+        processedUsers: 0,
+        persistenceBlockedCount: 0,
+      };
+    }
+
+    const refIso = options?.referenceNowIso ?? new Date().toISOString();
+    let processedUsers = 0;
+    let totalPersistenceBlocked = 0;
+
+    for (const userId of approvedUserIds) {
+      if (!this.lifecycleManager.isHydratedForUser(userId)) {
+        const hyd = await this.lifecycleManager.hydrateFromSupabaseAsync(
+          userId,
+          refIso
+        );
+        if (!hyd.hydrated) {
+          totalPersistenceBlocked += 1;
+          continue;
+        }
+      }
+      const batchRes = await this.runEligible15mPriorityBatchAsync({
+        maxSymbolsPerCycle: options?.maxSymbolsPerCycle,
+        referenceNowIso: refIso,
+        userId,
+        requireDurablePersistence: true,
+      });
+      processedUsers += 1;
+      totalPersistenceBlocked += batchRes.persistenceBlockedCount;
+    }
+
+    return {
+      executed: true,
+      reason: "OK",
+      processedUsers,
+      persistenceBlockedCount: totalPersistenceBlocked,
+    };
+  }
+
+  /**
+   * Phase 26.2.87 — Starvation-free rotating priority batch for eligible 4H
+   * BREAKOUT_READY / CONSOLIDATION_VALID setups (evaluates up to `maxSymbolsPerCycle`
+   * per run using concurrency=3 and spacing=250ms).
+   */
+  public async runEligible15mPriorityBatchAsync(options?: {
+    maxSymbolsPerCycle?: number;
+    referenceNowIso?: string;
+    userId?: string | null;
+    requireDurablePersistence?: boolean;
+  }): Promise<{
+    processedCount: number;
+    eligibleTotal: number;
+    persistenceBlockedCount: number;
+    nextCursor: number;
+  }> {
+    const allEligibleRows = Array.from(this.persistedRowsBySymbol.values()).filter(
+      (r) => this.isRowEligibleFor15mBreakoutCheck(r)
+    );
+    const eligibleTotal = allEligibleRows.length;
+    if (eligibleTotal === 0) {
+      this.readyPriorityCursor = 0;
+      return {
+        processedCount: 0,
+        eligibleTotal: 0,
+        persistenceBlockedCount: 0,
+        nextCursor: 0,
+      };
+    }
+
+    const cap = Math.max(1, Math.min(40, options?.maxSymbolsPerCycle ?? 15));
+    if (this.readyPriorityCursor >= eligibleTotal) {
+      this.readyPriorityCursor = 0;
+    }
+
+    const selected: PersistedUniverseStockRow[] = [];
+    for (let i = 0; i < Math.min(cap, eligibleTotal); i++) {
+      const idx = (this.readyPriorityCursor + i) % eligibleTotal;
+      selected.push(allEligibleRows[idx]);
+    }
+    this.readyPriorityCursor =
+      (this.readyPriorityCursor + selected.length) % eligibleTotal;
+
+    const processedCount = await this.evaluatePersistedUniverseRowsAsync(
+      selected,
+      null,
+      options?.referenceNowIso,
+      {
+        userId: options?.userId,
+        requireDurablePersistence: options?.requireDurablePersistence,
+      }
+    );
+    return {
+      processedCount,
+      eligibleTotal,
+      persistenceBlockedCount: this.lastBackgroundPersistenceBlockedCount,
+      nextCursor: this.readyPriorityCursor,
+    };
+  }
+
+  private lastBackgroundPersistenceBlockedCount = 0;
+
   public async evaluatePersistedUniverseRowsAsync(
     rows: PersistedUniverseStockRow[],
     telemetry?: Phase23UniverseTelemetry | null,
-    referenceNowIso?: string
+    referenceNowIso?: string,
+    options?: {
+      skip15mFetch?: boolean;
+      userId?: string | null;
+      requireDurablePersistence?: boolean;
+    }
   ): Promise<number> {
     this.invalidateSnapshotCache();
     this.isPreloadingBulk = true;
+    this.lastBackgroundPersistenceBlockedCount = 0;
     let count = 0;
     try {
+      const refNowMs =
+        referenceNowIso && Number.isFinite(Date.parse(referenceNowIso))
+          ? Date.parse(referenceNowIso)
+          : Date.now();
+
+      const eligibleSymbols = options?.skip15mFetch
+        ? []
+        : Array.from(
+            new Set(
+              rows
+                .filter((r) => this.isRowEligibleFor15mBreakoutCheck(r))
+                .map((r) => r.symbol.trim().toUpperCase())
+                .filter(Boolean)
+            )
+          );
+      const eligibleSet = new Set(eligibleSymbols);
+      const candles15mMap = await this.fetch15mCandlesForEligibleSymbolsAsync(
+        eligibleSymbols,
+        refNowMs
+      );
+      const requireDurable =
+        options?.requireDurablePersistence ??
+        (!options?.skip15mFetch && this.lifecycleManager.hasSupabaseClient());
+
       for (const row of rows) {
         const sym = row.symbol.trim().toUpperCase();
         if (!sym) continue;
@@ -2298,28 +2894,50 @@ export class AIStockPatternAndPaperTradeEngine {
             ? new Date(Date.parse(row.dataTimestampIso)).toISOString()
             : new Date().toISOString());
 
-        await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
-          {
-            symbol: sym,
-            companyName: row.companyName || sym,
-            exchange: row.exchange || "NSE",
-            sector: row.sector ?? null,
-            currentPrice:
-              row.currentPrice ??
-              row.candles[row.candles.length - 1]?.close ??
-              null,
-            requireDurableLifecyclePersistence: false,
-            dataTimestampIso: row.dataTimestampIso,
-            dataFreshness: row.dataFreshness,
-            aiStockScore: row.priorityScore,
-            aiConvictionScore: row.aiConvictionScore,
-            breakoutSetupScore: row.priorityScore,
-            fundamentalResearchScore: null,
-            candles: row.candles,
-          },
-          evalNowIso
-        );
-        count += 1;
+        const isEligible = eligibleSet.has(sym);
+        const fetched15m = isEligible ? candles15mMap.get(sym) ?? null : null;
+
+        try {
+          await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+            {
+              symbol: sym,
+              companyName: row.companyName || sym,
+              exchange: row.exchange || "NSE",
+              expectedSymbol: sym,
+              expectedExchange: row.exchange || "NSE",
+              sector: row.sector ?? null,
+              userId: options?.userId ?? null,
+              currentPrice:
+                row.currentPrice ??
+                row.candles[row.candles.length - 1]?.close ??
+                null,
+              priceStatus: fetched15m?.canonicalQuote?.status,
+              quoteTimestampIso:
+                fetched15m?.canonicalQuote?.quoteTimestampIso ??
+                row.dataTimestampIso,
+              requireDurableLifecyclePersistence: requireDurable,
+              dataTimestampIso: row.dataTimestampIso,
+              dataFreshness: row.dataFreshness,
+              aiStockScore: row.priorityScore,
+              aiConvictionScore: row.aiConvictionScore,
+              breakoutSetupScore: row.priorityScore,
+              fundamentalResearchScore: null,
+              candles: row.candles,
+              candles15m: fetched15m?.candles15m,
+              candles15mFreshness: isEligible
+                ? fetched15m?.dataFreshness ?? "DATA_INVALID"
+                : undefined,
+            },
+            evalNowIso
+          );
+          count += 1;
+        } catch (err: unknown) {
+          if (err instanceof LifecyclePersistenceError) {
+            this.lastBackgroundPersistenceBlockedCount += 1;
+          } else {
+            throw err;
+          }
+        }
       }
     } finally {
       this.isPreloadingBulk = false;
@@ -2357,7 +2975,12 @@ export class AIStockPatternAndPaperTradeEngine {
     // 1. Try Supabase persisted universe snapshots first
     const sbResult = await svc.loadFromSupabase(refMs);
     if (sbResult.rows.length > 0) {
-      await this.evaluatePersistedUniverseRowsAsync(sbResult.rows, sbResult.metadata);
+      await this.evaluatePersistedUniverseRowsAsync(
+        sbResult.rows,
+        sbResult.metadata,
+        undefined,
+        { skip15mFetch: true }
+      );
       const hasStaleRows = sbResult.rows.some(
         (r) => r.dataFreshness !== "FRESH"
       );
@@ -2405,7 +3028,12 @@ export class AIStockPatternAndPaperTradeEngine {
         lastSuccessfulUniverseUpdateAtIso: new Date(refMs).toISOString(),
         lastError: sbResult.error,
       };
-      await this.evaluatePersistedUniverseRowsAsync(localRows, localTelemetry);
+      await this.evaluatePersistedUniverseRowsAsync(
+        localRows,
+        localTelemetry,
+        undefined,
+        { skip15mFetch: true }
+      );
       // Seed Supabase in background if configured so future restarts & Vercel recover from DB
       void svc.persistRowsToSupabase({
         rows: localRows,
@@ -2964,6 +3592,107 @@ export class AIStockPatternAndPaperTradeEngine {
 
     const { impulse: bullishImpulse, consolidation } = impConsOut;
     let { breakoutConfirmation } = impConsOut;
+    let added15mSignalId: string | null = null;
+
+    // Phase 26.2.83 + 26.2.87: If 4H setup is valid/locked, evaluate completed 15M close
+    // and reconcile deduplication against persisted lifecycle records across restarts.
+    if (
+      this.patternDetectionEnabled &&
+      consolidation.detected &&
+      !breakoutConfirmation.qualified &&
+      breakoutConfirmation.lifecycleState !== "FAILED_BREAKOUT" &&
+      breakoutConfirmation.lifecycleState !== "INVALIDATED" &&
+      breakoutConfirmation.lifecycleState !== "DATA_ERROR" &&
+      Array.isArray(input.candles15m) &&
+      input.candles15m.length > 0
+    ) {
+      const locked4hLevel =
+        breakoutConfirmation.consolidationResistance ??
+        consolidation.consolidationHigh;
+      const direction15m =
+        breakoutConfirmation.setupType === "BEARISH_BREAKOUT" ||
+        breakoutConfirmation.setupType === "BEARISH_RETEST"
+          ? "BEARISH"
+          : "BULLISH";
+      const res15m = evaluate15mBreakoutConfirmation({
+        symbol,
+        expectedSymbol: input.expectedSymbol,
+        exchange,
+        expectedExchange: input.expectedExchange,
+        direction: direction15m,
+        breakoutLevel: locked4hLevel,
+        setupState: consolidation.state,
+        candles15m: input.candles15m,
+        candles15mFreshness: input.candles15mFreshness ?? dataFreshness,
+        alreadyConfirmedSignalIds: this.processedBreakoutSignals,
+        minTimestampIso: consolidation.consolidationEndTimestampIso,
+      });
+
+      const alreadySeenInPersistedLifecycle =
+        res15m.confirmed &&
+        locked4hLevel !== null &&
+        res15m.confirmationTimestampIso !== null &&
+        this.lifecycleManager.hasSeenBreakoutEvent({
+          symbol,
+          direction: direction15m,
+          breakoutLevel: locked4hLevel,
+          confirmationTimestampIso: res15m.confirmationTimestampIso,
+          userId: input.userId,
+        });
+
+      if (alreadySeenInPersistedLifecycle && res15m.signalId) {
+        this.processedBreakoutSignals.add(res15m.signalId);
+        breakoutConfirmation = {
+          ...breakoutConfirmation,
+          protectionFlags: {
+            ...breakoutConfirmation.protectionFlags,
+            duplicateSignalBlocked: true,
+          },
+          rejectionReason: `DUPLICATE_15M_PERSISTED_CYCLE: ${res15m.signalId}`,
+        };
+      } else if (res15m.confirmed && res15m.signalId && res15m.triggerCandle) {
+        this.processedBreakoutSignals.add(res15m.signalId);
+        added15mSignalId = res15m.signalId;
+        breakoutConfirmation = {
+          ...breakoutConfirmation,
+          qualified: true,
+          lifecycleState: "CONFIRMED",
+          consolidationResistance: locked4hLevel,
+          breakoutTriggerPrice: locked4hLevel,
+          confirmationPrice: res15m.triggerClose,
+          breakoutCandle: res15m.triggerCandle,
+          confirmationTimestampIso: res15m.confirmationTimestampIso,
+          protectionFlags: {
+            ...breakoutConfirmation.protectionFlags,
+            wickOnlyBreakoutBlocked: false,
+            incompleteCandleBlocked: false,
+            staleDataBlocked: false,
+            duplicateSignalBlocked: false,
+          },
+          rejectionReason: null,
+        };
+      } else if (res15m.rejectionReason) {
+        breakoutConfirmation = {
+          ...breakoutConfirmation,
+          protectionFlags: {
+            ...breakoutConfirmation.protectionFlags,
+            wickOnlyBreakoutBlocked:
+              breakoutConfirmation.protectionFlags.wickOnlyBreakoutBlocked ||
+              res15m.wickOnlyBlocked,
+            incompleteCandleBlocked:
+              breakoutConfirmation.protectionFlags.incompleteCandleBlocked ||
+              res15m.incompleteCandleBlocked,
+            staleDataBlocked:
+              breakoutConfirmation.protectionFlags.staleDataBlocked ||
+              res15m.staleDataBlocked,
+            duplicateSignalBlocked:
+              breakoutConfirmation.protectionFlags.duplicateSignalBlocked ||
+              res15m.duplicateBlocked,
+          },
+          rejectionReason: res15m.rejectionReason,
+        };
+      }
+    }
     let pendingSignalId: string | null = null;
     let pendingCandidate: Phase15BreakoutSignalCandidate | null = null;
 
@@ -3113,6 +3842,7 @@ export class AIStockPatternAndPaperTradeEngine {
     return {
       input,
       referenceNowIso,
+      added15mSignalId,
       symbol,
       companyName,
       exchange,
@@ -3708,6 +4438,7 @@ export class AIStockPatternAndPaperTradeEngine {
     paperRejectionReason: string | null;
   }> {
     const base = this.finalizeStockEvaluationContextBase(prep, execResult);
+    const prevDurableRecord = this.evaluatedBySymbol.get(prep.symbol);
     let retestLifecycle: BreakoutRetestLifecycleRecord | null = null;
     if (base.lifecycleEvalInput) {
       const requireDurable =
@@ -3717,7 +4448,14 @@ export class AIStockPatternAndPaperTradeEngine {
         { requireDurablePersistence: requireDurable }
       );
       if (persistRes.blockedByPersistence) {
-        this.evaluatedBySymbol.delete(prep.symbol);
+        if (prevDurableRecord) {
+          this.evaluatedBySymbol.set(prep.symbol, prevDurableRecord);
+        } else {
+          this.evaluatedBySymbol.delete(prep.symbol);
+        }
+        if (prep.added15mSignalId) {
+          this.processedBreakoutSignals.delete(prep.added15mSignalId);
+        }
         this.invalidateSnapshotCache();
         throw new LifecyclePersistenceError(
           persistRes.error ??

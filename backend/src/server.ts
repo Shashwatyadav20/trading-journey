@@ -285,6 +285,9 @@ const start = async () => {
       aiUniverseProductionService.startBackgroundRefreshScheduler({
         getExistingRowsBySymbol: () =>
           aiStockPatternAndPaperTradeEngine.getPersistedRowsBySymbol(),
+        onPriority15mCycle: async () => {
+          await aiStockPatternAndPaperTradeEngine.runBackgroundPriority15mCycleForApprovedUsersAsync();
+        },
         onBatchRefreshed: async (rows, updatedTelemetry) => {
           await aiStockPatternAndPaperTradeEngine.evaluatePersistedUniverseRowsAsync(
             rows,

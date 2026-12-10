@@ -202,6 +202,44 @@ export class BreakoutRetestLifecycleManager {
     };
   }
 
+  /**
+   * Phase 26.2.87 — Restart-safe duplicate breakout prevention backed by
+   * hydrated Supabase lifecycle records (`seenCycleIds`, `activeBySymbol`, `history`).
+   */
+  public hasSeenBreakoutEvent(params: {
+    symbol: string;
+    direction: "BULLISH" | "BEARISH";
+    breakoutLevel: number;
+    confirmationTimestampIso: string;
+    userId?: string | null;
+  }): boolean {
+    const cleanSymbol = normalizeNseSymbol(params.symbol);
+    const cycleId = buildBreakoutCycleId({
+      symbol: cleanSymbol,
+      direction: params.direction,
+      breakoutConfirmedAtIso: params.confirmationTimestampIso,
+      breakoutLevel: params.breakoutLevel,
+    });
+    if (this.seenCycleIds.has(cycleId)) {
+      return true;
+    }
+    const scoped = this.activeBySymbol.get(
+      this.scopeKey(cleanSymbol, params.userId)
+    );
+    if (
+      scoped &&
+      scoped.cycleId === cycleId &&
+      (!params.userId || scoped.userId === params.userId)
+    ) {
+      return true;
+    }
+    return this.history.some(
+      (h) =>
+        h.cycleId === cycleId &&
+        (!params.userId || h.userId === params.userId)
+    );
+  }
+
   public evaluate(input: EvaluateBreakoutRetestInput): BreakoutRetestLifecycleRecord {
     const nowIso = input.nowIso ?? new Date().toISOString();
     const nowMs = Date.parse(nowIso);

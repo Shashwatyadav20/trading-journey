@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
@@ -329,6 +329,19 @@ export function AIStockPatternAndPaperTradeDashboard({
       (initialSnapshot ?? cachedSnapshot)?.evaluatedStocks[0] ?? null
     );
 
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
+  const [autoRefreshIntervalSec, setAutoRefreshIntervalSec] =
+    useState<number>(15);
+  const [lastVisibleQuoteSyncIso, setLastVisibleQuoteSyncIso] = useState<
+    string | null
+  >(null);
+  const [visibleQuoteError, setVisibleQuoteError] = useState<string | null>(
+    null
+  );
+  const visibleQuoteInFlightRef = useRef<boolean>(false);
+  const lastVisibleFetchMsRef = useRef<number>(0);
+  const rateLimitedUntilMsRef = useRef<number>(0);
+
   const [cardSearch, setCardSearch] = useState("");
   const [cardPatternFilter, setCardPatternFilter] = useState<
     | "ALL"
@@ -541,6 +554,268 @@ export function AIStockPatternAndPaperTradeDashboard({
       }
     });
   }, [snapshot.evaluatedStocks, cardSearch, cardPatternFilter]);
+
+  const visibleCardSymbols = useMemo(
+    () => filteredStockCards.slice(0, 20).map((s) => s.symbol),
+    [filteredStockCards]
+  );
+
+  const refreshVisibleCardQuotes = useCallback(async () => {
+    if (
+      !hasLoadedData ||
+      visibleCardSymbols.length === 0 ||
+      visibleQuoteInFlightRef.current
+    ) {
+      return;
+    }
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (
+      nowMs < rateLimitedUntilMsRef.current ||
+      (lastVisibleFetchMsRef.current > 0 &&
+        nowMs - lastVisibleFetchMsRef.current < 5_000)
+    ) {
+      return;
+    }
+
+    visibleQuoteInFlightRef.current = true;
+    lastVisibleFetchMsRef.current = nowMs;
+    try {
+      const { authenticatedFetch } = await import(
+        "../../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/ai/visible-quotes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols: visibleCardSymbols.slice(0, 20) }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        retryAfterMs?: number;
+        retrievedAtIso?: string;
+        quotes?: Array<{
+          symbol: string;
+          ltp: number | null;
+          dailyChangePct?: number | null;
+          candleClose: number | null;
+          priceStatus: "LIVE" | "DELAYED" | "STALE" | "UNAVAILABLE";
+          dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+          quoteTimestampIso: string | null;
+          retrievedAtIso: string;
+          provider: string;
+          preservedPreviousOnError: boolean;
+          error: string | null;
+        }>;
+      };
+      if (res.status === 429) {
+        const waitMs =
+          typeof json.retryAfterMs === "number" && json.retryAfterMs > 0
+            ? json.retryAfterMs
+            : 5_000;
+        rateLimitedUntilMsRef.current = Date.now() + waitMs;
+        return;
+      }
+      if (!res.ok || !json.ok || !Array.isArray(json.quotes)) {
+        throw new Error(
+          json.error ?? `Quote refresh failed (HTTP ${res.status})`
+        );
+      }
+
+      const bySym = new Map(json.quotes.map((q) => [q.symbol, q]));
+      setSnapshot((prev) => {
+        let anyChanged = false;
+        const nextEvaluated = prev.evaluatedStocks.map((stock) => {
+          const q = bySym.get(stock.symbol);
+          if (!q) return stock;
+          const nextLtp =
+            q.ltp !== null && Number.isFinite(q.ltp)
+              ? q.ltp
+              : q.preservedPreviousOnError
+              ? stock.ltp ?? stock.currentPrice
+              : null;
+          const nextCurrentPrice =
+            nextLtp !== null
+              ? nextLtp
+              : q.preservedPreviousOnError
+              ? stock.currentPrice
+              : null;
+          const nextDailyChangePct =
+            q.dailyChangePct !== undefined && q.dailyChangePct !== null
+              ? q.dailyChangePct
+              : stock.dailyChangePct;
+          const nextQuoteTs = q.quoteTimestampIso ?? stock.quoteTimestampIso;
+          if (
+            stock.currentPrice === nextCurrentPrice &&
+            stock.ltp === nextLtp &&
+            stock.dailyChangePct === nextDailyChangePct &&
+            stock.priceStatus === q.priceStatus &&
+            stock.dataFreshness === q.dataFreshness &&
+            stock.quoteTimestampIso === nextQuoteTs
+          ) {
+            return stock;
+          }
+          anyChanged = true;
+          return {
+            ...stock,
+            currentPrice: nextCurrentPrice,
+            ltp: nextLtp,
+            dailyChangePct: nextDailyChangePct,
+            candleClose: q.candleClose ?? stock.candleClose,
+            priceStatus: q.priceStatus,
+            dataFreshness: q.dataFreshness,
+            quoteTimestampIso: nextQuoteTs,
+            lastScannedAtIso: q.retrievedAtIso,
+          };
+        });
+        if (!anyChanged) return prev;
+        const nextSnap = {
+          ...prev,
+          evaluatedStocks: nextEvaluated,
+        };
+        dashboardDataStore.setModuleData("aiPatternScanner", nextSnap);
+        return nextSnap;
+      });
+
+      setSelectedDetailStock((prev) => {
+        if (!prev) return prev;
+        const q = bySym.get(prev.symbol);
+        if (!q) return prev;
+        const nextLtp =
+          q.ltp !== null && Number.isFinite(q.ltp)
+            ? q.ltp
+            : q.preservedPreviousOnError
+            ? prev.ltp ?? prev.currentPrice
+            : null;
+        const nextCurrentPrice =
+          nextLtp !== null
+            ? nextLtp
+            : q.preservedPreviousOnError
+            ? prev.currentPrice
+            : null;
+        const nextDailyChangePct =
+          q.dailyChangePct !== undefined && q.dailyChangePct !== null
+            ? q.dailyChangePct
+            : prev.dailyChangePct;
+        const nextQuoteTs = q.quoteTimestampIso ?? prev.quoteTimestampIso;
+        if (
+          prev.currentPrice === nextCurrentPrice &&
+          prev.ltp === nextLtp &&
+          prev.dailyChangePct === nextDailyChangePct &&
+          prev.priceStatus === q.priceStatus &&
+          prev.dataFreshness === q.dataFreshness &&
+          prev.quoteTimestampIso === nextQuoteTs
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          currentPrice: nextCurrentPrice,
+          ltp: nextLtp,
+          dailyChangePct: nextDailyChangePct,
+          candleClose: q.candleClose ?? prev.candleClose,
+          priceStatus: q.priceStatus,
+          dataFreshness: q.dataFreshness,
+          quoteTimestampIso: nextQuoteTs,
+          lastScannedAtIso: q.retrievedAtIso,
+        };
+      });
+
+      setLastVisibleQuoteSyncIso(
+        json.retrievedAtIso ?? new Date().toISOString()
+      );
+      setVisibleQuoteError(null);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Backend unavailable — retaining last valid price";
+      // Retain last valid prices and clearly mark cards STALE without flicker
+      const visibleSet = new Set(visibleCardSymbols);
+      setSnapshot((prev) => {
+        let anyChanged = false;
+        const nextEvaluated = prev.evaluatedStocks.map((stock) => {
+          if (!visibleSet.has(stock.symbol)) return stock;
+          const nextStatus: "STALE" | "UNAVAILABLE" =
+            stock.currentPrice !== null ? "STALE" : "UNAVAILABLE";
+          const nextFresh: "STALE" | "DATA_INVALID" =
+            stock.currentPrice !== null ? "STALE" : "DATA_INVALID";
+          if (
+            stock.priceStatus === nextStatus &&
+            stock.dataFreshness === nextFresh
+          ) {
+            return stock;
+          }
+          anyChanged = true;
+          return {
+            ...stock,
+            priceStatus: nextStatus,
+            dataFreshness: nextFresh,
+          };
+        });
+        return anyChanged ? { ...prev, evaluatedStocks: nextEvaluated } : prev;
+      });
+      setVisibleQuoteError(msg);
+    } finally {
+      visibleQuoteInFlightRef.current = false;
+    }
+  }, [hasLoadedData, visibleCardSymbols]);
+
+  useEffect(() => {
+    if (!hasLoadedData || !autoRefreshEnabled || visibleCardSymbols.length === 0) {
+      return;
+    }
+    const intervalMs = Math.max(5_000, autoRefreshIntervalSec * 1000);
+    let timerId: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (timerId !== null) return;
+      timerId = setInterval(() => {
+        void refreshVisibleCardQuotes();
+      }, intervalMs);
+    };
+    const stopPolling = () => {
+      if (timerId !== null) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        stopPolling();
+      } else {
+        void refreshVisibleCardQuotes();
+        startPolling();
+      }
+    };
+
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      void refreshVisibleCardQuotes();
+      startPolling();
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibility);
+    }
+
+    return () => {
+      stopPolling();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibility);
+      }
+    };
+  }, [
+    hasLoadedData,
+    autoRefreshEnabled,
+    autoRefreshIntervalSec,
+    visibleCardSymbols,
+    refreshVisibleCardQuotes,
+  ]);
 
   const sortedWatchlist = useMemo(() => {
     const filtered = snapshot.breakoutWatchlist.filter((row) =>
@@ -1304,8 +1579,56 @@ export function AIStockPatternAndPaperTradeDashboard({
             </div>
           </div>
 
+          {/* Visible-Cards Auto-Refresh Controls (max 20 symbols, read-only quotes) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/70 border border-slate-800 text-[11px] font-mono">
+            <div className="flex flex-wrap items-center gap-2 text-slate-300">
+              <span
+                className={`px-1.5 py-0.5 rounded font-bold ${
+                  visibleQuoteError
+                    ? "bg-amber-500/20 text-amber-300"
+                    : autoRefreshEnabled
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                {visibleQuoteError
+                  ? "STALE (RETAINED)"
+                  : autoRefreshEnabled
+                  ? `SILENT AUTO ${autoRefreshIntervalSec}s (Yahoo ~15m delayed)`
+                  : "AUTO-REFRESH PAUSED"}
+              </span>
+              <span className="text-slate-400">
+                Visible: {visibleCardSymbols.length}/20 max
+              </span>
+              {lastVisibleQuoteSyncIso && (
+                <span className="text-slate-400">
+                  Sync: {lastVisibleQuoteSyncIso.slice(11, 19)} UTC
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={autoRefreshIntervalSec}
+                onChange={(e) => setAutoRefreshIntervalSec(Number(e.target.value))}
+                aria-label="Visible Cards Refresh Interval"
+                className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200"
+              >
+                <option value={15}>15s</option>
+                <option value={30}>30s</option>
+                <option value={60}>60s</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setAutoRefreshEnabled((v) => !v)}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+              >
+                {autoRefreshEnabled ? "Pause" : "Resume"}
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[560px] overflow-y-auto pr-1">
-            {filteredStockCards.slice(0, 24).map((stock) => {
+            {filteredStockCards.slice(0, 20).map((stock) => {
               const isSelected = selectedDetailStock?.symbol === stock.symbol;
               const borderTone =
                 stock.badgeColorTone === "GREEN"
@@ -1353,13 +1676,30 @@ export function AIStockPatternAndPaperTradeDashboard({
 
                     <div className="text-right font-mono">
                       <div className="text-sm font-bold text-slate-100">
-                        {fmtPrice(stock.currentPrice)}
+                        {fmtPrice(stock.ltp ?? stock.currentPrice)}
                       </div>
-                      <div className="text-[9px] text-slate-400">
-                        {stock.priceStatus ?? stock.dataFreshness}
-                        {stock.quoteTimestampIso
-                          ? ` · ${stock.quoteTimestampIso.slice(11, 16)} UTC`
-                          : ""}
+                      <div className="flex items-center justify-end gap-1 text-[9px]">
+                        <span
+                          className={`px-1 py-0.2 rounded font-bold ${
+                            stock.priceStatus === "LIVE"
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : stock.priceStatus === "DELAYED"
+                              ? "bg-sky-500/20 text-sky-300"
+                              : stock.priceStatus === "STALE"
+                              ? "bg-amber-500/20 text-amber-300"
+                              : "bg-rose-500/20 text-rose-300"
+                          }`}
+                        >
+                          {stock.priceStatus ??
+                            (stock.dataFreshness === "FRESH"
+                              ? "DELAYED"
+                              : stock.dataFreshness)}
+                        </span>
+                        <span className="text-slate-400">
+                          {stock.quoteTimestampIso
+                            ? `${stock.quoteTimestampIso.slice(11, 16)} UTC`
+                            : "No TS"}
+                        </span>
                       </div>
                       <div
                         className={`text-[10px] font-bold ${
