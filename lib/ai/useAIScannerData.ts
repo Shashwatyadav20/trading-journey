@@ -104,42 +104,96 @@ function setSharedState(
   listeners.forEach((cb) => cb(sharedState));
 }
 
+export function getAIScannerSharedStateSnapshot(): AIScannerSharedStoreState {
+  return sharedState;
+}
+
+export type FetchErrorKind =
+  | "TIMEOUT"
+  | "AUTH_ERROR"
+  | "HTTP_ERROR"
+  | "INVALID_JSON"
+  | "NETWORK_ERROR";
+
 async function fetchJsonWithTimeout(
   url: string,
-  timeoutMs = 12_000
-): Promise<{ ok: boolean; status: number; json: unknown; error?: string }> {
+  timeoutMs = 15_000,
+  fetchFn: typeof fetch = fetch
+): Promise<{
+  ok: boolean;
+  status: number;
+  json: unknown;
+  error?: string;
+  errorKind?: FetchErrorKind;
+}> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    const res = await fetchFn(url, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
     const contentType = res.headers.get("content-type") ?? "";
     let parsed: unknown = null;
+    let jsonParseFailed = false;
     if (contentType.includes("application/json")) {
-      parsed = await res.json().catch(() => null);
+      try {
+        parsed = await res.json();
+      } catch {
+        parsed = null;
+        jsonParseFailed = true;
+      }
     } else {
       const txt = await res.text().catch(() => "");
       try {
         parsed = JSON.parse(txt);
       } catch {
         parsed = null;
+        jsonParseFailed = true;
       }
     }
     if (!res.ok) {
       const serverErr =
-        parsed && typeof parsed === "object" && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
+        parsed &&
+        typeof parsed === "object" &&
+        "error" in parsed &&
+        typeof (parsed as { error?: unknown }).error === "string"
           ? (parsed as { error: string }).error
           : `HTTP ${res.status}`;
-      return { ok: false, status: res.status, json: parsed, error: serverErr };
+      const errorKind: FetchErrorKind =
+        res.status === 401 || res.status === 403 ? "AUTH_ERROR" : "HTTP_ERROR";
+      return {
+        ok: false,
+        status: res.status,
+        json: parsed,
+        error: serverErr,
+        errorKind,
+      };
+    }
+    if (jsonParseFailed || parsed === null) {
+      return {
+        ok: false,
+        status: res.status,
+        json: null,
+        error: "Server returned invalid JSON",
+        errorKind: "INVALID_JSON",
+      };
     }
     return { ok: true, status: res.status, json: parsed };
   } catch (err: unknown) {
-    const msg =
-      err instanceof Error && err.name === "AbortError"
-        ? "Request timed out"
-        : err instanceof Error
-        ? err.message
-        : "Network request failed";
-    return { ok: false, status: 0, json: null, error: msg };
+    const isTimeout = err instanceof Error && err.name === "AbortError";
+    const msg = isTimeout
+      ? "Request timed out"
+      : err instanceof Error
+      ? err.message
+      : "Network request failed";
+    return {
+      ok: false,
+      status: 0,
+      json: null,
+      error: msg,
+      errorKind: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -184,16 +238,50 @@ export async function syncAIBreakoutPipelineLedger(): Promise<AIBreakoutPaperLed
   return mapped;
 }
 
-export async function syncAIStocksDataBridge(force = false): Promise<AIStocksBridgeQueryResponse | null> {
-  const qs = force ? "?limit=3000&offset=0&force=true" : "?limit=3000&offset=0";
-  const result = await fetchJsonWithTimeout(`/api/ai/stocks-bridge${qs}`, 15_000);
-  if (!result.ok) {
+export const STOCKS_BRIDGE_PAGE_SIZE = 500;
+
+function formatBridgeFetchError(res: {
+  status: number;
+  error?: string;
+  errorKind?: FetchErrorKind;
+}): string {
+  switch (res.errorKind) {
+    case "TIMEOUT":
+      return "AI Stocks Data Bridge timed out while loading stocks. Click Retry to try again.";
+    case "AUTH_ERROR":
+      return `Authentication required for AI Stocks Data Bridge (HTTP ${res.status}).`;
+    case "INVALID_JSON":
+      return "AI Stocks Data Bridge returned invalid JSON.";
+    case "HTTP_ERROR":
+      return `AI Stocks Data Bridge failed (${res.error ?? `HTTP ${res.status}`}).`;
+    default:
+      return `AI Stocks Data Bridge unavailable (${res.error ?? "Network error"}).`;
+  }
+}
+
+export async function syncAIStocksDataBridge(
+  force = false,
+  deps?: {
+    fetchFn?: typeof fetch;
+    pageSize?: number;
+    timeoutMs?: number;
+  }
+): Promise<AIStocksBridgeQueryResponse | null> {
+  const pageSize = Math.max(50, Math.min(1000, deps?.pageSize ?? STOCKS_BRIDGE_PAGE_SIZE));
+  const timeoutMs = deps?.timeoutMs ?? 20_000;
+  const fetchFn = deps?.fetchFn ?? fetch;
+
+  const firstQs = `?limit=${pageSize}&offset=0${force ? "&force=true" : ""}`;
+  const firstRes = await fetchJsonWithTimeout(
+    `/api/ai/stocks-bridge${firstQs}`,
+    timeoutMs,
+    fetchFn
+  );
+  if (!firstRes.ok) {
+    const msg = formatBridgeFetchError(firstRes);
     setSharedState((prev) => ({
       ...prev,
-      backendError:
-        prev.bridgeRecords.length === 0
-          ? `AI Stocks Data Bridge unavailable (${result.error ?? `HTTP ${result.status}`}).`
-          : prev.backendError,
+      backendError: msg,
       apiDiagnostics: {
         ...prev.apiDiagnostics,
         bridgeStatus: "ERROR",
@@ -201,14 +289,17 @@ export async function syncAIStocksDataBridge(force = false): Promise<AIStocksBri
     }));
     return null;
   }
-  const json = result.json as AIStocksBridgeQueryResponse | null;
-  if (!json?.ok || !Array.isArray(json.items)) {
+
+  const firstJson = firstRes.json as AIStocksBridgeQueryResponse | null;
+  if (
+    !firstJson ||
+    firstJson.ok !== true ||
+    !Array.isArray(firstJson.items) ||
+    !firstJson.counts
+  ) {
     setSharedState((prev) => ({
       ...prev,
-      backendError:
-        prev.bridgeRecords.length === 0
-          ? "AI Stocks Data Bridge returned an invalid response."
-          : prev.backendError,
+      backendError: "AI Stocks Data Bridge returned an invalid response schema.",
       apiDiagnostics: {
         ...prev.apiDiagnostics,
         bridgeStatus: "ERROR",
@@ -216,20 +307,97 @@ export async function syncAIStocksDataBridge(force = false): Promise<AIStocksBri
     }));
     return null;
   }
+
+  const bySymbol = new Map<string, (typeof firstJson.items)[number]>();
+  for (const item of firstJson.items) {
+    if (item?.symbol) bySymbol.set(item.symbol, item);
+  }
+
+  const totalMatching = Number.isFinite(firstJson.totalMatching)
+    ? firstJson.totalMatching
+    : firstJson.items.length;
+
+  // Publish first page immediately while fetching remaining pages
   setSharedState((prev) => ({
     ...prev,
-    bridgeRecords: json.items,
-    bridgeCounts: json.counts,
+    bridgeRecords: Array.from(bySymbol.values()),
+    bridgeCounts: firstJson.counts,
     backendError: null,
     apiDiagnostics: {
       ...prev.apiDiagnostics,
       bridgeStatus: "CONNECTED",
-      lastSynchronizedAtIso: json.dataFreshness.lastSynchronizedAtIso,
-      latest4hBlockTimestampIst: json.dataFreshness.latest4hBlockTimestampIst,
-      latestFundamentalScanDate: json.dataFreshness.latestFundamentalScanDate,
+      lastSynchronizedAtIso: firstJson.dataFreshness?.lastSynchronizedAtIso ?? null,
+      latest4hBlockTimestampIst:
+        firstJson.dataFreshness?.latest4hBlockTimestampIst ?? null,
+      latestFundamentalScanDate:
+        firstJson.dataFreshness?.latestFundamentalScanDate ?? null,
     },
   }));
-  return json;
+
+  if (totalMatching > pageSize && firstJson.items.length > 0) {
+    const offsets: number[] = [];
+    for (let off = pageSize; off < totalMatching; off += pageSize) {
+      offsets.push(off);
+    }
+
+    // Fetch remaining pages in bounded batches of 2 (reusing server cache without force=true)
+    for (let i = 0; i < offsets.length; i += 2) {
+      const chunk = offsets.slice(i, i + 2);
+      const pageResults = await Promise.all(
+        chunk.map((off) =>
+          fetchJsonWithTimeout(
+            `/api/ai/stocks-bridge?limit=${pageSize}&offset=${off}`,
+            timeoutMs,
+            fetchFn
+          )
+        )
+      );
+      for (const pageRes of pageResults) {
+        if (!pageRes.ok) {
+          const msg = formatBridgeFetchError(pageRes);
+          setSharedState((prev) => ({
+            ...prev,
+            backendError: msg,
+            apiDiagnostics: {
+              ...prev.apiDiagnostics,
+              bridgeStatus: "ERROR",
+            },
+          }));
+          return null;
+        }
+        const pageJson = pageRes.json as AIStocksBridgeQueryResponse | null;
+        if (!pageJson || pageJson.ok !== true || !Array.isArray(pageJson.items)) {
+          setSharedState((prev) => ({
+            ...prev,
+            backendError:
+              "AI Stocks Data Bridge returned an invalid paginated response.",
+            apiDiagnostics: {
+              ...prev.apiDiagnostics,
+              bridgeStatus: "ERROR",
+            },
+          }));
+          return null;
+        }
+        for (const item of pageJson.items) {
+          if (item?.symbol) bySymbol.set(item.symbol, item);
+        }
+      }
+    }
+
+    const mergedItems = Array.from(bySymbol.values());
+    setSharedState((prev) => ({
+      ...prev,
+      bridgeRecords: mergedItems,
+    }));
+    return {
+      ...firstJson,
+      items: mergedItems,
+      limit: totalMatching,
+      offset: 0,
+    };
+  }
+
+  return firstJson;
 }
 
 export async function loadSharedAIScannerData(force = false): Promise<void> {
@@ -780,7 +948,11 @@ export function useAIScannerData(autoLoad = true) {
   const allRecords: AIBreakoutStockRecord[] = useMemo(
     () =>
       buildAIBreakoutStockRecords({
-        latestScan: state.latestScan,
+        latestScan:
+          state.apiDiagnostics.bridgeStatus === "ERROR" &&
+          state.bridgeRecords.length === 0
+            ? null
+            : state.latestScan,
         universeItems: state.universeItems,
         bridgeRecords: state.bridgeRecords,
         reportsBySymbol: state.reportsBySymbol,
@@ -789,6 +961,7 @@ export function useAIScannerData(autoLoad = true) {
         persistedTrades: rawTrades,
       }),
     [
+      state.apiDiagnostics.bridgeStatus,
       state.latestScan,
       state.universeItems,
       state.bridgeRecords,

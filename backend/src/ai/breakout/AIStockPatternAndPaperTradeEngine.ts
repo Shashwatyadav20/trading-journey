@@ -4343,21 +4343,28 @@ export class AIStockPatternAndPaperTradeEngine {
         ? "REJECTED"
         : "NONE";
 
-    const breakoutLevelForLifecycle =
-      breakoutConfirmation.consolidationResistance ??
-      consolidation.consolidationHigh ??
-      previousDayBreakout.previousDayHigh ??
-      currentPrice ??
-      0;
-    const isBreakoutConfirmedForLifecycle =
-      breakoutConfirmation.qualified ||
-      breakoutConfirmation.lifecycleState === "CONFIRMED" ||
-      consolidationLifecycleState === "BREAKOUT_CONFIRMED";
     const lifecycleDirection =
       breakoutConfirmation.setupType === "BEARISH_BREAKOUT" ||
       breakoutConfirmation.setupType === "BEARISH_RETEST"
         ? "BEARISH"
         : "BULLISH";
+    const breakoutLevelForLifecycle =
+      lifecycleDirection === "BEARISH"
+        ? breakoutConfirmation.breakoutTriggerPrice ??
+          consolidation.consolidationLow ??
+          previousDayBreakout.previousDayLow ??
+          currentPrice ??
+          0
+        : breakoutConfirmation.breakoutTriggerPrice ??
+          breakoutConfirmation.consolidationResistance ??
+          consolidation.consolidationHigh ??
+          previousDayBreakout.previousDayHigh ??
+          currentPrice ??
+          0;
+    const isBreakoutConfirmedForLifecycle =
+      breakoutConfirmation.qualified ||
+      breakoutConfirmation.lifecycleState === "CONFIRMED" ||
+      consolidationLifecycleState === "BREAKOUT_CONFIRMED";
     const shouldTrackLifecycle =
       breakoutLevelForLifecycle > 0 &&
       (isBreakoutConfirmedForLifecycle ||

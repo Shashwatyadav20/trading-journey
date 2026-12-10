@@ -15,6 +15,7 @@ import { DailyRiskController } from "../../indian/risk/DailyRiskController";
 import { DEFAULT_NIFTY_CONFIG } from "../../indian/config/niftyConfig";
 import { BrokerSafetyLock } from "../../indian/security/BrokerSafetyLock";
 import type { PersistedUniverseStockRow } from "../../ai/breakout/AIUniverseProductionService";
+import { BreakoutRetestLifecycleManager } from "../../ai/breakout/BreakoutRetestLifecycleManager";
 
 function makeTs(baseMs: number, barIndex: number): string {
   return new Date(baseMs + barIndex * 4 * 3600_000).toISOString();
@@ -271,11 +272,40 @@ function makeAtomicEngines(options?: {
   });
   autoEngine.startAutoPaperTrading();
 
+  const lifecycleManager = new BreakoutRetestLifecycleManager(
+    () =>
+      ({
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              order: async () => ({ data: [], error: null }),
+            }),
+          }),
+          upsert: async () => ({ data: null, error: null }),
+          update: () => ({
+            eq: () => ({
+              eq: () => ({
+                eq: () => ({
+                  select: () => ({
+                    maybeSingle: async () => ({
+                      data: { version: 2 },
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      }) as never
+  );
+
   const scanner = new AIStockPatternAndPaperTradeEngine({
     autoPaperTradeEnabled: true,
     autoPaperEngine: autoEngine,
     paperOpsEngine: paperOps,
     riskEngine,
+    lifecycleManager,
     preloadFromPersistedScan: false,
   });
 
@@ -307,21 +337,72 @@ describe("Phase 26.2.35 — Atomic Scanner Execution + ₹1L Capital + Risk Reme
       source: "TEST",
     });
 
+    const userId = "test-user-26235";
+    const day2Confirm = new Date(Date.parse(day2) + 4 * 3600_000).toISOString();
+    const bullRetestCandles = buildBullishCandles(day2, true);
+    const bearRetestCandles = buildBearishCandles(day2, true);
+
     await scanner.evaluatePersistedUniverseRowsAsync(
       [
         row("INFY", "IT", buildBullishCandles(day1, false), day1),
         row("TCS", "BANKING", buildBearishCandles(day1, false), day1),
       ],
       undefined,
-      day1
+      day1,
+      { userId, skip15mFetch: true }
     );
     await scanner.evaluatePersistedUniverseRowsAsync(
       [
-        row("HDFCBANK", "AUTO", buildBullishCandles(day2, true), day2),
-        row("SUNPHARMA", "PHARMA", buildBearishCandles(day2, true), day2),
+        row("HDFCBANK", "AUTO", bullRetestCandles, day2),
+        row("SUNPHARMA", "PHARMA", bearRetestCandles, day2),
       ],
       undefined,
-      day2
+      day2,
+      { userId, skip15mFetch: true }
+    );
+    // Retest-required setups enter RETEST_PENDING on initial breakout and execute after retest confirmation
+    await scanner.evaluatePersistedUniverseRowsAsync(
+      [
+        row(
+          "HDFCBANK",
+          "AUTO",
+          [
+            ...bullRetestCandles,
+            {
+              timestampIso: day2Confirm,
+              timestampIst: day2Confirm,
+              open: 1025,
+              high: 1044,
+              low: 1024,
+              close: 1040,
+              volume: 220_000,
+              isComplete: true,
+            },
+          ],
+          day2Confirm
+        ),
+        row(
+          "SUNPHARMA",
+          "PHARMA",
+          [
+            ...bearRetestCandles,
+            {
+              timestampIso: day2Confirm,
+              timestampIst: day2Confirm,
+              open: 994,
+              high: 996,
+              low: 976,
+              close: 978,
+              volume: 220_000,
+              isComplete: true,
+            },
+          ],
+          day2Confirm
+        ),
+      ],
+      undefined,
+      day2Confirm,
+      { userId, skip15mFetch: true }
     );
 
     expect(defaultAtomic).toHaveBeenCalledTimes(4);
@@ -369,6 +450,7 @@ describe("Phase 26.2.35 — Atomic Scanner Execution + ₹1L Capital + Risk Reme
     });
     const timeoutRes = await timeoutScanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
+        userId: "test-user-26235",
         symbol: "INFY",
         companyName: "Infosys",
         candles: buildBullishCandles("2026-12-07T06:00:00.000Z", false),

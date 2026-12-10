@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Radar,
@@ -20,6 +20,8 @@ import {
 import { useAIScannerData } from "../../../lib/ai/useAIScannerData";
 import type { Phase20PatternScannerSnapshot } from "../../../lib/ai/aiStockPatternPhase20Types";
 import { dashboardDataStore } from "../../../lib/stores/dashboardDataStore";
+import { supabase } from "../../../lib/supabase";
+import { createPatternSnapshotCoordinator } from "../../../lib/ai/patternSnapshotHydrator";
 import {
   buildWaitingForRetestCards,
   selectPendingRetestRecords,
@@ -50,11 +52,27 @@ export function AIBreakoutScannerView() {
   const [patternLoading, setPatternLoading] = useState(false);
   const [patternError, setPatternError] = useState<string | null>(null);
 
-  const cachedPattern = dashboardDataStore.getModuleEntry<Phase20PatternScannerSnapshot>(
-    "aiPatternScanner"
-  );
   const [patternSnapshot, setPatternSnapshot] =
-    useState<Phase20PatternScannerSnapshot | null>(cachedPattern?.data ?? null);
+    useState<Phase20PatternScannerSnapshot | null>(null);
+  const authUserIdRef = useRef<string | null>(null);
+  const patternCoordinatorRef = useRef(
+    createPatternSnapshotCoordinator({
+      onSnapshot: (snapshot) => {
+        setPatternSnapshot(snapshot);
+        dashboardDataStore.setModuleData("aiPatternScanner", snapshot);
+      },
+      onClearSnapshot: () => {
+        setPatternSnapshot(null);
+        dashboardDataStore.setModuleData("aiPatternScanner", null);
+      },
+      onLoadingChange: (isLoading) => {
+        setPatternLoading(isLoading);
+      },
+      onErrorChange: (err) => {
+        setPatternError(err);
+      },
+    })
+  );
 
   const {
     reportsBySymbol,
@@ -76,31 +94,56 @@ export function AIBreakoutScannerView() {
     closeActivePaperTrade,
   } = useAIScannerData(true);
 
-  const loadPatternSnapshot = useCallback(async () => {
-    setPatternLoading(true);
-    setPatternError(null);
-    try {
-      const { authenticatedFetch } = await import(
-        "../../../lib/auth/authenticatedFetch"
-      );
-      const res = await authenticatedFetch("/api/ai/pattern-scanner?all=true");
-      const json = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        snapshot?: Phase20PatternScannerSnapshot;
-      };
-      if (!res.ok || !json.ok || !json.snapshot) {
-        throw new Error(json.error ?? "Failed to load setup status.");
+  useEffect(() => {
+    let active = true;
+    const coordinator = patternCoordinatorRef.current;
+
+    const syncSession = (userId: string | null) => {
+      if (!active) return;
+      authUserIdRef.current = userId;
+      const { shouldHydrate } = coordinator.setAuthenticatedUser(userId);
+      if (shouldHydrate && userId) {
+        void coordinator.loadSnapshot(userId);
       }
-      setPatternSnapshot(json.snapshot);
-      dashboardDataStore.setModuleData("aiPatternScanner", json.snapshot);
-    } catch (err: unknown) {
-      setPatternError(
-        err instanceof Error ? err.message : "Failed to refresh setup data."
-      );
-    } finally {
-      setPatternLoading(false);
+    };
+
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        syncSession(data.session?.user?.id ?? null);
+      })
+      .catch(() => {
+        syncSession(null);
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      syncSession(session?.user?.id ?? null);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const loadPatternSnapshot = useCallback(async () => {
+    const coordinator = patternCoordinatorRef.current;
+    let userId = authUserIdRef.current;
+    if (!userId) {
+      const { data } = await supabase.auth.getSession().catch(() => ({
+        data: { session: null },
+      }));
+      userId = data.session?.user?.id ?? null;
+      authUserIdRef.current = userId;
+      coordinator.setAuthenticatedUser(userId);
     }
+    if (!userId) {
+      setPatternError("Please sign in to load your AI stock setups.");
+      return;
+    }
+    await coordinator.loadSnapshot(userId, { force: true });
   }, []);
 
   const handleManualRefresh = useCallback(async () => {

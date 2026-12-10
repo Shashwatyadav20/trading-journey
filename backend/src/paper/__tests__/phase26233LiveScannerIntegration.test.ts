@@ -9,6 +9,7 @@ import { CentralizedRiskManagementEngine } from "../../risk/CentralizedRiskManag
 import { DailyRiskController } from "../../indian/risk/DailyRiskController";
 import { DEFAULT_NIFTY_CONFIG } from "../../indian/config/niftyConfig";
 import { BrokerSafetyLock } from "../../indian/security/BrokerSafetyLock";
+import { BreakoutRetestLifecycleManager } from "../../ai/breakout/BreakoutRetestLifecycleManager";
 
 function makeTs(baseMs: number, barIndex: number): string {
   return new Date(baseMs + barIndex * 4 * 3600_000).toISOString();
@@ -253,19 +254,48 @@ function makeLiveScannerEngines(options?: { failStorage?: boolean }) {
       saveState: (s) => {
         p15State = structuredClone(s);
       },
-      createPaperTradeAtomic: async () =>
+      createPaperTradeAtomic: async (payload) =>
         options?.failStorage
           ? { ok: false, reason: "SUPABASE_UNAVAILABLE" }
-          : { ok: true, tradeId: "OK", version: 1 },
+          : { ok: true, tradeId: payload.tradeId, version: 1 },
     },
   });
   autoEngine.startAutoPaperTrading();
+
+  const lifecycleManager = new BreakoutRetestLifecycleManager(
+    () =>
+      ({
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              order: async () => ({ data: [], error: null }),
+            }),
+          }),
+          upsert: async () => ({ data: null, error: null }),
+          update: () => ({
+            eq: () => ({
+              eq: () => ({
+                eq: () => ({
+                  select: () => ({
+                    maybeSingle: async () => ({
+                      data: { version: 2 },
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      }) as never
+  );
 
   const scanner = new AIStockPatternAndPaperTradeEngine({
     autoPaperTradeEnabled: true,
     autoPaperEngine: autoEngine,
     paperOpsEngine: paperOps,
     riskEngine,
+    lifecycleManager,
     preloadFromPersistedScan: false,
   });
 
@@ -273,13 +303,15 @@ function makeLiveScannerEngines(options?: { failStorage?: boolean }) {
 }
 
 describe("Phase 26.2.33 — Complete Live 4H Scanner Integration", () => {
-  it("1. Live 4H scanner (evaluateStockAndOptionallyTriggerPaperTrade) detects and executes all 4 setups with correct LONG/SHORT SL & TP", () => {
+  it("1. Live 4H scanner (evaluateStockAndOptionallyTriggerPaperTradeAsync) detects and executes all 4 setups with correct LONG/SHORT SL & TP", async () => {
     const { scanner, paperOps } = makeLiveScannerEngines();
+    const userId = "test-user-26233";
 
     // Day 1: BULLISH_BREAKOUT + BEARISH_BREAKOUT
     const day1 = "2026-12-06T06:00:00.000Z";
-    const bullBrk = scanner.evaluateStockAndOptionallyTriggerPaperTrade(
+    const bullBrk = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
+        userId,
         symbol: "INFY",
         companyName: "Infosys Ltd",
         sector: "IT",
@@ -292,8 +324,9 @@ describe("Phase 26.2.33 — Complete Live 4H Scanner Integration", () => {
     expect(bullBrk.record.breakoutConfirmation.side).toBe("LONG");
     expect(bullBrk.paperTradeTriggered).toBe(true);
 
-    const bearBrk = scanner.evaluateStockAndOptionallyTriggerPaperTrade(
+    const bearBrk = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
+        userId,
         symbol: "TCS",
         companyName: "TCS Ltd",
         sector: "BANKING",
@@ -306,34 +339,94 @@ describe("Phase 26.2.33 — Complete Live 4H Scanner Integration", () => {
     expect(bearBrk.record.breakoutConfirmation.side).toBe("SHORT");
     expect(bearBrk.paperTradeTriggered).toBe(true);
 
-    // Day 2: BULLISH_RETEST + BEARISH_RETEST
+    // Day 2: BULLISH_RETEST + BEARISH_RETEST (2-step lifecycle: RETEST_PENDING -> RETEST_CONFIRMED)
     const day2 = "2026-12-07T06:00:00.000Z";
-    const bullRet = scanner.evaluateStockAndOptionallyTriggerPaperTrade(
+    const day2Confirm = new Date(Date.parse(day2) + 4 * 3600_000).toISOString();
+
+    const bullRetCandles = buildBullishBreakoutCandles(day2, true);
+    const bullRetPending = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
+        userId,
         symbol: "HDFCBANK",
         companyName: "HDFC Bank",
         sector: "AUTO",
-        candles: buildBullishBreakoutCandles(day2, true),
+        candles: bullRetCandles,
         dataFreshness: "FRESH",
       },
       day2
     );
-    expect(bullRet.record.breakoutConfirmation.setupType).toBe("BULLISH_RETEST");
-    expect(bullRet.record.breakoutConfirmation.side).toBe("LONG");
+    expect(bullRetPending.record.breakoutConfirmation.setupType).toBe("BULLISH_RETEST");
+    expect(bullRetPending.record.breakoutConfirmation.side).toBe("LONG");
+    expect(bullRetPending.record.retestLifecycle?.state).toBe("RETEST_PENDING");
+    expect(bullRetPending.paperTradeTriggered).toBe(false);
+
+    const bullRet = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        userId,
+        symbol: "HDFCBANK",
+        companyName: "HDFC Bank",
+        sector: "AUTO",
+        candles: [
+          ...bullRetCandles,
+          {
+            timestampIso: day2Confirm,
+            timestampIst: day2Confirm,
+            open: 1025,
+            high: 1044,
+            low: 1022,
+            close: 1040,
+            volume: 220_000,
+            isComplete: true,
+          },
+        ],
+        dataFreshness: "FRESH",
+      },
+      day2Confirm
+    );
+    expect(bullRet.record.retestLifecycle?.state).toBe("RETEST_CONFIRMED");
     expect(bullRet.paperTradeTriggered).toBe(true);
 
-    const bearRet = scanner.evaluateStockAndOptionallyTriggerPaperTrade(
+    const bearRetCandles = buildBearishBreakoutCandles(day2, true);
+    const bearRetPending = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
+        userId,
         symbol: "SUNPHARMA",
         companyName: "Sun Pharma",
         sector: "PHARMA",
-        candles: buildBearishBreakoutCandles(day2, true),
+        candles: bearRetCandles,
         dataFreshness: "FRESH",
       },
       day2
     );
-    expect(bearRet.record.breakoutConfirmation.setupType).toBe("BEARISH_RETEST");
-    expect(bearRet.record.breakoutConfirmation.side).toBe("SHORT");
+    expect(bearRetPending.record.breakoutConfirmation.setupType).toBe("BEARISH_RETEST");
+    expect(bearRetPending.record.breakoutConfirmation.side).toBe("SHORT");
+    expect(bearRetPending.record.retestLifecycle?.state).toBe("RETEST_PENDING");
+    expect(bearRetPending.paperTradeTriggered).toBe(false);
+
+    const bearRet = await scanner.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        userId,
+        symbol: "SUNPHARMA",
+        companyName: "Sun Pharma",
+        sector: "PHARMA",
+        candles: [
+          ...bearRetCandles,
+          {
+            timestampIso: day2Confirm,
+            timestampIst: day2Confirm,
+            open: 994,
+            high: 996,
+            low: 976,
+            close: 978,
+            volume: 220_000,
+            isComplete: true,
+          },
+        ],
+        dataFreshness: "FRESH",
+      },
+      day2Confirm
+    );
+    expect(bearRet.record.retestLifecycle?.state).toBe("RETEST_CONFIRMED");
     expect(bearRet.paperTradeTriggered).toBe(true);
 
     const open = paperOps.getOpenPositions();
