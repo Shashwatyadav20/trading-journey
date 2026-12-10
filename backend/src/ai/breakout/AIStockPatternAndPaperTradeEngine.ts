@@ -2922,42 +2922,49 @@ export class AIStockPatternAndPaperTradeEngine {
         const isEligible = eligibleSet.has(sym);
         const fetched15m = isEligible ? candles15mMap.get(sym) ?? null : null;
 
+        const evalInput: Phase20StockEvaluationInput = {
+          symbol: sym,
+          companyName: row.companyName || sym,
+          exchange: row.exchange || "NSE",
+          expectedSymbol: sym,
+          expectedExchange: row.exchange || "NSE",
+          sector: row.sector ?? null,
+          userId: options?.userId ?? null,
+          currentPrice:
+            row.currentPrice ??
+            row.candles[row.candles.length - 1]?.close ??
+            null,
+          priceStatus: fetched15m?.canonicalQuote?.status,
+          quoteTimestampIso:
+            fetched15m?.canonicalQuote?.quoteTimestampIso ??
+            row.dataTimestampIso,
+          requireDurableLifecyclePersistence: requireDurable,
+          dataTimestampIso: row.dataTimestampIso,
+          dataFreshness: row.dataFreshness,
+          aiStockScore: row.priorityScore,
+          aiConvictionScore: row.aiConvictionScore,
+          breakoutSetupScore: row.priorityScore,
+          fundamentalResearchScore: null,
+          candles: row.candles,
+          candles15m: fetched15m?.candles15m,
+          candles15mCurrentPrice: isEligible
+            ? fetched15m?.currentPrice ?? null
+            : undefined,
+          candles15mFreshness: isEligible
+            ? fetched15m?.dataFreshness ?? "DATA_INVALID"
+            : undefined,
+        };
+
         try {
-          await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
-            {
-              symbol: sym,
-              companyName: row.companyName || sym,
-              exchange: row.exchange || "NSE",
-              expectedSymbol: sym,
-              expectedExchange: row.exchange || "NSE",
-              sector: row.sector ?? null,
-              userId: options?.userId ?? null,
-              currentPrice:
-                row.currentPrice ??
-                row.candles[row.candles.length - 1]?.close ??
-                null,
-              priceStatus: fetched15m?.canonicalQuote?.status,
-              quoteTimestampIso:
-                fetched15m?.canonicalQuote?.quoteTimestampIso ??
-                row.dataTimestampIso,
-              requireDurableLifecyclePersistence: requireDurable,
-              dataTimestampIso: row.dataTimestampIso,
-              dataFreshness: row.dataFreshness,
-              aiStockScore: row.priorityScore,
-              aiConvictionScore: row.aiConvictionScore,
-              breakoutSetupScore: row.priorityScore,
-              fundamentalResearchScore: null,
-              candles: row.candles,
-              candles15m: fetched15m?.candles15m,
-              candles15mCurrentPrice: isEligible
-                ? fetched15m?.currentPrice ?? null
-                : undefined,
-              candles15mFreshness: isEligible
-                ? fetched15m?.dataFreshness ?? "DATA_INVALID"
-                : undefined,
-            },
-            evalNowIso
-          );
+          if (options?.skip15mFetch && !requireDurable && !options?.userId) {
+            const prep = this.prepareStockEvaluationContext(evalInput, evalNowIso);
+            this.finalizeStockEvaluationContext(prep, null);
+          } else {
+            await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+              evalInput,
+              evalNowIso
+            );
+          }
           count += 1;
         } catch (err: unknown) {
           if (err instanceof LifecyclePersistenceError) {
@@ -2985,6 +2992,8 @@ export class AIStockPatternAndPaperTradeEngine {
    * 4. Live controlled batch fetch from `market_universe_equities` / NSE EQUITY_L.csv
    * Preserves last-known-good data on partial/full failures; never manufactures signals.
    */
+  private inFlightProductionHydration: Promise<Phase23UniverseTelemetry> | null = null;
+
   public async hydrateFromProductionSourcesAsync(options?: {
     forceReload?: boolean;
     referenceNowMs?: number;
@@ -3000,8 +3009,15 @@ export class AIStockPatternAndPaperTradeEngine {
       return this.buildCurrentUniverseTelemetry();
     }
 
-    // 1. Try Supabase persisted universe snapshots first
-    const sbResult = await svc.loadFromSupabase(refMs);
+    if (this.inFlightProductionHydration && !options?.forceReload) {
+      return this.inFlightProductionHydration;
+    }
+
+    const runHydration = async (): Promise<Phase23UniverseTelemetry> => {
+      // 1. Try Supabase persisted universe snapshots first
+      const sbResult = await svc.loadFromSupabase(refMs, {
+        forceReload: options?.forceReload,
+      });
     if (sbResult.rows.length > 0) {
       await this.evaluatePersistedUniverseRowsAsync(
         sbResult.rows,
@@ -3107,12 +3123,23 @@ export class AIStockPatternAndPaperTradeEngine {
       dataSource: "NONE",
       lastSuccessfulScanAtIso: null,
       lastSuccessfulUniverseUpdateAtIso: null,
-      lastError:
-        sbResult.error ||
-        "STOCK UNIVERSE DATA UNAVAILABLE: Persisted universe dataset is missing.",
+        lastError:
+          sbResult.error ||
+          "STOCK UNIVERSE DATA UNAVAILABLE: Persisted universe dataset is missing.",
+      };
+      this.universeTelemetry = unavailableTelemetry;
+      return unavailableTelemetry;
     };
-    this.universeTelemetry = unavailableTelemetry;
-    return unavailableTelemetry;
+
+    const promise = runHydration();
+    this.inFlightProductionHydration = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightProductionHydration === promise) {
+        this.inFlightProductionHydration = null;
+      }
+    }
   }
 
   public async refreshProductionUniverseBatchAsync(options?: {
@@ -5412,29 +5439,48 @@ export class AIStockPatternAndPaperTradeEngine {
   /**
    * Builds the complete Phase 20/21 snapshot for the API route and UI dashboard.
    */
+  private isQualifiedSetupSnapshotRecord(
+    rec: Phase20EvaluatedStockPatternRecord
+  ): boolean {
+    return (
+      rec.consolidationLifecycleState !== "NO_PATTERN" ||
+      rec.consolidation.detected ||
+      rec.bullishImpulse.detected ||
+      rec.breakoutConfirmation.qualified ||
+      rec.retestLifecycle !== null ||
+      rec.activePaperTradeId !== null ||
+      rec.closedPaperTradeId !== null
+    );
+  }
+
   public getSnapshot(
     nowIso = new Date().toISOString(),
     options?: {
       includeAllUniverseStocks?: boolean;
       limit?: number;
       userId?: string | null;
+      view?: "full" | "setups";
     }
   ): Phase20PatternScannerSnapshot {
     this.assertSafetyInvariants();
     this.ensureLazyPreloaded();
 
+    const isSetupsView = options?.view === "setups";
     const nowMs = Date.now();
     if (
       this.cachedFullSnapshot &&
       nowMs - this.cachedFullSnapshotBuiltAtMs < this.snapshotCacheTtlMs
     ) {
       const fullStocks = this.cachedFullSnapshot.evaluatedStocks;
+      const baseStocks = isSetupsView
+        ? fullStocks.filter((s) => this.isQualifiedSetupSnapshotRecord(s))
+        : fullStocks;
       const returnedStocks =
-        options?.includeAllUniverseStocks !== false
+        isSetupsView || options?.includeAllUniverseStocks !== false
           ? options?.limit
-            ? fullStocks.slice(0, options.limit)
-            : fullStocks
-          : fullStocks.slice(0, options?.limit ?? 250);
+            ? baseStocks.slice(0, options.limit)
+            : baseStocks
+          : baseStocks.slice(0, options?.limit ?? 250);
       const cachedLifecycleViews = this.lifecycleManager.getCategoryViews(
         options?.userId
       );
@@ -5765,12 +5811,16 @@ export class AIStockPatternAndPaperTradeEngine {
     this.cachedFullSnapshot = fullSnapshot;
     this.cachedFullSnapshotBuiltAtMs = Date.now();
 
+    const baseStocks = isSetupsView
+      ? sortedForUi.filter((s) => this.isQualifiedSetupSnapshotRecord(s))
+      : sortedForUi;
+
     const returnedStocks =
-      options?.includeAllUniverseStocks !== false
+      isSetupsView || options?.includeAllUniverseStocks !== false
         ? options?.limit
-          ? sortedForUi.slice(0, options.limit)
-          : sortedForUi
-        : sortedForUi.slice(0, options?.limit ?? 250);
+          ? baseStocks.slice(0, options.limit)
+          : baseStocks
+        : baseStocks.slice(0, options?.limit ?? 250);
 
     return {
       ...fullSnapshot,

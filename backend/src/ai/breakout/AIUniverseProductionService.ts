@@ -744,10 +744,69 @@ export class AIUniverseProductionService {
     return { symbols: [], source: "UNAVAILABLE" };
   }
 
+  private inFlightSupabaseLoad: Promise<{
+    rows: PersistedUniverseStockRow[];
+    metadata: Phase23UniverseTelemetry | null;
+    error: string | null;
+  }> | null = null;
+  private lastSupabaseLoadCache: {
+    loadedAtMs: number;
+    result: {
+      rows: PersistedUniverseStockRow[];
+      metadata: Phase23UniverseTelemetry | null;
+      error: string | null;
+    };
+  } | null = null;
+  private static readonly SUPABASE_LOAD_CACHE_TTL_MS = 30_000;
+
+  private mapSupabaseSnapshotRow(
+    r: Record<string, unknown>,
+    referenceNowMs: number
+  ): PersistedUniverseStockRow {
+    const rawCandles = Array.isArray(r.candles_4h)
+      ? (r.candles_4h as Phase20OhlcvCandle[])
+      : [];
+    const lastTs = r.data_timestamp_iso ? String(r.data_timestamp_iso) : null;
+    const classified = classifyUniverseRowFreshness({
+      candles: rawCandles,
+      lastTimestampIso: lastTs,
+      referenceNowMs,
+    });
+    return {
+      symbol: String(r.symbol || "").trim().toUpperCase(),
+      companyName: String(r.company_name || r.symbol || ""),
+      exchange: r.exchange === "BSE" ? "BSE" : "NSE",
+      sector: r.sector ? String(r.sector) : null,
+      currentPrice:
+        typeof r.current_price === "number"
+          ? r.current_price
+          : Number.isFinite(Number(r.current_price))
+          ? Number(r.current_price)
+          : null,
+      dataTimestampIso: classified.lastTimestampIso,
+      dataFreshness: classified.freshness,
+      priorityScore:
+        typeof r.priority_score === "number" ? r.priority_score : null,
+      aiConvictionScore:
+        typeof r.ai_conviction_score === "number"
+          ? r.ai_conviction_score
+          : null,
+      candles: classified.validCandles,
+      sourceProvider: String(r.source_provider || "SUPABASE_SNAPSHOT"),
+      lastScannedAtIso: String(
+        r.last_scanned_at || new Date(referenceNowMs).toISOString()
+      ),
+    };
+  }
+
   /**
-   * Loads persisted universe stock snapshots and metadata from Supabase.
+   * Loads persisted universe stock snapshots and metadata from Supabase
+   * using single-flight deduplication and bounded concurrent pagination.
    */
-  public async loadFromSupabase(referenceNowMs = Date.now()): Promise<{
+  public async loadFromSupabase(
+    referenceNowMs = Date.now(),
+    options?: { forceReload?: boolean; maxConcurrentPages?: number }
+  ): Promise<{
     rows: PersistedUniverseStockRow[];
     metadata: Phase23UniverseTelemetry | null;
     error: string | null;
@@ -761,74 +820,112 @@ export class AIUniverseProductionService {
       };
     }
 
-    try {
-      const allRows: PersistedUniverseStockRow[] = [];
-      const pageSize = 1000;
-      for (let offset = 0; offset < 10_000; offset += pageSize) {
-        const { data, error } = await sb
-          .from("ai_universe_stock_snapshots")
-          .select(
-            "symbol, company_name, exchange, sector, current_price, data_timestamp_iso, data_freshness, priority_score, ai_conviction_score, candles_4h, source_provider, last_scanned_at"
-          )
-          .order("symbol", { ascending: true })
-          .range(offset, offset + pageSize - 1);
+    if (
+      !options?.forceReload &&
+      this.lastSupabaseLoadCache &&
+      Date.now() - this.lastSupabaseLoadCache.loadedAtMs <
+        AIUniverseProductionService.SUPABASE_LOAD_CACHE_TTL_MS &&
+      this.lastSupabaseLoadCache.result.error === null
+    ) {
+      return this.lastSupabaseLoadCache.result;
+    }
 
-        if (error) {
+    if (this.inFlightSupabaseLoad && !options?.forceReload) {
+      return this.inFlightSupabaseLoad;
+    }
+
+    const runLoad = async (): Promise<{
+      rows: PersistedUniverseStockRow[];
+      metadata: Phase23UniverseTelemetry | null;
+      error: string | null;
+    }> => {
+      try {
+        const allRows: PersistedUniverseStockRow[] = [];
+        const pageSize = 1000;
+        const maxConcurrentPages = Math.max(
+          1,
+          Math.min(3, options?.maxConcurrentPages ?? 2)
+        );
+        const selectCols =
+          "symbol, company_name, exchange, sector, current_price, data_timestamp_iso, data_freshness, priority_score, ai_conviction_score, candles_4h, source_provider, last_scanned_at";
+
+        const [firstPageRes, metaRes] = await Promise.all([
+          sb
+            .from("ai_universe_stock_snapshots")
+            .select(selectCols, { count: "exact" })
+            .order("symbol", { ascending: true })
+            .range(0, pageSize - 1),
+          sb
+            .from("ai_universe_scan_metadata")
+            .select("*")
+            .eq("id", "AI_UNIVERSE_GLOBAL")
+            .maybeSingle(),
+        ]);
+
+        if (firstPageRes.error) {
           return {
             rows: [],
             metadata: null,
-            error: `Supabase snapshot load failed: ${error.message}`,
+            error: `Supabase snapshot load failed: ${firstPageRes.error.message}`,
           };
         }
 
-        const page = Array.isArray(data) ? data : [];
-        for (const r of page as Array<Record<string, unknown>>) {
-          const rawCandles = Array.isArray(r.candles_4h)
-            ? (r.candles_4h as Phase20OhlcvCandle[])
-            : [];
-          const lastTs = r.data_timestamp_iso
-            ? String(r.data_timestamp_iso)
-            : null;
-          const classified = classifyUniverseRowFreshness({
-            candles: rawCandles,
-            lastTimestampIso: lastTs,
-            referenceNowMs,
-          });
-          allRows.push({
-            symbol: String(r.symbol || "").trim().toUpperCase(),
-            companyName: String(r.company_name || r.symbol || ""),
-            exchange: r.exchange === "BSE" ? "BSE" : "NSE",
-            sector: r.sector ? String(r.sector) : null,
-            currentPrice:
-              typeof r.current_price === "number"
-                ? r.current_price
-                : Number.isFinite(Number(r.current_price))
-                ? Number(r.current_price)
-                : null,
-            dataTimestampIso: classified.lastTimestampIso,
-            dataFreshness: classified.freshness,
-            priorityScore:
-              typeof r.priority_score === "number" ? r.priority_score : null,
-            aiConvictionScore:
-              typeof r.ai_conviction_score === "number"
-                ? r.ai_conviction_score
-                : null,
-            candles: classified.validCandles,
-            sourceProvider: String(r.source_provider || "SUPABASE_SNAPSHOT"),
-            lastScannedAtIso: String(
-              r.last_scanned_at || new Date(referenceNowMs).toISOString()
-            ),
-          });
+        const firstPage = Array.isArray(firstPageRes.data)
+          ? firstPageRes.data
+          : [];
+        for (const r of firstPage as Array<Record<string, unknown>>) {
+          allRows.push(this.mapSupabaseSnapshotRow(r, referenceNowMs));
         }
 
-        if (page.length < pageSize) break;
-      }
+        const totalCount =
+          typeof (firstPageRes as { count?: number | null }).count === "number"
+            ? (firstPageRes as { count: number }).count
+            : null;
 
-      const { data: metaRow } = await sb
-        .from("ai_universe_scan_metadata")
-        .select("*")
-        .eq("id", "AI_UNIVERSE_GLOBAL")
-        .maybeSingle();
+        if (firstPage.length === pageSize) {
+          const upperBound = Math.min(totalCount ?? 10_000, 10_000);
+          const remainingOffsets: number[] = [];
+          for (let offset = pageSize; offset < upperBound; offset += pageSize) {
+            remainingOffsets.push(offset);
+          }
+
+          for (let i = 0; i < remainingOffsets.length; i += maxConcurrentPages) {
+            const batchOffsets = remainingOffsets.slice(
+              i,
+              i + maxConcurrentPages
+            );
+            const batchResults = await Promise.all(
+              batchOffsets.map((offset) =>
+                sb
+                  .from("ai_universe_stock_snapshots")
+                  .select(selectCols)
+                  .order("symbol", { ascending: true })
+                  .range(offset, offset + pageSize - 1)
+              )
+            );
+
+            let reachedEnd = false;
+            for (const pageRes of batchResults) {
+              if (pageRes.error) {
+                return {
+                  rows: [],
+                  metadata: null,
+                  error: `Supabase snapshot load failed: ${pageRes.error.message}`,
+                };
+              }
+              const page = Array.isArray(pageRes.data) ? pageRes.data : [];
+              for (const r of page as Array<Record<string, unknown>>) {
+                allRows.push(this.mapSupabaseSnapshotRow(r, referenceNowMs));
+              }
+              if (page.length < pageSize) {
+                reachedEnd = true;
+              }
+            }
+            if (reachedEnd) break;
+          }
+        }
+
+        const metaRow = metaRes.data;
 
       const validCount = allRows.filter(
         (r) => r.dataFreshness === "FRESH"
@@ -893,20 +990,33 @@ export class AIUniverseProductionService {
           : null,
       };
 
-      return {
-        rows: deduplicateUniverseSymbols(allRows).unique,
-        metadata,
-        error: null,
-      };
-    } catch (err: unknown) {
-      return {
-        rows: [],
-        metadata: null,
-        error:
-          err instanceof Error
-            ? err.message
-            : "Unknown Supabase snapshot load failure",
-      };
+        const result = {
+          rows: deduplicateUniverseSymbols(allRows).unique,
+          metadata,
+          error: null,
+        };
+        this.lastSupabaseLoadCache = { loadedAtMs: Date.now(), result };
+        return result;
+      } catch (err: unknown) {
+        return {
+          rows: [],
+          metadata: null,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Unknown Supabase snapshot load failure",
+        };
+      }
+    };
+
+    const promise = runLoad();
+    this.inFlightSupabaseLoad = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightSupabaseLoad === promise) {
+        this.inFlightSupabaseLoad = null;
+      }
     }
   }
 

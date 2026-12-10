@@ -20,6 +20,7 @@ export interface PatternSnapshotFetchResult {
 export interface FetchPatternScannerSnapshotDeps {
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  view?: "setups" | "full";
 }
 
 const DEFAULT_PATTERN_SNAPSHOT_TIMEOUT_MS = 25_000;
@@ -29,11 +30,16 @@ export async function fetchPatternScannerSnapshot(
 ): Promise<PatternSnapshotFetchResult> {
   const fetchFn = deps?.fetchFn ?? authenticatedFetch;
   const timeoutMs = deps?.timeoutMs ?? DEFAULT_PATTERN_SNAPSHOT_TIMEOUT_MS;
+  const view = deps?.view ?? "setups";
+  const endpoint =
+    view === "setups"
+      ? "/api/ai/pattern-scanner?view=setups"
+      : "/api/ai/pattern-scanner?all=true";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetchFn("/api/ai/pattern-scanner?all=true", {
+    const res = await fetchFn(endpoint, {
       signal: controller.signal,
       cache: "no-store",
     });

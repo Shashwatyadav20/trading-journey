@@ -128,7 +128,7 @@ describe("Phase 26.2.102 — Initial Pattern Snapshot Hydration & Stocks Bridge 
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/ai/pattern-scanner?all=true",
+      "/api/ai/pattern-scanner?view=setups",
       expect.objectContaining({ cache: "no-store" })
     );
     expect(onSnapshot).toHaveBeenCalledTimes(1);

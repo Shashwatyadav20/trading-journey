@@ -32,6 +32,8 @@ export async function handlePatternScannerGet(
       engine.getLifecycleManager().hasSupabaseClient();
     const url = new URL(req.url);
     const includeAll = url.searchParams.get("all") === "true";
+    const viewMode: "full" | "setups" =
+      url.searchParams.get("view") === "setups" ? "setups" : "full";
     const forceReload = url.searchParams.get("refresh") === "true";
     const limitParam = Number(url.searchParams.get("limit") ?? 120);
     const limit =
@@ -71,12 +73,14 @@ export async function handlePatternScannerGet(
     });
 
     const snapshot = engine.getSnapshot(new Date().toISOString(), {
-      includeAllUniverseStocks: includeAll,
-      limit: includeAll ? undefined : limit,
+      includeAllUniverseStocks: includeAll || viewMode === "setups",
+      limit: includeAll || viewMode === "setups" ? undefined : limit,
       userId: authUser.userId,
+      view: viewMode,
     });
     return NextResponse.json({
       ok: true,
+      view: viewMode,
       liveTrading: false,
       brokerExecution: false,
       realBrokerOrders: 0,
