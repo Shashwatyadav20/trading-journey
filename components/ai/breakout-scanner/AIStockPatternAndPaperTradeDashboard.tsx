@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   AlertOctagon,
+  Clock,
   Eye,
   Filter,
   Layers,
@@ -18,6 +19,14 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
+import {
+  buildWaitingForRetestCards,
+  excludePendingRetestFromStocks,
+  excludePendingRetestFromWatchlist,
+  getPendingRetestSymbolSet,
+  selectPendingRetestRecords,
+} from "../../../lib/ai/waitingForRetestHelpers";
+import { WaitingForRetestTabPanel } from "./WaitingForRetestTabPanel";
 import {
   PHASE20_AUTO_PAPER_TRADE_DEFAULT,
   PHASE20_BROKER_EXECUTION,
@@ -93,65 +102,117 @@ function PatternBadgePill({ badge }: { badge: Phase20PatternBadge }) {
   }
 }
 
+function formatSimplePriceStatus(
+  priceStatus?: string | null,
+  freshness?: string | null
+): "Live" | "Delayed" | "Stale" | "Unavailable" {
+  if (priceStatus === "LIVE") return "Live";
+  if (priceStatus === "STALE" || freshness === "STALE") return "Stale";
+  if (priceStatus === "UNAVAILABLE" || freshness === "DATA_INVALID") {
+    return "Unavailable";
+  }
+  return "Delayed";
+}
+
+function formatSimpleSetupStatus(state?: string | null): string {
+  switch (state) {
+    case "BREAKOUT_CONFIRMED":
+      return "Breakout Done";
+    case "RETEST_PENDING":
+      return "Waiting for Retest";
+    case "RETEST_CONFIRMED":
+      return "Retest Done";
+    case "RETEST_FAILED":
+      return "Retest Failed";
+    case "RETEST_EXPIRED":
+      return "Retest Expired";
+    case "BREAKOUT_READY":
+      return "Ready for Breakout";
+    case "PAPER_TRADE_OPEN":
+      return "Paper Trade Open";
+    case "TP_HIT":
+      return "Target Hit";
+    case "SL_HIT":
+      return "Stop Loss Hit";
+    case "CONSOLIDATION_VALID":
+    case "CONSOLIDATION_FORMING":
+      return "Building Base";
+    case "IMPULSE_DETECTED":
+      return "Strong Move";
+    case "BREAKOUT_WATCH":
+      return "Watching";
+    case "INVALIDATED":
+      return "Setup Cancelled";
+    default:
+      return "No Setup";
+  }
+}
+
 function Phase21LifecycleBadge({
   state,
 }: {
-  state: Phase21ConsolidationLifecycleState;
+  state: Phase21ConsolidationLifecycleState | string;
 }) {
+  const label = formatSimpleSetupStatus(state);
   switch (state) {
     case "PAPER_TRADE_OPEN":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-violet-500/25 text-violet-200 border border-violet-400/50">
-          PAPER_TRADE_OPEN
+          {label}
         </span>
       );
     case "TP_HIT":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/50">
-          TP_HIT
+          {label}
         </span>
       );
     case "SL_HIT":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-500/25 text-rose-200 border border-rose-400/50">
-          SL_HIT
+          {label}
         </span>
       );
     case "BREAKOUT_CONFIRMED":
+    case "RETEST_CONFIRMED":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-          BREAKOUT_CONFIRMED
+          {label}
         </span>
       );
     case "BREAKOUT_READY":
+    case "RETEST_PENDING":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-          BREAKOUT_READY
+          {label}
         </span>
       );
     case "CONSOLIDATION_VALID":
     case "CONSOLIDATION_FORMING":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-blue-500/20 text-blue-300 border border-blue-500/40">
-          {state}
+          {label}
         </span>
       );
     case "IMPULSE_DETECTED":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
-          IMPULSE_DETECTED
+          {label}
         </span>
       );
     case "INVALIDATED":
+    case "RETEST_FAILED":
+    case "RETEST_EXPIRED":
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
-          INVALIDATED
+          {label}
         </span>
       );
     case "NO_PATTERN":
+    default:
       return (
         <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-800 text-slate-400 border border-slate-700">
-          NO_PATTERN
+          {label}
         </span>
       );
   }
@@ -328,6 +389,9 @@ export function AIStockPatternAndPaperTradeDashboard({
     useState<Phase20EvaluatedStockPatternRecord | null>(
       (initialSnapshot ?? cachedSnapshot)?.evaluatedStocks[0] ?? null
     );
+  const [dashboardViewTab, setDashboardViewTab] = useState<
+    "OVERVIEW" | "WAITING_FOR_RETEST"
+  >("OVERVIEW");
 
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
   const [autoRefreshIntervalSec, setAutoRefreshIntervalSec] =
@@ -512,9 +576,35 @@ export function AIStockPatternAndPaperTradeDashboard({
     }
   };
 
+  const pendingRetestRecords = useMemo(
+    () =>
+      selectPendingRetestRecords({
+        retestCategoryRecords: snapshot.retestCategoryRecords,
+        evaluatedStocks: snapshot.evaluatedStocks,
+      }),
+    [snapshot.retestCategoryRecords, snapshot.evaluatedStocks]
+  );
+
+  const pendingRetestSymbols = useMemo(
+    () => getPendingRetestSymbolSet(pendingRetestRecords),
+    [pendingRetestRecords]
+  );
+
+  const waitingForRetestCards = useMemo(
+    () =>
+      buildWaitingForRetestCards({
+        pendingRecords: pendingRetestRecords,
+        evaluatedStocks: snapshot.evaluatedStocks,
+      }),
+    [pendingRetestRecords, snapshot.evaluatedStocks]
+  );
+
   const filteredStockCards = useMemo(() => {
     const q = cardSearch.trim().toLowerCase();
-    return snapshot.evaluatedStocks.filter((s) => {
+    return excludePendingRetestFromStocks(
+      snapshot.evaluatedStocks,
+      pendingRetestSymbols
+    ).filter((s) => {
       if (
         q &&
         !s.symbol.toLowerCase().includes(q) &&
@@ -553,7 +643,7 @@ export function AIStockPatternAndPaperTradeDashboard({
           return true;
       }
     });
-  }, [snapshot.evaluatedStocks, cardSearch, cardPatternFilter]);
+  }, [snapshot.evaluatedStocks, pendingRetestSymbols, cardSearch, cardPatternFilter]);
 
   const visibleCardSymbols = useMemo(
     () => filteredStockCards.slice(0, 20).map((s) => s.symbol),
@@ -818,7 +908,10 @@ export function AIStockPatternAndPaperTradeDashboard({
   ]);
 
   const sortedWatchlist = useMemo(() => {
-    const filtered = snapshot.breakoutWatchlist.filter((row) =>
+    const filtered = excludePendingRetestFromWatchlist(
+      snapshot.breakoutWatchlist,
+      pendingRetestSymbols
+    ).filter((row) =>
       watchlistStatusFilter === "ALL"
         ? true
         : row.consolidationLifecycleState === watchlistStatusFilter
@@ -840,7 +933,7 @@ export function AIStockPatternAndPaperTradeDashboard({
           return (b.aiStockScore ?? -1) - (a.aiStockScore ?? -1);
       }
     });
-  }, [snapshot.breakoutWatchlist, watchlistSortBy, watchlistStatusFilter]);
+  }, [snapshot.breakoutWatchlist, pendingRetestSymbols, watchlistSortBy, watchlistStatusFilter]);
 
   const { controls, overviewCounts, paperPnlSummary, universeTelemetry } = snapshot;
 
@@ -1239,6 +1332,44 @@ export function AIStockPatternAndPaperTradeDashboard({
         </div>
       </div>
 
+      {/* DASHBOARD VIEW TABS */}
+      <div className="flex items-center gap-2 flex-wrap border-b border-slate-800 pb-3">
+        <button
+          type="button"
+          data-testid="active-setups-tab"
+          onClick={() => setDashboardViewTab("OVERVIEW")}
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            dashboardViewTab === "OVERVIEW"
+              ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
+              : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          <span>Active Setups &amp; Overview</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="waiting-for-retest-tab"
+          onClick={() => setDashboardViewTab("WAITING_FOR_RETEST")}
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            dashboardViewTab === "WAITING_FOR_RETEST"
+              ? "bg-amber-500/20 text-amber-200 border-amber-500/50"
+              : "bg-slate-900 text-slate-300 border-slate-800 hover:border-amber-500/40 hover:text-amber-200"
+          }`}
+        >
+          <Clock className="w-3.5 h-3.5 text-amber-400" />
+          <span>Waiting for Retest ({waitingForRetestCards.length})</span>
+        </button>
+      </div>
+
+      {dashboardViewTab === "WAITING_FOR_RETEST" ? (
+        <WaitingForRetestTabPanel
+          cards={waitingForRetestCards}
+          onSelectSymbol={onSelectSymbolForDrawer}
+        />
+      ) : (
+        <>
       {/* DEDICATED BREAKOUT WATCHLIST (All Consolidating Stocks) */}
       <div
         className="p-4 rounded-xl bg-[#0d1322] border border-slate-800 space-y-3"
@@ -1284,20 +1415,20 @@ export function AIStockPatternAndPaperTradeDashboard({
                   e.target.value as typeof watchlistStatusFilter
                 )
               }
-              aria-label="Filter Watchlist by Lifecycle State"
+              aria-label="Filter Watchlist by Setup Status"
               className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200"
             >
-              <option value="ALL">Lifecycle: All Watchlist States</option>
+              <option value="ALL">Setup Status: All</option>
               <option value="CONSOLIDATION_FORMING">
-                CONSOLIDATION_FORMING
+                Building Base (Forming)
               </option>
-              <option value="CONSOLIDATION_VALID">CONSOLIDATION_VALID</option>
-              <option value="BREAKOUT_READY">BREAKOUT_READY</option>
-              <option value="BREAKOUT_CONFIRMED">BREAKOUT_CONFIRMED</option>
-              <option value="PAPER_TRADE_OPEN">PAPER_TRADE_OPEN</option>
-              <option value="TP_HIT">TP_HIT</option>
-              <option value="SL_HIT">SL_HIT</option>
-              <option value="INVALIDATED">INVALIDATED</option>
+              <option value="CONSOLIDATION_VALID">Building Base (Valid)</option>
+              <option value="BREAKOUT_READY">Ready for Breakout</option>
+              <option value="BREAKOUT_CONFIRMED">Breakout Done</option>
+              <option value="PAPER_TRADE_OPEN">Paper Trade Open</option>
+              <option value="TP_HIT">Target Hit</option>
+              <option value="SL_HIT">Stop Loss Hit</option>
+              <option value="INVALIDATED">Setup Cancelled</option>
             </select>
           </div>
         </div>
@@ -1318,9 +1449,9 @@ export function AIStockPatternAndPaperTradeDashboard({
                   <th className="py-1.5 px-2">Entry / SL / TP (R:R)</th>
                   <th className="py-1.5 px-2">Dur / Range / Str</th>
                   <th className="py-1.5 px-2">Vol / RVOL</th>
-                  <th className="py-1.5 px-2">Lifecycle State</th>
+                  <th className="py-1.5 px-2">Setup Status</th>
                   <th className="py-1.5 px-2">Paper Trade / P&amp;L</th>
-                  <th className="py-1.5 px-2">Data</th>
+                  <th className="py-1.5 px-2">Price Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
@@ -1454,7 +1585,9 @@ export function AIStockPatternAndPaperTradeDashboard({
             retestCategoryTab === "BREAKOUT"
               ? snapshot.breakoutCategoryRecords ?? []
               : retestCategoryTab === "RETEST"
-              ? snapshot.retestCategoryRecords ?? []
+              ? (snapshot.retestCategoryRecords ?? []).filter(
+                  (r) => r.state !== "RETEST_PENDING"
+                )
               : snapshot.retestHistoryRecords ?? [];
           if (rows.length === 0) {
             return (
@@ -1469,13 +1602,13 @@ export function AIStockPatternAndPaperTradeDashboard({
                 <thead>
                   <tr className="text-slate-400 border-b border-slate-800 text-left">
                     <th className="py-1.5 px-2">Symbol</th>
-                    <th className="py-1.5 px-2">Dir</th>
-                    <th className="py-1.5 px-2">State</th>
-                    <th className="py-1.5 px-2">Breakout Lvl</th>
-                    <th className="py-1.5 px-2">Current LTP</th>
-                    <th className="py-1.5 px-2">Tolerance</th>
-                    <th className="py-1.5 px-2">Session Expiry</th>
-                    <th className="py-1.5 px-2">Detail</th>
+                    <th className="py-1.5 px-2">Direction</th>
+                    <th className="py-1.5 px-2">Setup Status</th>
+                    <th className="py-1.5 px-2">Breakout Level</th>
+                    <th className="py-1.5 px-2">Current Price</th>
+                    <th className="py-1.5 px-2">Retest Zone</th>
+                    <th className="py-1.5 px-2">Sessions Left</th>
+                    <th className="py-1.5 px-2">Next Step / Reason</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
@@ -1486,30 +1619,17 @@ export function AIStockPatternAndPaperTradeDashboard({
                       </td>
                       <td className="py-1.5 px-2">{r.direction}</td>
                       <td className="py-1.5 px-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                            r.state === "RETEST_CONFIRMED"
-                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                              : r.state === "RETEST_PENDING"
-                              ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
-                              : r.state === "RETEST_EXPIRED" ||
-                                r.state === "RETEST_FAILED"
-                              ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
-                              : "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
-                          }`}
-                        >
-                          {r.state}
-                        </span>
+                        <Phase21LifecycleBadge state={r.state} />
                       </td>
                       <td className="py-1.5 px-2">{fmtPrice(r.breakoutLevel)}</td>
                       <td className="py-1.5 px-2">
                         {fmtPrice(r.currentLtp)}{" "}
                         <span className="text-[9px] text-slate-400">
-                          ({r.priceStatus})
+                          ({formatSimplePriceStatus(r.priceStatus)})
                         </span>
                       </td>
                       <td className="py-1.5 px-2">
-                        ±{fmtPrice(r.retestToleranceInr)}
+                        {fmtPrice(r.breakoutLevel)} (±{fmtPrice(r.retestToleranceInr)})
                       </td>
                       <td className="py-1.5 px-2">
                         {r.sessionsRemaining}/{r.maxSessions} sessions left
@@ -1570,7 +1690,7 @@ export function AIStockPatternAndPaperTradeDashboard({
                 <option value="BULLISH_IMPULSE">2–3 Candle Impulse</option>
                 <option value="CONSOLIDATING">In Consolidation</option>
                 <option value="BREAKOUT_READY">Breakout Ready</option>
-                <option value="CONFIRMED">Breakout Confirmed</option>
+                <option value="CONFIRMED">Breakout Done</option>
                 <option value="PAPER_ACTIVE">Paper Trade OPEN</option>
                 <option value="TP_HIT">TP HIT</option>
                 <option value="SL_HIT">SL HIT</option>
@@ -1666,7 +1786,7 @@ export function AIStockPatternAndPaperTradeDashboard({
                               : "bg-rose-500/20 text-rose-300"
                           }`}
                         >
-                          {stock.dataFreshness}
+                          {formatSimplePriceStatus(stock.priceStatus, stock.dataFreshness)}
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-400 truncate max-w-[160px]">
@@ -1690,10 +1810,7 @@ export function AIStockPatternAndPaperTradeDashboard({
                               : "bg-rose-500/20 text-rose-300"
                           }`}
                         >
-                          {stock.priceStatus ??
-                            (stock.dataFreshness === "FRESH"
-                              ? "DELAYED"
-                              : stock.dataFreshness)}
+                          {formatSimplePriceStatus(stock.priceStatus, stock.dataFreshness)}
                         </span>
                         <span className="text-slate-400">
                           {stock.quoteTimestampIso
@@ -1713,77 +1830,52 @@ export function AIStockPatternAndPaperTradeDashboard({
                     </div>
                   </div>
 
-                  {/* Pattern Badges & 10-State Lifecycle Badge */}
+                  {/* Setup Status & Pattern Badges */}
                   <div className="flex flex-wrap items-center gap-1">
                     <Phase21LifecycleBadge
-                      state={stock.consolidationLifecycleState}
+                      state={
+                        stock.retestLifecycle?.state ??
+                        stock.consolidationLifecycleState
+                      }
                     />
                     {stock.patternBadges.map((b) => (
                       <PatternBadgePill key={b} badge={b} />
                     ))}
                   </div>
 
-                  {/* Phase 21 Section 8 Required Fields Grid */}
+                  {/* Simplified Trader-Friendly Card Metrics */}
                   <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono bg-slate-900/70 p-2 rounded-lg border border-slate-800/80">
                     <div>
-                      <span className="text-slate-400">Cons Low / High:</span>{" "}
-                      <strong className="text-blue-300">
-                        {fmtPrice(stock.consolidation.consolidationLow)} /{" "}
-                        {fmtPrice(stock.consolidation.consolidationHigh)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Breakout Lvl:</span>{" "}
+                      <span className="text-slate-400">Breakout Level:</span>{" "}
                       <strong className="text-amber-300">
-                        {fmtPrice(stock.breakoutPrice)}
+                        {fmtPrice(
+                          stock.retestLifecycle?.breakoutLevel ??
+                            stock.breakoutPrice
+                        )}
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-400">Entry / R:R:</span>{" "}
-                      <strong className="text-slate-100">
-                        {fmtPrice(stock.entryPrice)}{" "}
-                        {stock.riskRewardRatio
-                          ? `(1:${stock.riskRewardRatio})`
-                          : ""}
+                      <span className="text-slate-400">Retest Zone:</span>{" "}
+                      <strong className="text-blue-300">
+                        {stock.retestLifecycle
+                          ? `${fmtPrice(stock.retestLifecycle.breakoutLevel)} (±${fmtPrice(stock.retestLifecycle.retestToleranceInr)})`
+                          : "—"}
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-400">SL / TP:</span>{" "}
+                      <span className="text-slate-400">Stop Loss:</span>{" "}
                       <strong className="text-rose-300">
                         {fmtPrice(stock.stopLossPrice)}
-                      </strong>{" "}
-                      /{" "}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Target:</span>{" "}
                       <strong className="text-emerald-300">
                         {fmtPrice(stock.takeProfitPrice)}
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-400">Cons Dur / Str:</span>{" "}
-                      <strong className="text-cyan-300">
-                        {stock.consolidation.candleCount}B (
-                        {stock.consolidationStrengthScore}/100)
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Vol / RVOL:</span>{" "}
-                      <strong className="text-slate-200">
-                        {stock.relativeVolume
-                          ? `${stock.relativeVolume}x`
-                          : "—"}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">AI Stock / Conv:</span>{" "}
-                      <strong className="text-indigo-300">
-                        {stock.aiStockScore ?? "—"}
-                      </strong>{" "}
-                      /{" "}
-                      <strong className="text-cyan-300">
-                        {stock.aiConvictionScore ?? "—"}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Paper / P&amp;L:</span>{" "}
+                      <span className="text-slate-400">Paper Trade:</span>{" "}
                       <strong
                         className={
                           stock.paperTradeStatusLabel === "TP_HIT" ||
@@ -1794,7 +1886,9 @@ export function AIStockPatternAndPaperTradeDashboard({
                             : "text-slate-300"
                         }
                       >
-                        {stock.paperTradeStatusLabel}
+                        {stock.paperTradeStatusLabel === "NONE"
+                          ? "None"
+                          : stock.paperTradeStatusLabel}
                         {stock.unrealizedPnlInr !== null &&
                         stock.unrealizedPnlInr !== 0
                           ? ` (${fmtPrice(stock.unrealizedPnlInr)})`
@@ -1803,6 +1897,24 @@ export function AIStockPatternAndPaperTradeDashboard({
                           : ""}
                       </strong>
                     </div>
+                    <div>
+                      <span className="text-slate-400">Setup Status:</span>{" "}
+                      <strong className="text-cyan-300">
+                        {formatSimpleSetupStatus(
+                          stock.retestLifecycle?.state ??
+                            stock.consolidationLifecycleState
+                        )}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {/* Short Understandable Next-Step Reason */}
+                  <div className="text-[11px] text-slate-300 bg-slate-900/40 px-2 py-1.5 rounded border border-slate-800/60 line-clamp-2">
+                    {stock.retestLifecycle?.expiryReason ??
+                      stock.retestLifecycle?.failureReason ??
+                      stock.retestLifecycle?.retestReason ??
+                      stock.retestLifecycle?.confirmationReason ??
+                      stock.patternAnalysis.reasonForQualification}
                   </div>
 
                   {/* Timestamp & Full Research Link */}
@@ -2333,6 +2445,8 @@ export function AIStockPatternAndPaperTradeDashboard({
           </div>
         )}
       </div>
+        </>
+      )}
     </section>
   );
 }

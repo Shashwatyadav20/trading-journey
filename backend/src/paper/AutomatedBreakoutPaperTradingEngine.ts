@@ -968,6 +968,89 @@ export class AutomatedBreakoutPaperTradingEngine {
    * through the full lifecycle:
    * SIGNAL_DETECTED -> SIGNAL_VALIDATED -> RISK_CHECK -> PAPER_ENTRY_EXECUTED -> POSITION_MONITORED
    */
+  private validateSignalCandidateRules(
+    candidate: Phase15BreakoutSignalCandidate,
+    execPrice: number,
+    referenceNowIso: string
+  ): string | null {
+    const signalId = (candidate.signalId || "").trim();
+    const side = candidate.side ?? "LONG";
+
+    // Idempotency / duplicate signal check
+    const existingPaperSnap = this.paperEngine.getSnapshot();
+    if (existingPaperSnap.processedSignalIds.includes(signalId)) {
+      return `DUPLICATE_SIGNAL_REJECTED: Signal ${signalId} has already been processed.`;
+    }
+
+    if (candidate.isFalseBreakoutFlagged) {
+      return "FALSE_BREAKOUT_REJECTED: Signal flagged as false breakout by scanner.";
+    }
+    if (
+      candidate.signalExpiresAtIso &&
+      Date.parse(referenceNowIso) > Date.parse(candidate.signalExpiresAtIso)
+    ) {
+      return `EXPIRED_SIGNAL_REJECTED: Signal expired at ${candidate.signalExpiresAtIso}.`;
+    }
+    if (
+      candidate.dataFreshness !== "FRESH" ||
+      (candidate.dataAgeSeconds !== undefined &&
+        candidate.dataAgeSeconds !== null &&
+        candidate.dataAgeSeconds > 300)
+    ) {
+      return `STALE_SIGNAL_DATA_REJECTED: Market data freshness is ${candidate.dataFreshness}.`;
+    }
+    if (!candidate.candleCompleted) {
+      return "INCOMPLETE_CANDLE_REJECTED: Breakout candle is not yet completed.";
+    }
+    if (
+      !candidate.volumeConfirmed &&
+      (candidate.volumeRatio === null ||
+        candidate.volumeRatio === undefined ||
+        candidate.volumeRatio < 1.2)
+    ) {
+      return "INSUFFICIENT_VOLUME_REJECTED: Breakout volume confirmation failed.";
+    }
+    if (
+      candidate.consolidationTier === "NONE" ||
+      (candidate.consolidationRangePct !== null &&
+        candidate.consolidationRangePct !== undefined &&
+        candidate.consolidationRangePct > 9.5)
+    ) {
+      return `INVALID_CONSOLIDATION_REJECTED: Consolidation tier=${candidate.consolidationTier ?? "N/A"}, range=${candidate.consolidationRangePct ?? "N/A"}%.`;
+    }
+    if (
+      !Number.isFinite(execPrice) ||
+      execPrice <= 0 ||
+      !Number.isFinite(candidate.breakoutTriggerPrice) ||
+      candidate.breakoutTriggerPrice <= 0 ||
+      (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
+      (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
+    ) {
+      return `BREAKOUT_PRICE_NOT_CONFIRMED: Execution price ₹${execPrice} did not clear trigger ₹${candidate.breakoutTriggerPrice}.`;
+    }
+    if (
+      side === "LONG" &&
+      candidate.marketRegime &&
+      (candidate.marketRegime === "BEARISH" ||
+        candidate.marketRegime === "STRONGLY_BEARISH" ||
+        candidate.marketRegime === "HIGH_VOLATILITY" ||
+        candidate.marketRegime === "EVENT_RISK")
+    ) {
+      return `MARKET_REGIME_BLOCK: Market regime ${candidate.marketRegime} is hostile for long breakout entry.`;
+    }
+    if (
+      (candidate.marketCapCr !== undefined &&
+        candidate.marketCapCr !== null &&
+        candidate.marketCapCr < 100) ||
+      (candidate.avgDailyTurnoverCr !== undefined &&
+        candidate.avgDailyTurnoverCr !== null &&
+        candidate.avgDailyTurnoverCr < 0.25)
+    ) {
+      return `INSUFFICIENT_LIQUIDITY: Candidate failed minimum liquidity gate (marketCapCr=${candidate.marketCapCr ?? "N/A"}, avgDailyTurnoverCr=${candidate.avgDailyTurnoverCr ?? "N/A"}).`;
+    }
+    return null;
+  }
+
   public async processBreakoutSignalAutomaticallyAsync(
     candidate: Phase15BreakoutSignalCandidate,
     nowIso?: string
@@ -983,8 +1066,9 @@ export class AutomatedBreakoutPaperTradingEngine {
     const sector = candidate.sector ?? "Unknown";
     const strategyName = candidate.strategyName ?? "AI_BREAKOUT_5M";
     const side = candidate.side ?? "LONG";
-    const execPrice =
-      candidate.currentMarketPrice ?? candidate.breakoutTriggerPrice;
+    const execPrice = round2(
+      candidate.executionPrice ?? candidate.currentMarketPrice
+    );
 
     if (typeof this.storage.createPaperTradeAtomic !== "function") {
       return {
@@ -1050,12 +1134,12 @@ export class AutomatedBreakoutPaperTradingEngine {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
     }
 
-    if (
-      !Number.isFinite(execPrice) ||
-      execPrice <= 0 ||
-      (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
-      (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
-    ) {
+    const preRpcRuleErr = this.validateSignalCandidateRules(
+      candidate,
+      execPrice,
+      referenceNowIso
+    );
+    if (preRpcRuleErr) {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
     }
 
@@ -1185,10 +1269,80 @@ export class AutomatedBreakoutPaperTradingEngine {
       };
     }
 
-    return this.processBreakoutSignalAutomatically(
-      { ...candidate, preferredTradeId: tradeId } as Phase15BreakoutSignalCandidate,
-      nowIso
-    );
+    const persistedTradeId = rpcRes.tradeId ?? tradeId;
+    try {
+      const localRes = this.processBreakoutSignalAutomatically(
+        {
+          ...candidate,
+          preferredTradeId: persistedTradeId,
+        } as Phase15BreakoutSignalCandidate,
+        nowIso
+      );
+      if (localRes.executed && localRes.openPosition) {
+        return localRes;
+      }
+    } catch {
+      // Fall through to durable storage reconciliation below
+    }
+
+    // Reconcile durable DB state if post-RPC local materialization failed or rejected
+    await this.hydrateFromDurableStorageAsync().catch(() => undefined);
+    const reconciledPos =
+      this.getSnapshot().openPaperPositions.find(
+        (p) => p.tradeId === persistedTradeId || p.symbol === symbol
+      ) ?? null;
+
+    if (reconciledPos) {
+      return {
+        executed: true,
+        stage: "POSITION_MONITORED",
+        rejectionReason: null,
+        signalRecord: {
+          signalId,
+          symbol,
+          companyName,
+          strategyName,
+          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+          confirmationPrice: execPrice,
+          confirmationTimestampIso: candidate.confirmationTimestampIso,
+          calculatedStopLoss: slCalc.stopLossPrice,
+          stopLossSource: slCalc.source,
+          calculatedTarget: tpCalc.targetPrice,
+          targetSource: tpCalc.source,
+          calculatedQuantity: reconciledPos.quantity,
+          currentStage: "POSITION_MONITORED",
+          statusReason: `Reconciled durable paper trade ${reconciledPos.tradeId} after post-RPC materialization fallback.`,
+          tradeId: reconciledPos.tradeId,
+          updatedAtIso: referenceNowIso,
+        },
+        openPosition: reconciledPos,
+      };
+    }
+
+    return {
+      executed: false,
+      stage: "RISK_REJECTED",
+      rejectionReason: `POST_RPC_MATERIALIZATION_RECONCILIATION_PENDING: Trade ${persistedTradeId} was persisted in Supabase; local state queued for sync.`,
+      signalRecord: {
+        signalId,
+        symbol,
+        companyName,
+        strategyName,
+        breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+        confirmationPrice: execPrice,
+        confirmationTimestampIso: candidate.confirmationTimestampIso,
+        calculatedStopLoss: slCalc.stopLossPrice,
+        stopLossSource: slCalc.source,
+        calculatedTarget: tpCalc.targetPrice,
+        targetSource: tpCalc.source,
+        calculatedQuantity: 0,
+        currentStage: "RISK_REJECTED",
+        statusReason: "POST_RPC_MATERIALIZATION_RECONCILIATION_PENDING",
+        tradeId: persistedTradeId,
+        updatedAtIso: referenceNowIso,
+      },
+      openPosition: null,
+    };
   }
 
   public async closePaperPositionManuallyAsync(params: {
@@ -1353,113 +1507,13 @@ export class AutomatedBreakoutPaperTradingEngine {
         );
       }
 
-      // Idempotency / duplicate signal check
-      const existingPaperSnap = this.paperEngine.getSnapshot();
-      if (existingPaperSnap.processedSignalIds.includes(signalId)) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `DUPLICATE_SIGNAL_REJECTED: Signal ${signalId} has already been processed.`
-        );
-      }
-
-      // Validate breakout confirmation rules (using existing scanner rules without modification)
-      if (candidate.isFalseBreakoutFlagged) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          "FALSE_BREAKOUT_REJECTED: Signal flagged as false breakout by scanner."
-        );
-      }
-      if (
-        candidate.signalExpiresAtIso &&
-        Date.parse(referenceNowIso) > Date.parse(candidate.signalExpiresAtIso)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `EXPIRED_SIGNAL_REJECTED: Signal expired at ${candidate.signalExpiresAtIso}.`
-        );
-      }
-      if (
-        candidate.dataFreshness !== "FRESH" ||
-        (candidate.dataAgeSeconds !== undefined &&
-          candidate.dataAgeSeconds !== null &&
-          candidate.dataAgeSeconds > 300)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `STALE_SIGNAL_DATA_REJECTED: Market data freshness is ${candidate.dataFreshness}.`
-        );
-      }
-      if (!candidate.candleCompleted) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          "INCOMPLETE_CANDLE_REJECTED: Breakout candle is not yet completed."
-        );
-      }
-      if (
-        !candidate.volumeConfirmed &&
-        (candidate.volumeRatio === null ||
-          candidate.volumeRatio === undefined ||
-          candidate.volumeRatio < 1.2)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          "INSUFFICIENT_VOLUME_REJECTED: Breakout volume confirmation failed."
-        );
-      }
-      if (
-        candidate.consolidationTier === "NONE" ||
-        (candidate.consolidationRangePct !== null &&
-          candidate.consolidationRangePct !== undefined &&
-          candidate.consolidationRangePct > 9.5)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `INVALID_CONSOLIDATION_REJECTED: Consolidation tier=${candidate.consolidationTier ?? "N/A"}, range=${candidate.consolidationRangePct ?? "N/A"}%.`
-        );
-      }
-      if (
-        !Number.isFinite(execPrice) ||
-        execPrice <= 0 ||
-        !Number.isFinite(candidate.breakoutTriggerPrice) ||
-        candidate.breakoutTriggerPrice <= 0 ||
-        (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
-        (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `BREAKOUT_PRICE_NOT_CONFIRMED: Execution price ₹${execPrice} did not clear trigger ₹${candidate.breakoutTriggerPrice}.`
-        );
-      }
-
-      // Phase 17 Verified Scanner Quality Preservation:
-      // 1. Trend & Market Regime Gate (block bearish/hostile regimes for LONG breakouts)
-      if (
-        side === "LONG" &&
-        candidate.marketRegime &&
-        (candidate.marketRegime === "BEARISH" ||
-          candidate.marketRegime === "STRONGLY_BEARISH" ||
-          candidate.marketRegime === "HIGH_VOLATILITY" ||
-          candidate.marketRegime === "EVENT_RISK")
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `MARKET_REGIME_BLOCK: Market regime ${candidate.marketRegime} is hostile for long breakout entry.`
-        );
-      }
-
-      // 2. Minimum Liquidity / Turnover Gate (when provided on scanner candidate)
-      if (
-        (candidate.marketCapCr !== undefined &&
-          candidate.marketCapCr !== null &&
-          candidate.marketCapCr < 100) ||
-        (candidate.avgDailyTurnoverCr !== undefined &&
-          candidate.avgDailyTurnoverCr !== null &&
-          candidate.avgDailyTurnoverCr < 0.25)
-      ) {
-        return failSignal(
-          "SIGNAL_REJECTED",
-          `INSUFFICIENT_LIQUIDITY: Candidate failed minimum liquidity gate (marketCapCr=${candidate.marketCapCr ?? "N/A"}, avgDailyTurnoverCr=${candidate.avgDailyTurnoverCr ?? "N/A"}).`
-        );
+      const ruleRejection = this.validateSignalCandidateRules(
+        candidate,
+        execPrice,
+        referenceNowIso
+      );
+      if (ruleRejection) {
+        return failSignal("SIGNAL_REJECTED", ruleRejection);
       }
 
       // Section 3: Automatic Stop Loss Calculation

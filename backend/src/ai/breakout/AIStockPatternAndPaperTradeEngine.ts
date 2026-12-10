@@ -2123,6 +2123,8 @@ export interface Breakout15mConfirmationResult {
   triggerClose: number | null;
   triggerCandle: Phase20OhlcvCandle | null;
   confirmationTimestampIso: string | null;
+  volumeConfirmed: boolean;
+  volumeRatio: number | null;
   wickOnlyBlocked: boolean;
   incompleteCandleBlocked: boolean;
   staleDataBlocked: boolean;
@@ -2160,6 +2162,7 @@ export function evaluate15mBreakoutConfirmation(params: {
   candles15mFreshness: "FRESH" | "STALE" | "DATA_INVALID";
   alreadyConfirmedSignalIds?: ReadonlySet<string>;
   minTimestampIso?: string | null;
+  minVolumeRatio?: number;
 }): Breakout15mConfirmationResult {
   const cleanSym = params.symbol.trim().toUpperCase().replace(/\.NS$/i, "");
   const direction = params.direction ?? "BULLISH";
@@ -2184,6 +2187,8 @@ export function evaluate15mBreakoutConfirmation(params: {
     triggerClose: null,
     triggerCandle: null,
     confirmationTimestampIso: null,
+    volumeConfirmed: false,
+    volumeRatio: null,
     wickOnlyBlocked: flags?.wickOnlyBlocked ?? false,
     incompleteCandleBlocked: flags?.incompleteCandleBlocked ?? false,
     staleDataBlocked: flags?.staleDataBlocked ?? false,
@@ -2321,6 +2326,22 @@ export function evaluate15mBreakoutConfirmation(params: {
     });
   }
 
+  const priorVols = validCompleted
+    .filter((c) => c !== matchedCandle && Number.isFinite(c.volume) && c.volume > 0)
+    .map((c) => c.volume);
+  const avgPriorVol =
+    priorVols.length > 0
+      ? priorVols.reduce((sum, v) => sum + v, 0) / priorVols.length
+      : 0;
+  const volumeRatio =
+    Number.isFinite(matchedCandle.volume) &&
+    matchedCandle.volume > 0 &&
+    avgPriorVol > 0
+      ? round2(matchedCandle.volume / avgPriorVol)
+      : null;
+  const minVolRatio = params.minVolumeRatio ?? 1.2;
+  const volumeConfirmed = volumeRatio !== null && volumeRatio >= minVolRatio;
+
   return {
     confirmed: true,
     signalId,
@@ -2329,6 +2350,8 @@ export function evaluate15mBreakoutConfirmation(params: {
     triggerClose: matchedCandle.close,
     triggerCandle: matchedCandle,
     confirmationTimestampIso: matchedCandle.timestampIso,
+    volumeConfirmed,
+    volumeRatio,
     wickOnlyBlocked: false,
     incompleteCandleBlocked: false,
     staleDataBlocked: false,
@@ -2368,6 +2391,8 @@ export interface Phase20StockEvaluationInput {
   priceSource?: string | null;
   userId?: string | null;
   requireDurableLifecyclePersistence?: boolean;
+  requireRetestConfirmation?: boolean;
+  candles15mCurrentPrice?: number | null;
   dataTimestampIso?: string | null;
   dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
   aiStockScore?: number | null;
@@ -2924,6 +2949,9 @@ export class AIStockPatternAndPaperTradeEngine {
               fundamentalResearchScore: null,
               candles: row.candles,
               candles15m: fetched15m?.candles15m,
+              candles15mCurrentPrice: isEligible
+                ? fetched15m?.currentPrice ?? null
+                : undefined,
               candles15mFreshness: isEligible
                 ? fetched15m?.dataFreshness ?? "DATA_INVALID"
                 : undefined,
@@ -3535,7 +3563,7 @@ export class AIStockPatternAndPaperTradeEngine {
           symbol,
           candles: dataFreshness === "DATA_INVALID" ? [] : candles,
           currentPrice,
-          dataFreshness,
+          dataFreshness: dataFreshness === "DATA_INVALID" ? "DATA_INVALID" : "FRESH",
           alreadyProcessedSignalIds: this.processedBreakoutSignals,
           thresholds: this.thresholds,
         })
@@ -3653,18 +3681,42 @@ export class AIStockPatternAndPaperTradeEngine {
       } else if (res15m.confirmed && res15m.signalId && res15m.triggerCandle) {
         this.processedBreakoutSignals.add(res15m.signalId);
         added15mSignalId = res15m.signalId;
+        const confirmedClose = res15m.triggerClose ?? res15m.triggerCandle.close;
+        const existingSl = breakoutConfirmation.calculatedStopLoss;
+        const riskDist =
+          existingSl !== null &&
+          existingSl !== undefined &&
+          Number.isFinite(existingSl) &&
+          existingSl > 0
+            ? direction15m === "BULLISH"
+              ? confirmedClose - existingSl
+              : existingSl - confirmedClose
+            : 0;
+        const recalculatedTp =
+          riskDist > 0
+            ? direction15m === "BULLISH"
+              ? round2(confirmedClose + riskDist * 2)
+              : round2(confirmedClose - riskDist * 2)
+            : breakoutConfirmation.calculatedTargetPrice;
         breakoutConfirmation = {
           ...breakoutConfirmation,
           qualified: true,
           lifecycleState: "CONFIRMED",
           consolidationResistance: locked4hLevel,
           breakoutTriggerPrice: locked4hLevel,
-          confirmationPrice: res15m.triggerClose,
+          confirmationPrice: confirmedClose,
+          calculatedEntryPrice: confirmedClose,
+          calculatedTargetPrice: recalculatedTp,
+          calculatedRiskRewardRatio:
+            riskDist > 0 ? 2.0 : breakoutConfirmation.calculatedRiskRewardRatio,
+          volumeConfirmed: res15m.volumeConfirmed,
+          breakoutVolumeRatio: res15m.volumeRatio,
           breakoutCandle: res15m.triggerCandle,
           confirmationTimestampIso: res15m.confirmationTimestampIso,
           protectionFlags: {
             ...breakoutConfirmation.protectionFlags,
             wickOnlyBreakoutBlocked: false,
+            lowVolumeBreakoutBlocked: !res15m.volumeConfirmed,
             incompleteCandleBlocked: false,
             staleDataBlocked: false,
             duplicateSignalBlocked: false,
@@ -3731,9 +3783,29 @@ export class AIStockPatternAndPaperTradeEngine {
         ? "ORDER REJECTED"
         : "WAITING FOR BREAKOUT";
 
+    const confirmedVia15m = added15mSignalId !== null;
+    const entryDataFreshness: "FRESH" | "STALE" | "DATA_INVALID" = confirmedVia15m
+      ? input.candles15mFreshness ?? dataFreshness
+      : dataFreshness;
+    const entryMarketPrice: number | null = confirmedVia15m
+      ? input.candles15mCurrentPrice ??
+        breakoutConfirmation.confirmationPrice ??
+        currentPrice
+      : currentPrice;
+    const entryPriceStatus: CanonicalPriceStatus = confirmedVia15m
+      ? input.priceStatus ??
+        (entryDataFreshness === "FRESH" ? "DELAYED" : priceStatus)
+      : priceStatus;
+    const requiresRetestConfirmation = Boolean(
+      input.requireRetestConfirmation ||
+        breakoutConfirmation.setupType === "BULLISH_RETEST" ||
+        breakoutConfirmation.setupType === "BEARISH_RETEST"
+    );
+
     const isBreakoutConfirmedForAutoTrade =
       breakoutConfirmation.qualified &&
-      breakoutConfirmation.lifecycleState === "CONFIRMED";
+      breakoutConfirmation.lifecycleState === "CONFIRMED" &&
+      !requiresRetestConfirmation;
 
     if (isBreakoutConfirmedForAutoTrade && this.breakoutMonitoringEnabled) {
       const confTs =
@@ -3757,8 +3829,8 @@ export class AIStockPatternAndPaperTradeEngine {
           nowIso: referenceNowIso,
         });
       } else if (
-        dataFreshness !== "FRESH" ||
-        !isTrustedPriceForPaperEntry(priceStatus, currentPrice)
+        entryDataFreshness !== "FRESH" ||
+        !isTrustedPriceForPaperEntry(entryPriceStatus, entryMarketPrice)
       ) {
         autoTradeVisibilityStatus = "ORDER REJECTED";
         paperRejectionReason =
@@ -3797,6 +3869,11 @@ export class AIStockPatternAndPaperTradeEngine {
           nowIso: referenceNowIso,
         });
       } else {
+        const canonicalExecPrice =
+          breakoutConfirmation.calculatedEntryPrice ??
+          breakoutConfirmation.confirmationPrice ??
+          entryMarketPrice ??
+          0;
         pendingSignalId = signalId;
         pendingCandidate = {
           signalId,
@@ -3809,11 +3886,10 @@ export class AIStockPatternAndPaperTradeEngine {
             : "Strategy 03 4H Consolidation Breakout",
           side: breakoutConfirmation.side ?? "LONG",
           breakoutTriggerPrice:
-            breakoutConfirmation.breakoutTriggerPrice ?? currentPrice ?? 0,
+            breakoutConfirmation.breakoutTriggerPrice ?? entryMarketPrice ?? 0,
           currentMarketPrice:
-            breakoutConfirmation.confirmationPrice ?? currentPrice ?? 0,
-          executionPrice:
-            breakoutConfirmation.calculatedEntryPrice ?? currentPrice ?? 0,
+            breakoutConfirmation.confirmationPrice ?? entryMarketPrice ?? 0,
+          executionPrice: canonicalExecPrice,
           entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
           confirmationTimestampIso: confTs,
           candleCompleted:
@@ -3829,7 +3905,7 @@ export class AIStockPatternAndPaperTradeEngine {
           supportZoneLow: consolidation.consolidationLow,
           structuralStopLoss: breakoutConfirmation.calculatedStopLoss,
           strategyTargetPrice: breakoutConfirmation.calculatedTargetPrice,
-          dataFreshness: "FRESH",
+          dataFreshness: entryDataFreshness,
           dataAgeSeconds: 10,
           aiConvictionScore: input.aiConvictionScore ?? null,
           strategy03Priority4hScore: input.aiStockScore ?? null,
@@ -4268,6 +4344,7 @@ export class AIStockPatternAndPaperTradeEngine {
         : "NONE";
 
     const breakoutLevelForLifecycle =
+      breakoutConfirmation.consolidationResistance ??
       consolidation.consolidationHigh ??
       previousDayBreakout.previousDayHigh ??
       currentPrice ??
@@ -4287,6 +4364,10 @@ export class AIStockPatternAndPaperTradeEngine {
         consolidationLifecycleState === "BREAKOUT_READY" ||
         breakoutConfirmation.lifecycleState === "BREAKOUT_READY" ||
         consolidation.detected);
+    const lifecycleCandles =
+      Array.isArray(input.candles15m) && input.candles15m.length > 0
+        ? input.candles15m
+        : candles;
     const lifecycleEvalInput: EvaluateBreakoutRetestInput | null =
       shouldTrackLifecycle
         ? {
@@ -4302,7 +4383,7 @@ export class AIStockPatternAndPaperTradeEngine {
               referenceNowIso,
             confirmationReason:
               aiExplanation.breakoutConfirmationPriceSummary ?? null,
-            candles,
+            candles: lifecycleCandles,
             currentLtp: currentPrice,
             priceStatus,
             quoteTimestampIso:
@@ -4465,8 +4546,209 @@ export class AIStockPatternAndPaperTradeEngine {
       retestLifecycle = persistRes.record;
     }
 
+    let paperTradeTriggered = base.paperTradeTriggered;
+    let activePaperTradeId = base.activePaperTradeId;
+    let paperRejectionReason = base.paperRejectionReason;
+    let recordWithoutLifecycle = base.recordWithoutLifecycle;
+
+    if (
+      retestLifecycle &&
+      retestLifecycle.state === "RETEST_CONFIRMED" &&
+      !paperTradeTriggered &&
+      !activePaperTradeId &&
+      this.breakoutMonitoringEnabled
+    ) {
+      const retestTs =
+        retestLifecycle.retestConfirmedAtIso ?? prep.referenceNowIso;
+      const retestSignalId = `P20-RET-${
+        prep.input.userId ? `${prep.input.userId}-` : ""
+      }${prep.symbol}-${retestLifecycle.cycleId}-${retestTs}`;
+
+      if (!this.autoPaperTradeEnabled) {
+        paperRejectionReason =
+          paperRejectionReason ??
+          "AUTO_PAPER_TRADE_OFF: Confirmed retest detected, but Auto Paper Trade toggle is OFF (default safety).";
+      } else if (this.entriesPaused) {
+        paperRejectionReason =
+          "NEW_ENTRIES_PAUSED: Operator paused new paper entries.";
+      } else if (this.processedBreakoutSignals.has(retestSignalId)) {
+        paperRejectionReason = `DUPLICATE_SIGNAL_REJECTED: Retest signal ${retestSignalId} has already been processed.`;
+      } else {
+        const completed15m = (prep.input.candles15m ?? []).filter(
+          (c) => c.isComplete && isValidOhlcvCandle(c)
+        );
+        const completed4h = prep.candles.filter(
+          (c) => c.isComplete && isValidOhlcvCandle(c)
+        );
+        const retest15mMatch = completed15m.find(
+          (c) => c.timestampIso === retestTs
+        );
+        const retest4hMatch = completed4h.find(
+          (c) => c.timestampIso === retestTs
+        );
+        const sameTfCandles = retest15mMatch
+          ? completed15m
+          : retest4hMatch
+          ? completed4h
+          : completed15m.length > 0
+          ? completed15m
+          : completed4h;
+        const retestCandle =
+          retest15mMatch ??
+          retest4hMatch ??
+          sameTfCandles[sameTfCandles.length - 1] ??
+          null;
+        const retestFreshness: "FRESH" | "STALE" | "DATA_INVALID" =
+          prep.input.candles15mFreshness ?? prep.dataFreshness;
+        const retestEntryPrice =
+          retestCandle?.close ?? prep.input.candles15mCurrentPrice ?? prep.currentPrice;
+        const retestPriceStatus: CanonicalPriceStatus =
+          prep.input.priceStatus ??
+          (retestFreshness === "FRESH" ? "DELAYED" : prep.priceStatus);
+        const retestDirection = retestLifecycle.direction;
+        const retestSide = retestDirection === "BEARISH" ? "SHORT" : "LONG";
+        const triggerLevel = retestLifecycle.breakoutLevel;
+        const structuralSl =
+          retestSide === "LONG"
+            ? prep.consolidation.consolidationLow ??
+              prep.breakoutConfirmation.calculatedStopLoss ??
+              round2(triggerLevel * 0.98)
+            : prep.consolidation.consolidationHigh ??
+              prep.breakoutConfirmation.calculatedStopLoss ??
+              round2(triggerLevel * 1.02);
+
+        const priorRetestVols = sameTfCandles
+          .filter(
+            (c) => c !== retestCandle && Number.isFinite(c.volume) && c.volume > 0
+          )
+          .map((c) => c.volume);
+        const avgRetestVol =
+          priorRetestVols.length > 0
+            ? priorRetestVols.reduce((s, v) => s + v, 0) / priorRetestVols.length
+            : 0;
+        const retestVolRatio =
+          retestCandle &&
+          Number.isFinite(retestCandle.volume) &&
+          retestCandle.volume > 0 &&
+          avgRetestVol > 0
+            ? round2(retestCandle.volume / avgRetestVol)
+            : prep.breakoutConfirmation.breakoutVolumeRatio;
+        const retestVolConfirmed =
+          (retestVolRatio !== null &&
+            retestVolRatio !== undefined &&
+            retestVolRatio >= 1.2) ||
+          prep.breakoutConfirmation.volumeConfirmed;
+
+        if (
+          retestFreshness !== "FRESH" ||
+          !isTrustedPriceForPaperEntry(retestPriceStatus, retestEntryPrice)
+        ) {
+          paperRejectionReason =
+            "DATA_INVALID_OR_STALE: Retest paper entry requires fresh, trusted market data.";
+        } else if (
+          retestEntryPrice === null ||
+          !Number.isFinite(retestEntryPrice) ||
+          retestEntryPrice <= 0 ||
+          !Number.isFinite(structuralSl) ||
+          structuralSl <= 0
+        ) {
+          paperRejectionReason =
+            "MISSING_STOP_LOSS: Valid retest entry price or structural SL unavailable.";
+        } else {
+          const riskDist =
+            retestSide === "LONG"
+              ? retestEntryPrice - structuralSl
+              : structuralSl - retestEntryPrice;
+          const retestTp =
+            riskDist > 0
+              ? retestSide === "LONG"
+                ? round2(retestEntryPrice + riskDist * 2)
+                : round2(retestEntryPrice - riskDist * 2)
+              : prep.breakoutConfirmation.calculatedTargetPrice;
+
+          const retestCandidate: Phase15BreakoutSignalCandidate = {
+            signalId: retestSignalId,
+            symbol: prep.symbol,
+            companyName: prep.companyName,
+            exchange: prep.exchange,
+            sector: prep.input.sector ?? "NSE_EQ",
+            strategyName:
+              retestSide === "SHORT"
+                ? "Strategy 03 4H BEARISH_RETEST"
+                : "Strategy 03 4H BULLISH_RETEST",
+            side: retestSide,
+            breakoutTriggerPrice: triggerLevel,
+            currentMarketPrice: retestEntryPrice,
+            executionPrice: retestEntryPrice,
+            entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
+            confirmationTimestampIso: retestTs,
+            candleCompleted: retestCandle?.isComplete ?? true,
+            volumeConfirmed: retestVolConfirmed,
+            volumeRatio: retestVolRatio,
+            consolidationTier: prep.consolidation.isTightRange
+              ? "TIGHT"
+              : "MEDIUM_CLEAN",
+            consolidationRangePct: prep.consolidation.rangePct,
+            consolidationLow: prep.consolidation.consolidationLow,
+            consolidationHigh: prep.consolidation.consolidationHigh,
+            supportZoneLow: prep.consolidation.consolidationLow,
+            structuralStopLoss: structuralSl,
+            strategyTargetPrice: retestTp,
+            dataFreshness: retestFreshness,
+            dataAgeSeconds: 10,
+            aiConvictionScore: prep.input.aiConvictionScore ?? null,
+            strategy03Priority4hScore: prep.input.aiStockScore ?? null,
+            breakoutSetupScore: prep.input.breakoutSetupScore ?? null,
+            fundamentalResearchScore:
+              prep.input.fundamentalResearchScore ?? null,
+          };
+
+          const retestExecRes =
+            await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+              retestCandidate,
+              prep.referenceNowIso
+            );
+
+          if (retestExecRes.executed && retestExecRes.openPosition) {
+            this.processedBreakoutSignals.add(retestSignalId);
+            paperTradeTriggered = true;
+            activePaperTradeId = retestExecRes.openPosition.tradeId;
+            paperRejectionReason = null;
+            recordWithoutLifecycle = {
+              ...recordWithoutLifecycle,
+              consolidationLifecycleState: "PAPER_TRADE_OPEN",
+              activePaperTradeId: retestExecRes.openPosition.tradeId,
+              autoTradeVisibilityStatus: "POSITION OPEN",
+              paperTradeStatusLabel: "OPEN",
+              entryPrice: retestExecRes.openPosition.entryPrice,
+              stopLossPrice: retestExecRes.openPosition.stopLossPrice,
+              takeProfitPrice: retestExecRes.openPosition.targetPrice,
+            };
+            this.logDecision({
+              symbol: prep.symbol,
+              stage: "PAPER_ORDER_CREATED",
+              decision: "APPROVED",
+              detail: `Opened retest paper trade ${retestExecRes.openPosition.tradeId} (${retestLifecycle.cycleId}): Qty ${retestExecRes.openPosition.quantity} @ ₹${retestExecRes.openPosition.entryPrice}, SL ₹${retestExecRes.openPosition.stopLossPrice}, TP ₹${retestExecRes.openPosition.targetPrice}.`,
+              nowIso: prep.referenceNowIso,
+            });
+          } else {
+            paperRejectionReason =
+              retestExecRes.rejectionReason ??
+              "RISK_OR_SIGNAL_VALIDATION_REJECTED";
+            this.logDecision({
+              symbol: prep.symbol,
+              stage: retestExecRes.stage,
+              decision: "REJECTED",
+              detail: paperRejectionReason,
+              nowIso: prep.referenceNowIso,
+            });
+          }
+        }
+      }
+    }
+
     const record: Phase20EvaluatedStockPatternRecord = {
-      ...base.recordWithoutLifecycle,
+      ...recordWithoutLifecycle,
       retestLifecycle,
     };
     this.evaluatedBySymbol.set(prep.symbol, record);
@@ -4475,9 +4757,9 @@ export class AIStockPatternAndPaperTradeEngine {
     }
     return {
       record,
-      paperTradeTriggered: base.paperTradeTriggered,
-      paperTradeId: base.activePaperTradeId,
-      paperRejectionReason: base.paperRejectionReason,
+      paperTradeTriggered,
+      paperTradeId: activePaperTradeId,
+      paperRejectionReason,
     };
   }
 
