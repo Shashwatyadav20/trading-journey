@@ -75,6 +75,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
   private lastWriteError: string | null = null;
   private pendingWrite: Promise<void> = Promise.resolve();
   private stateVersion = 1;
+  private legacyNullOwnerTradeIds = new Set<string>();
 
   constructor(opts?: SupabasePaperAdapterOptions) {
     this.engineKey = opts?.engineKey ?? "PHASE15_GLOBAL";
@@ -83,6 +84,14 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       this.lastReadError =
         "Supabase durable persistence is not configured; local filesystem fallback is disabled.";
     }
+  }
+
+  public getLegacyNullOwnerTradeIds(): string[] {
+    return Array.from(this.legacyNullOwnerTradeIds);
+  }
+
+  public isLegacyNullOwnerTrade(tradeId: string): boolean {
+    return this.legacyNullOwnerTradeIds.has(tradeId);
   }
 
   public getLastWriteError(): string | null {
@@ -187,6 +196,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       );
       const openSymbolSet = new Set<string>();
       const openPositions: PaperMonitoredPosition[] = [];
+      const hydratedLegacyNullOwnerTradeIds = new Set<string>();
 
       for (const p of positionRows) {
         const tradeId = String(p.trade_id);
@@ -203,7 +213,16 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
           continue;
         }
         if (p.status === "OPEN") {
-          if (openSymbolSet.has(symbol)) {
+          const rawOwnerUserId =
+            typeof p.user_id === "string" && p.user_id.trim().length > 0
+              ? p.user_id.trim()
+              : null;
+          if (rawOwnerUserId === null) {
+            hydratedLegacyNullOwnerTradeIds.add(tradeId);
+          }
+          const ownerScope = rawOwnerUserId ?? "LEGACY";
+          const scopedSymbolKey = `${ownerScope}::${symbol}`;
+          if (openSymbolSet.has(scopedSymbolKey)) {
             this.lastReadError = `INCONSISTENT_DB_STATE: Duplicate open symbol ${symbol}`;
             return {
               status: "CORRUPT_STATE",
@@ -211,7 +230,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
               error: this.lastReadError,
             };
           }
-          openSymbolSet.add(symbol);
+          openSymbolSet.add(scopedSymbolKey);
           const openedIso = String(p.opened_at);
           const updatedIso = String(p.updated_at ?? p.opened_at);
           openPositions.push({
@@ -269,6 +288,35 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       };
 
       const meta = (stateRow.phase15_meta ?? {}) as Record<string, unknown>;
+      const rawTradeMeta =
+        meta.tradeMetaByTradeId &&
+        typeof meta.tradeMetaByTradeId === "object"
+          ? ({
+              ...(meta.tradeMetaByTradeId as Phase15PersistedState["tradeMetaByTradeId"]),
+            } as Phase15PersistedState["tradeMetaByTradeId"])
+          : {};
+      for (const p of positionRows) {
+        const tid = String(p.trade_id);
+        const posMeta = (p.metadata ?? {}) as Record<string, unknown>;
+        const dbOwner = p.user_id
+          ? String(p.user_id)
+          : typeof posMeta.ownerUserId === "string" && posMeta.ownerUserId
+          ? posMeta.ownerUserId
+          : null;
+        if (rawTradeMeta[tid]) {
+          rawTradeMeta[tid] = {
+            ...rawTradeMeta[tid],
+            ownerUserId: dbOwner ?? rawTradeMeta[tid].ownerUserId ?? null,
+          };
+        } else if (dbOwner) {
+          rawTradeMeta[tid] = {
+            ownerUserId: dbOwner,
+            sector: String(p.sector ?? "Unknown"),
+            stopLossSource: "CONSOLIDATION_LOW",
+            targetSource: "DEFAULT_1_TO_2_RISK_REWARD",
+          };
+        }
+      }
       const persisted: Phase15PersistedState = {
         autoPaperTradingEnabled: stateRow.auto_paper_trading_enabled,
         entriesPaused: Boolean(stateRow.entries_paused),
@@ -278,15 +326,19 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
         activeSignals: Array.isArray(meta.activeSignals)
           ? (meta.activeSignals as Phase15PersistedState["activeSignals"])
           : [],
-        tradeMetaByTradeId:
-          meta.tradeMetaByTradeId &&
-          typeof meta.tradeMetaByTradeId === "object"
-            ? (meta.tradeMetaByTradeId as Phase15PersistedState["tradeMetaByTradeId"])
-            : {},
-        closedTradeJournals: journalRows.map((j) => ({
+        tradeMetaByTradeId: rawTradeMeta,
+        closedTradeJournals: journalRows.map((j) => {
+          const jMeta = (j.metadata as Record<string, unknown> | null) ?? null;
+          const journalOwner = j.user_id
+            ? String(j.user_id)
+            : typeof jMeta?.ownerUserId === "string" && jMeta.ownerUserId
+            ? jMeta.ownerUserId
+            : null;
+          return {
           journalId: String(j.journal_id),
           tradeId: String(j.trade_id),
           signalId: String(j.signal_id),
+          ownerUserId: journalOwner,
           symbol: String(j.symbol),
           companyName: String(j.company_name ?? ""),
           sector: String(j.sector ?? "Unknown"),
@@ -319,7 +371,8 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
             (j.metadata as Record<string, unknown> | null)?.durationSeconds ?? 0
           ),
           lifecycleCompleted: true,
-        })),
+          };
+        }),
         lifecycleEvents: eventRows.map((ev) => ({
           eventId: String(ev.event_id),
           signalId: String(ev.signal_id ?? ""),
@@ -338,6 +391,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
 
       this.stateVersion = Number(stateRow.version ?? 1);
       this.hasPersistedRow = true;
+      this.legacyNullOwnerTradeIds = hydratedLegacyNullOwnerTradeIds;
       this.cachedState = persisted;
       this.hydrated = true;
       this.lastReadError = null;
@@ -464,10 +518,18 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
 
   public async saveStateWithRetry(
     state: Phase15PersistedState,
-    opts?: { maxRetries?: number; baseDelayMs?: number }
+    opts?: {
+      maxRetries?: number;
+      baseDelayMs?: number;
+      previousCachedState?: Phase15PersistedState | null;
+    }
   ): Promise<{ ok: boolean; error?: string; version?: number; attempts: number }> {
     const maxRetries = Math.max(0, opts?.maxRetries ?? 4);
     const baseDelayMs = Math.max(1, opts?.baseDelayMs ?? 40);
+    const baselineState =
+      opts?.previousCachedState !== undefined
+        ? opts.previousCachedState
+        : this.cachedState;
 
     const firstRes = await this.saveStateWithOptimisticLock(state);
     if (firstRes.ok || !firstRes.error?.startsWith("VERSION_CONFLICT")) {
@@ -527,8 +589,8 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       }
 
       const explicitPauseChange =
-        this.cachedState !== null &&
-        currentCandidate.entriesPaused !== this.cachedState.entriesPaused;
+        baselineState !== null &&
+        currentCandidate.entriesPaused !== baselineState.entriesPaused;
 
       currentCandidate = {
         ...currentCandidate,
@@ -558,12 +620,15 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       this.lastWriteError = clientErr ?? "Supabase client unavailable";
       throw new Error(this.lastWriteError);
     }
+    const previousCached = this.cachedState;
     this.cachedState = structuredClone(state);
     this.pendingWrite = this.pendingWrite
       .then(async () => {
         const firstRes = await this.saveStateWithOptimisticLock(state);
         if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
-          await this.saveStateWithRetry(state);
+          await this.saveStateWithRetry(state, {
+            previousCachedState: previousCached,
+          });
         }
       })
       .catch((err) => {
@@ -572,7 +637,50 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       });
   }
 
+  public async saveStateAsync(
+    state: Phase15PersistedState
+  ): Promise<{ ok: boolean; error?: string; version?: number }> {
+    const { client, error: clientErr } = resolveSupabaseClient(this.opts);
+    if (!client) {
+      this.lastWriteError = clientErr ?? "Supabase client unavailable";
+      return { ok: false, error: this.lastWriteError };
+    }
+    let result: { ok: boolean; error?: string; version?: number } = {
+      ok: false,
+      error: "WRITE_NOT_EXECUTED",
+    };
+    const previousCached = this.cachedState;
+    const run = this.pendingWrite.then(async () => {
+      const firstRes = await this.saveStateWithOptimisticLock(state);
+      if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
+        const retryRes = await this.saveStateWithRetry(state, {
+          previousCachedState: previousCached,
+        });
+        result = {
+          ok: retryRes.ok,
+          error: retryRes.error,
+          version: retryRes.version,
+        };
+      } else {
+        result = firstRes;
+      }
+      if (!result.ok) {
+        this.lastWriteError = result.error ?? "Supabase write failed";
+      } else {
+        this.cachedState = structuredClone(state);
+      }
+    });
+    this.pendingWrite = run.catch((err) => {
+      const msg = err instanceof Error ? err.message : "Supabase write failed";
+      this.lastWriteError = msg;
+      result = { ok: false, error: msg };
+    });
+    await this.pendingWrite;
+    return result;
+  }
+
   public async createPaperTradeAtomic(params: {
+    userId?: string | null;
     tradeId: string;
     signalId: string;
     symbol: string;
@@ -591,6 +699,12 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     openedAtIso?: string;
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; reason?: string; tradeId?: string; version?: number }> {
+    const cleanUserId =
+      typeof params.userId === "string" ? params.userId.trim() : "";
+    if (!cleanUserId) {
+      return { ok: false, reason: "USER_ID_REQUIRED" };
+    }
+
     const { client, error: clientErr } = resolveSupabaseClient(this.opts);
     if (!client) {
       this.lastWriteError = clientErr ?? "Supabase client unavailable";
@@ -599,6 +713,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
 
     const { data, error } = await client.rpc("create_paper_trade_atomic", {
       p_engine_key: this.engineKey,
+      p_user_id: cleanUserId,
       p_trade_id: params.tradeId,
       p_signal_id: params.signalId,
       p_symbol: params.symbol,
@@ -636,6 +751,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
   }
 
   public async closePaperTradeAtomic(params: {
+    userId?: string | null;
     tradeId: string;
     journalId: string;
     exitPrice: number;
@@ -652,6 +768,12 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     outcome?: string;
     version?: number;
   }> {
+    const cleanUserId =
+      typeof params.userId === "string" ? params.userId.trim() : "";
+    if (!cleanUserId) {
+      return { ok: false, reason: "USER_ID_REQUIRED" };
+    }
+
     const { client, error: clientErr } = resolveSupabaseClient(this.opts);
     if (!client) {
       this.lastWriteError = clientErr ?? "Supabase client unavailable";
@@ -660,6 +782,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
 
     const { data, error } = await client.rpc("close_paper_trade_atomic", {
       p_engine_key: this.engineKey,
+      p_user_id: cleanUserId,
       p_trade_id: params.tradeId,
       p_journal_id: params.journalId,
       p_exit_price: params.exitPrice,
@@ -686,6 +809,83 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       this.stateVersion = res.version;
     }
     this.lastWriteError = null;
+    return res;
+  }
+
+  public async closeLegacyNullOwnerPaperTradeAtomic(params: {
+    tradeId: string;
+    journalId: string;
+    exitPrice: number;
+    exitReason: string;
+    operatorActor: string;
+    closedAtIso?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{
+    ok: boolean;
+    idempotent?: boolean;
+    reason?: string;
+    tradeId?: string;
+    journalId?: string;
+    legacyNullOwner?: boolean;
+    realizedPnlInr?: number;
+    outcome?: string;
+    version?: number;
+  }> {
+    const cleanActor =
+      typeof params.operatorActor === "string"
+        ? params.operatorActor.trim()
+        : "";
+    if (!cleanActor) {
+      return { ok: false, reason: "OPERATOR_ACTOR_REQUIRED" };
+    }
+
+    if (!this.legacyNullOwnerTradeIds.has(params.tradeId)) {
+      return { ok: false, reason: "NOT_VERIFIED_LEGACY_NULL_OWNER_POSITION" };
+    }
+
+    const { client, error: clientErr } = resolveSupabaseClient(this.opts);
+    if (!client) {
+      this.lastWriteError = clientErr ?? "Supabase client unavailable";
+      return { ok: false, reason: "SUPABASE_UNAVAILABLE" };
+    }
+
+    const { data, error } = await client.rpc(
+      "close_legacy_null_owner_paper_trade_atomic",
+      {
+        p_engine_key: this.engineKey,
+        p_trade_id: params.tradeId,
+        p_journal_id: params.journalId,
+        p_exit_price: params.exitPrice,
+        p_exit_reason: params.exitReason,
+        p_operator_actor: cleanActor,
+        p_closed_at: params.closedAtIso ?? new Date().toISOString(),
+        p_metadata: params.metadata ?? {},
+      }
+    );
+
+    if (error) {
+      this.lastWriteError = error.message;
+      return { ok: false, reason: error.message };
+    }
+
+    const res = (data ?? { ok: false, reason: "EMPTY_RPC_RESPONSE" }) as {
+      ok: boolean;
+      idempotent?: boolean;
+      reason?: string;
+      tradeId?: string;
+      journalId?: string;
+      legacyNullOwner?: boolean;
+      realizedPnlInr?: number;
+      outcome?: string;
+      version?: number;
+    };
+    if (res.ok) {
+      this.legacyNullOwnerTradeIds.delete(params.tradeId);
+      if (typeof res.version === "number") {
+        this.stateVersion = res.version;
+      }
+      this.lastWriteError = null;
+    }
     return res;
   }
 }

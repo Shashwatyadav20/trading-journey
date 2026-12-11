@@ -131,8 +131,10 @@ describe("Phase 26.2.16 — Preflight Audit Isolated Verification (12 Scenarios)
 
   it("3. Concurrent max-position enforcement via atomic RPC simulation", async () => {
     let openCount = 0;
+    const TEST_USER_ID = "00000000-0000-4000-8000-000000000114";
     const mockClient = {
       rpc: async (_fn: string, args: Record<string, unknown>) => {
+        expect(args.p_user_id).toBe(TEST_USER_ID);
         if (openCount >= 3) {
           return { data: { ok: false, reason: "MAX_SIMULTANEOUS_POSITIONS_EXCEEDED" }, error: null };
         }
@@ -145,6 +147,7 @@ describe("Phase 26.2.16 — Preflight Audit Isolated Verification (12 Scenarios)
     const results = await Promise.all(
       ["A", "B", "C", "D"].map((sym, idx) =>
         adapter.createPaperTradeAtomic({
+          userId: TEST_USER_ID,
           tradeId: `T-${idx}`,
           signalId: `S-${idx}`,
           symbol: sym,
@@ -167,10 +170,12 @@ describe("Phase 26.2.16 — Preflight Audit Isolated Verification (12 Scenarios)
   });
 
   it("4. Concurrent duplicate signal prevention", async () => {
+    const TEST_USER_ID = "00000000-0000-4000-8000-000000000114";
     const seen = new Set<string>();
     const mockClient = {
       rpc: async (_fn: string, args: Record<string, unknown>) => {
-        const sig = String(args.p_signal_id);
+        expect(args.p_user_id).toBe(TEST_USER_ID);
+        const sig = `${String(args.p_user_id)}::${String(args.p_signal_id)}`;
         if (seen.has(sig)) {
           return { data: { ok: false, reason: "DUPLICATE_SIGNAL_ID" }, error: null };
         }
@@ -182,6 +187,7 @@ describe("Phase 26.2.16 — Preflight Audit Isolated Verification (12 Scenarios)
     const adapter = new SupabasePhase15StorageAdapter({ client: mockClient });
     const [a, b] = await Promise.all([
       adapter.createPaperTradeAtomic({
+        userId: TEST_USER_ID,
         tradeId: "T-D1",
         signalId: "SIG-SAME",
         symbol: "BEL",
@@ -198,6 +204,7 @@ describe("Phase 26.2.16 — Preflight Audit Isolated Verification (12 Scenarios)
         dataFreshness: "FRESH",
       }),
       adapter.createPaperTradeAtomic({
+        userId: TEST_USER_ID,
         tradeId: "T-D2",
         signalId: "SIG-SAME",
         symbol: "BEL",

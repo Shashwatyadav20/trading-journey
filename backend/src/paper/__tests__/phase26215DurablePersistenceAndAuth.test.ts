@@ -314,6 +314,7 @@ describe("Phase 26.2.15 — Durable Supabase Persistence + API Auth (24 Tests)",
     });
     const storage = new SupabasePhase15StorageAdapter({ client });
     const res = await storage.createPaperTradeAtomic({
+      userId: "00000000-0000-4000-8000-000000000114",
       tradeId: "P15-T1",
       signalId: "SIG-ATOM-1",
       symbol: "BEL",
@@ -357,6 +358,7 @@ describe("Phase 26.2.15 — Durable Supabase Persistence + API Auth (24 Tests)",
     const storage = new SupabasePhase15StorageAdapter({ client });
     const [a, b] = await Promise.all([
       storage.createPaperTradeAtomic({
+        userId: "00000000-0000-4000-8000-000000000114",
         tradeId: "P15-C1",
         signalId: "SIG-C1",
         symbol: "INFY",
@@ -373,6 +375,7 @@ describe("Phase 26.2.15 — Durable Supabase Persistence + API Auth (24 Tests)",
         dataFreshness: "FRESH",
       }),
       storage.createPaperTradeAtomic({
+        userId: "00000000-0000-4000-8000-000000000114",
         tradeId: "P15-C2",
         signalId: "SIG-C2",
         symbol: "INFY",

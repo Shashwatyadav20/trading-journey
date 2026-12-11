@@ -21,7 +21,7 @@ export async function handleAutoBreakoutGet(
   authDeps?: VerifyNextApiDeps
 ) {
   try {
-    await verifyNextApiAuth(req, authDeps);
+    const authUser = await verifyNextApiAuth(req, authDeps);
     await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
     const url = new URL(req.url);
     const syncLive = url.searchParams.get("live") !== "0";
@@ -30,7 +30,9 @@ export async function handleAutoBreakoutGet(
         minIntervalMs: 3000,
       });
     }
-    const snapshot = automatedBreakoutPaperTradingEngine.getSnapshot();
+    const snapshot = automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+      authUser.userId
+    );
     aiStockPatternAndPaperTradeEngine.updateAutomationControls({
       autoPaperTradeEnabled: snapshot.autoPaperTradingEnabled,
       entriesPaused: snapshot.entriesPaused,
@@ -75,7 +77,7 @@ export async function handleAutoBreakoutPost(
   authDeps?: VerifyNextApiDeps
 ) {
   try {
-    await verifyNextApiAuth(req, authDeps);
+    const authUser = await verifyNextApiAuth(req, authDeps);
     await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
     const rawBody: unknown = await req.json();
     if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
@@ -137,11 +139,12 @@ export async function handleAutoBreakoutPost(
         const sym = body.candidate.symbol?.trim().toUpperCase();
         const trustedSector = sym
           ? aiStockPatternAndPaperTradeEngine
-              .getPersistedRowsBySymbol()
-              .get(sym)?.sector
+            .getPersistedRowsBySymbol()
+            .get(sym)?.sector
           : null;
         const sanitizedCandidate: Phase15BreakoutSignalCandidate = {
           ...body.candidate,
+          ownerUserId: authUser.userId,
           sector: trustedSector ?? body.candidate.sector,
         };
         const result =
@@ -152,7 +155,9 @@ export async function handleAutoBreakoutPost(
         return NextResponse.json({
           ok: true,
           ...result,
-          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+            authUser.userId
+          ),
         });
       }
 
@@ -180,7 +185,17 @@ export async function handleAutoBreakoutPost(
       }
 
       case "START_AUTO_PAPER_TRADING": {
-        automatedBreakoutPaperTradingEngine.startAutoPaperTrading();
+        const persistRes =
+          await automatedBreakoutPaperTradingEngine.startAutoPaperTradingAsync();
+        if (!persistRes.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: persistRes.error ?? "Failed to persist START_AUTO_PAPER_TRADING",
+            },
+            { status: 500 }
+          );
+        }
         aiStockPatternAndPaperTradeEngine.updateAutomationControls({
           autoPaperTradeEnabled: true,
           patternDetectionEnabled: true,
@@ -195,7 +210,17 @@ export async function handleAutoBreakoutPost(
       }
 
       case "STOP_AUTO_PAPER_TRADING": {
-        automatedBreakoutPaperTradingEngine.stopAutoPaperTrading();
+        const persistRes =
+          await automatedBreakoutPaperTradingEngine.stopAutoPaperTradingAsync();
+        if (!persistRes.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: persistRes.error ?? "Failed to persist STOP_AUTO_PAPER_TRADING",
+            },
+            { status: 500 }
+          );
+        }
         aiStockPatternAndPaperTradeEngine.updateAutomationControls({
           autoPaperTradeEnabled: false,
         });
@@ -207,7 +232,19 @@ export async function handleAutoBreakoutPost(
       }
 
       case "PAUSE_NEW_ENTRIES": {
-        automatedBreakoutPaperTradingEngine.pauseNewEntries(body.reason);
+        const persistRes =
+          await automatedBreakoutPaperTradingEngine.pauseNewEntriesAsync(
+            body.reason
+          );
+        if (!persistRes.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: persistRes.error ?? "Failed to persist PAUSE_NEW_ENTRIES",
+            },
+            { status: 500 }
+          );
+        }
         return NextResponse.json({
           ok: true,
           snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
@@ -215,7 +252,17 @@ export async function handleAutoBreakoutPost(
       }
 
       case "RESUME_SCANNING": {
-        automatedBreakoutPaperTradingEngine.resumeScanning();
+        const persistRes =
+          await automatedBreakoutPaperTradingEngine.resumeScanningAsync();
+        if (!persistRes.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: persistRes.error ?? "Failed to persist RESUME_SCANNING",
+            },
+            { status: 500 }
+          );
+        }
         return NextResponse.json({
           ok: true,
           snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
@@ -229,6 +276,17 @@ export async function handleAutoBreakoutPost(
             { status: 400 }
           );
         }
+        if (
+          !automatedBreakoutPaperTradingEngine.isTradeOwnedByUser(
+            body.tradeId,
+            authUser.userId
+          )
+        ) {
+          return NextResponse.json(
+            { ok: false, error: "Forbidden: position does not belong to current user" },
+            { status: 403 }
+          );
+        }
         const journal =
           await automatedBreakoutPaperTradingEngine.closePaperPositionManuallyAsync({
             tradeId: body.tradeId,
@@ -239,7 +297,9 @@ export async function handleAutoBreakoutPost(
         return NextResponse.json({
           ok: true,
           journal,
-          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+            authUser.userId
+          ),
           scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
         });
       }

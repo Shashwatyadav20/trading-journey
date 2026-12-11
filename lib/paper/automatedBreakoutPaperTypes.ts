@@ -86,6 +86,7 @@ export type Phase15StopLossSource =
 
 export interface Phase15BreakoutSignalCandidate {
   signalId: string;
+  ownerUserId?: string | null;
   symbol: string;
   companyName?: string;
   exchange?: "NSE" | "BSE";
@@ -202,12 +203,14 @@ export interface Phase15EnrichedOpenPosition {
   consolidationHigh?: number | null;
   breakoutTimestampIso?: string | null;
   entryPriceSource?: string | null;
+  ownerUserId?: string | null;
 }
 
 export interface Phase15ClosedTradeJournalRecord {
   journalId: string;
   tradeId: string;
   signalId: string;
+  ownerUserId?: string | null;
   symbol: string;
   companyName: string;
   sector: string;

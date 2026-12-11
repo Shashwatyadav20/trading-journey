@@ -60,11 +60,14 @@ function makeBaseDeps() {
   return { dailyRisk, safetyLock, paperOps, risk };
 }
 
+const TEST_USER_ID_26217 = "00000000-0000-4000-8000-000000000217";
+
 function makeCandidate(
   overrides?: Partial<Phase15BreakoutSignalCandidate>
 ): Phase15BreakoutSignalCandidate {
   return {
     signalId: "SIG-26217-1",
+    ownerUserId: TEST_USER_ID_26217,
     symbol: "BEL",
     companyName: "Bharat Electronics Ltd",
     sector: "Industrials",
@@ -345,6 +348,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const { client } = makeTransactionalMockSupabase();
     const adapter = new SupabasePhase15StorageAdapter({ client });
     const res = await adapter.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-3",
       signalId: "S-3",
       symbol: "BEL",
@@ -372,6 +376,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
       [2, "TCS", "IT"],
     ] as const) {
       const ok = await adapter.createPaperTradeAtomic({
+        userId: TEST_USER_ID_26217,
         tradeId: `T4-${i}`,
         signalId: `S4-${i}`,
         symbol: sym,
@@ -390,6 +395,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
       expect(ok.ok).toBe(true);
     }
     const r3 = await adapter.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T4-3",
       signalId: "S4-3",
       symbol: "INFY",
@@ -413,6 +419,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const { client } = makeTransactionalMockSupabase({ dailyRealizedPnl: -5000 });
     const adapter = new SupabasePhase15StorageAdapter({ client });
     const res = await adapter.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-5",
       signalId: "S-5",
       symbol: "BEL",
@@ -443,6 +450,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
       // Wait: max positions = 3, so test portfolio cap via 2 positions of 100k + 100k + 100k?
       // Actually 100k max symbol exposure: 3 * 100k = 300k; let's check SQL enforces > 300000
       await adapter.createPaperTradeAtomic({
+        userId: TEST_USER_ID_26217,
         tradeId: `T6-${i}`,
         signalId: `S6-${i}`,
         symbol: sym,
@@ -474,6 +482,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const { client } = makeTransactionalMockSupabase();
     const adapter = new SupabasePhase15StorageAdapter({ client });
     const res = await adapter.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-8",
       signalId: "S-8",
       symbol: "BEL",
@@ -503,6 +512,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
         ["HDFCBANK", "Banking"],
       ].map(([sym, sec], idx) =>
         adapter.createPaperTradeAtomic({
+          userId: TEST_USER_ID_26217,
           tradeId: `T9-${idx}`,
           signalId: `S9-${idx}`,
           symbol: sym,
@@ -530,6 +540,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const results = await Promise.all(
       ["A", "B", "C", "D"].map((sym, idx) =>
         adapter.createPaperTradeAtomic({
+          userId: TEST_USER_ID_26217,
           tradeId: `T10-${idx}`,
           signalId: `S10-${idx}`,
           symbol: sym,
@@ -603,6 +614,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const { client } = makeTransactionalMockSupabase();
     const storage = new SupabasePhase15StorageAdapter({ client });
     await storage.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-13",
       signalId: "S-13",
       symbol: "BEL",
@@ -619,12 +631,14 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
       dataFreshness: "FRESH",
     });
     const c1 = await storage.closePaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-13",
       journalId: "J-13",
       exitPrice: 315,
       exitReason: "Manual close",
     });
     const c2 = await storage.closePaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-13",
       journalId: "J-13",
       exitPrice: 315,
@@ -688,6 +702,7 @@ describe("Phase 26.2.17 — Production Blocker Remediation (20 Tests)", () => {
     const { client } = makeTransactionalMockSupabase();
     const adapter1 = new SupabasePhase15StorageAdapter({ client });
     await adapter1.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26217,
       tradeId: "T-16",
       signalId: "SIG-16",
       symbol: "INFY",

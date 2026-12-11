@@ -70,6 +70,8 @@ import {
   type Phase21ConsolidationLifecycleState,
   type Phase21PaperPnlSummary,
   type BreakoutRetestLifecycleRecord,
+  type EntryRejectionCode,
+  type EntryRejectionDiagnostic,
   type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
 import {
@@ -94,6 +96,104 @@ import {
   fetchYahoo15mCandlesForSymbol,
   type PersistedUniverseStockRow,
 } from "./AIUniverseProductionService";
+
+export function classifyEntryRejectionCode(
+  reason: string | null | undefined,
+  context?: { requiresRetest?: boolean; retestState?: string | null }
+): EntryRejectionCode | null {
+  if (!reason) {
+    if (
+      context?.requiresRetest &&
+      context.retestState &&
+      context.retestState !== "RETEST_CONFIRMED"
+    ) {
+      return "RETEST_REQUIRED";
+    }
+    return null;
+  }
+  const upper = reason.toUpperCase();
+  if (upper.includes("AUTO_PAPER_TRADE_OFF")) return "AUTO_PAPER_TRADE_OFF";
+  if (upper.includes("NEW_ENTRIES_PAUSED") || upper.includes("ENTRIES_PAUSED")) {
+    return "NEW_ENTRIES_PAUSED";
+  }
+  if (upper.includes("KILL_SWITCH")) return "KILL_SWITCH_ACTIVE";
+  if (upper.includes("RETEST_REQUIRED") || upper.includes("RETEST_PENDING")) {
+    return "RETEST_REQUIRED";
+  }
+  if (
+    upper.includes("DATA_INVALID") ||
+    upper.includes("STALE") ||
+    upper.includes("UNTRUSTED")
+  ) {
+    return "DATA_INVALID_OR_STALE";
+  }
+  if (upper.includes("DUPLICATE_SIGNAL")) return "DUPLICATE_SIGNAL_REJECTED";
+  if (upper.includes("MISSING_STOP_LOSS") || upper.includes("STOP_LOSS")) {
+    return "MISSING_STOP_LOSS";
+  }
+  if (
+    upper.includes("PERSISTENCE_UNAVAILABLE") ||
+    upper.includes("ATOMIC_STORAGE_UNAVAILABLE") ||
+    upper.includes("ATOMIC_PERSISTENCE_FAILED") ||
+    upper.includes("ATOMIC_RPC_ERROR") ||
+    upper.includes("SUPABASE_UNAVAILABLE") ||
+    upper.includes("LIFECYCLE_PERSISTENCE")
+  ) {
+    return "PERSISTENCE_UNAVAILABLE";
+  }
+  if (upper.includes("VOLUME") || upper.includes("LOW_VOLUME")) {
+    return "VOLUME_CONFIRMATION_FAILED";
+  }
+  if (
+    upper.includes("RISK_") ||
+    upper.includes("DAILY_LOSS") ||
+    upper.includes("MAX_") ||
+    upper.includes("CONSECUTIVE_LOSS")
+  ) {
+    return "RISK_LIMIT_REJECTED";
+  }
+  if (
+    context?.requiresRetest &&
+    context.retestState &&
+    context.retestState !== "RETEST_CONFIRMED"
+  ) {
+    return "RETEST_REQUIRED";
+  }
+  return "RISK_LIMIT_REJECTED";
+}
+
+export function buildEntryRejectionDiagnostic(params: {
+  paperTradeTriggered: boolean;
+  paperRejectionReason: string | null | undefined;
+  retestState?: string | null;
+  requiresRetest?: boolean;
+  nowIso: string;
+}): EntryRejectionDiagnostic | null {
+  if (params.paperTradeTriggered) return null;
+  const code = classifyEntryRejectionCode(params.paperRejectionReason, {
+    requiresRetest: params.requiresRetest,
+    retestState: params.retestState,
+  });
+  if (!code) return null;
+  const message =
+    params.paperRejectionReason ??
+    (code === "RETEST_REQUIRED"
+      ? "RETEST_REQUIRED: Breakout confirmed; waiting for completed-candle retest confirmation."
+      : code);
+  return {
+    code,
+    message,
+    stage:
+      code === "RETEST_REQUIRED"
+        ? "RETEST_LIFECYCLE"
+        : code === "AUTO_PAPER_TRADE_OFF" || code === "NEW_ENTRIES_PAUSED"
+        ? "AUTO_PAPER_GATE"
+        : code === "PERSISTENCE_UNAVAILABLE"
+        ? "DURABLE_PERSISTENCE"
+        : "ENTRY_VALIDATION",
+    timestampIso: params.nowIso,
+  };
+}
 
 function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
@@ -3904,6 +4004,7 @@ export class AIStockPatternAndPaperTradeEngine {
         pendingSignalId = signalId;
         pendingCandidate = {
           signalId,
+          ownerUserId: input.userId ?? null,
           symbol,
           companyName,
           exchange,
@@ -4527,9 +4628,21 @@ export class AIStockPatternAndPaperTradeEngine {
     const retestLifecycle = base.lifecycleEvalInput
       ? this.lifecycleManager.evaluate(base.lifecycleEvalInput)
       : null;
+    const entryRejectionDiagnostic = buildEntryRejectionDiagnostic({
+      paperTradeTriggered: base.paperTradeTriggered,
+      paperRejectionReason: base.paperRejectionReason,
+      retestState: retestLifecycle?.state ?? null,
+      requiresRetest:
+        base.recordWithoutLifecycle.breakoutConfirmation.setupType ===
+          "BULLISH_RETEST" ||
+        base.recordWithoutLifecycle.breakoutConfirmation.setupType ===
+          "BEARISH_RETEST",
+      nowIso: prep.referenceNowIso,
+    });
     const record: Phase20EvaluatedStockPatternRecord = {
       ...base.recordWithoutLifecycle,
       retestLifecycle,
+      entryRejectionDiagnostic,
     };
     this.evaluatedBySymbol.set(prep.symbol, record);
     if (!this.isPreloadingBulk) {
@@ -4604,9 +4717,12 @@ export class AIStockPatternAndPaperTradeEngine {
           "AUTO_PAPER_TRADE_OFF: Confirmed retest detected, but Auto Paper Trade toggle is OFF (default safety).";
       } else if (this.entriesPaused) {
         paperRejectionReason =
+          paperRejectionReason ??
           "NEW_ENTRIES_PAUSED: Operator paused new paper entries.";
       } else if (this.processedBreakoutSignals.has(retestSignalId)) {
-        paperRejectionReason = `DUPLICATE_SIGNAL_REJECTED: Retest signal ${retestSignalId} has already been processed.`;
+        paperRejectionReason =
+          paperRejectionReason ??
+          `DUPLICATE_SIGNAL_REJECTED: Retest signal ${retestSignalId} has already been processed.`;
       } else {
         const completed15m = (prep.input.candles15m ?? []).filter(
           (c) => c.isComplete && isValidOhlcvCandle(c)
@@ -4702,6 +4818,7 @@ export class AIStockPatternAndPaperTradeEngine {
 
           const retestCandidate: Phase15BreakoutSignalCandidate = {
             signalId: retestSignalId,
+            ownerUserId: prep.input.userId ?? null,
             symbol: prep.symbol,
             companyName: prep.companyName,
             exchange: prep.exchange,
@@ -4781,9 +4898,22 @@ export class AIStockPatternAndPaperTradeEngine {
       }
     }
 
+    const entryRejectionDiagnostic = buildEntryRejectionDiagnostic({
+      paperTradeTriggered,
+      paperRejectionReason,
+      retestState: retestLifecycle?.state ?? null,
+      requiresRetest:
+        recordWithoutLifecycle.breakoutConfirmation.setupType ===
+          "BULLISH_RETEST" ||
+        recordWithoutLifecycle.breakoutConfirmation.setupType ===
+          "BEARISH_RETEST",
+      nowIso: prep.referenceNowIso,
+    });
+
     const record: Phase20EvaluatedStockPatternRecord = {
       ...recordWithoutLifecycle,
       retestLifecycle,
+      entryRejectionDiagnostic,
     };
     this.evaluatedBySymbol.set(prep.symbol, record);
     if (!this.isPreloadingBulk) {

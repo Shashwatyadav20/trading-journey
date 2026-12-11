@@ -67,6 +67,9 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       import('../alerts/telegram/TelegramClient'),
     ]);
 
+    await automatedBreakoutPaperTradingEngine.syncPersistedControlStateAsync({
+      force: true,
+    });
     const snap = automatedBreakoutPaperTradingEngine.getSnapshot();
     const universeTelemetry = aiUniverseProductionService.getRefreshCursorState();
 

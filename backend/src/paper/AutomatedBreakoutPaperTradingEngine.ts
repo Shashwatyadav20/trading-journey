@@ -17,6 +17,8 @@ import {
   SupabasePhase15StorageAdapter,
   type UnifiedHydratedSnapshot,
 } from "./SupabasePaperStorageAdapters";
+import { classifyCanonicalQuoteStatus } from "../market/canonicalNsePrice";
+import { normalizeNseSymbol } from "../../../lib/market/canonicalPriceTypes";
 import {
   PHASE15_BROKER_EXECUTION,
   PHASE15_FAIL_CLOSED_ON_RISK_FAILURE,
@@ -209,6 +211,7 @@ export function mapToPhase22CanonicalDeskExitReason(
 }
 
 export interface Phase15TradeMetadataRecord {
+  ownerUserId?: string | null;
   sector: string;
   stopLossSource: Phase15StopLossSource;
   targetSource: Phase15TargetSource;
@@ -248,10 +251,15 @@ export interface Phase15StorageAdapter {
   loadState(): Phase15PersistedState | null;
   loadStateWithStatus?(): Phase15StorageLoadResult;
   saveState(state: Phase15PersistedState): void;
+  saveStateAsync?(
+    state: Phase15PersistedState
+  ): Promise<{ ok: boolean; error?: string; version?: number }>;
+  flushPendingWrites?(): Promise<void>;
   getLastWriteError?(): string | null;
   hydrateFromSupabase?(): Promise<Phase15StorageLoadResult>;
   getUnifiedHydratedState?(): UnifiedHydratedSnapshot | null;
   createPaperTradeAtomic?(params: {
+    userId?: string | null;
     tradeId: string;
     signalId: string;
     symbol: string;
@@ -271,6 +279,7 @@ export interface Phase15StorageAdapter {
     metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; reason?: string; tradeId?: string; version?: number }>;
   closePaperTradeAtomic?(params: {
+    userId?: string | null;
     tradeId: string;
     journalId: string;
     exitPrice: number;
@@ -283,6 +292,26 @@ export interface Phase15StorageAdapter {
     reason?: string;
     tradeId?: string;
     journalId?: string;
+    realizedPnlInr?: number;
+    outcome?: string;
+    version?: number;
+  }>;
+  isLegacyNullOwnerTrade?(tradeId: string): boolean;
+  closeLegacyNullOwnerPaperTradeAtomic?(params: {
+    tradeId: string;
+    journalId: string;
+    exitPrice: number;
+    exitReason: string;
+    operatorActor: string;
+    closedAtIso?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{
+    ok: boolean;
+    idempotent?: boolean;
+    reason?: string;
+    tradeId?: string;
+    journalId?: string;
+    legacyNullOwner?: boolean;
     realizedPnlInr?: number;
     outcome?: string;
     version?: number;
@@ -494,12 +523,18 @@ export class AutomatedBreakoutPaperTradingEngine {
       // Fail-closed: missing, corrupt, or unreadable state disables automatic execution
       // and never overwrites existing persisted state on disk.
       this.autoPaperTradingEnabled = false;
+      this.entriesPaused = true;
       this.scannerStatus = "STOPPED";
-      this.persistenceStatus =
+      const resolvedStatus =
         loadResult.status === "VALID_PERSISTED"
           ? "CORRUPT_STATE"
           : loadResult.status;
-      this.persistenceError = loadResult.error ?? null;
+      this.persistenceStatus = resolvedStatus;
+      this.persistenceError =
+        loadResult.error ??
+        (resolvedStatus === "MISSING_STATE"
+          ? "Authoritative paper_engine_state row is missing"
+          : "Persisted engine state is corrupt or unreadable");
       return {
         recoveredOpenPositionsCount: this.paperEngine.getOpenPositions().length,
         recoveredClosedJournalsCount: this.closedJournalsByTradeId.size,
@@ -510,6 +545,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     const hasValidToggle = typeof saved.autoPaperTradingEnabled === "boolean";
     if (!hasValidToggle) {
       this.autoPaperTradingEnabled = false;
+      this.entriesPaused = true;
       this.scannerStatus = "STOPPED";
       this.persistenceStatus = "INVALID_CONFIG";
       this.persistenceError =
@@ -570,6 +606,9 @@ export class AutomatedBreakoutPaperTradingEngine {
     };
   }
 
+  private lastHydratedAtMs = 0;
+  private controlPersistenceChain: Promise<unknown> = Promise.resolve();
+
   public async hydrateFromDurableStorageAsync(): Promise<void> {
     if (typeof this.storage.hydrateFromSupabase === "function") {
       await this.storage.hydrateFromSupabase();
@@ -578,7 +617,160 @@ export class AutomatedBreakoutPaperTradingEngine {
       if (unified) {
         this.paperEngine.reconcileUnifiedStateFromSupabase(unified);
       }
+      this.lastHydratedAtMs = Date.now();
     }
+  }
+
+  public async syncPersistedControlStateAsync(opts?: {
+    maxAgeMs?: number;
+    force?: boolean;
+  }): Promise<{ ok: boolean; staleDetected: boolean; error: string | null }> {
+    if (typeof this.storage.hydrateFromSupabase !== "function") {
+      return { ok: true, staleDetected: false, error: null };
+    }
+    const maxAgeMs = opts?.maxAgeMs ?? 5_000;
+    if (!opts?.force && Date.now() - this.lastHydratedAtMs < maxAgeMs) {
+      return { ok: true, staleDetected: false, error: null };
+    }
+
+    const prevAuto = this.autoPaperTradingEnabled;
+    const prevPaused = this.entriesPaused;
+    const prevScanner = this.scannerStatus;
+
+    try {
+      const loadRes = await this.storage.hydrateFromSupabase();
+      if (loadRes.status !== "VALID_PERSISTED") {
+        const errMsg =
+          loadRes.status === "MISSING_STATE"
+            ? "Authoritative paper_engine_state row is missing"
+            : loadRes.error ??
+              `Authoritative persisted state unreadable (${loadRes.status})`;
+        this.persistenceStatus =
+          loadRes.status === "MISSING_STATE"
+            ? "MISSING_STATE"
+            : loadRes.status === "CORRUPT_STATE"
+            ? "CORRUPT_STATE"
+            : "READ_FAILED";
+        this.persistenceError = errMsg;
+        // Fail closed: never allow automated entries when authoritative state is missing or unreadable.
+        this.autoPaperTradingEnabled = false;
+        this.entriesPaused = true;
+        this.scannerStatus = "STOPPED";
+        return { ok: false, staleDetected: false, error: errMsg };
+      }
+
+      this.recoverFromRestart();
+      if (this.persistenceStatus !== "VALID_PERSISTED") {
+        this.autoPaperTradingEnabled = false;
+        this.entriesPaused = true;
+        this.scannerStatus = "STOPPED";
+        const cfgErr =
+          this.persistenceError ??
+          `Persisted engine configuration invalid (${this.persistenceStatus})`;
+        this.persistenceError = cfgErr;
+        return { ok: false, staleDetected: false, error: cfgErr };
+      }
+      const unified = this.storage.getUnifiedHydratedState?.();
+      if (unified) {
+        this.paperEngine.reconcileUnifiedStateFromSupabase(unified);
+      }
+      this.lastHydratedAtMs = Date.now();
+
+      const staleDetected =
+        prevAuto !== this.autoPaperTradingEnabled ||
+        prevPaused !== this.entriesPaused ||
+        prevScanner !== this.scannerStatus;
+
+      return { ok: true, staleDetected, error: null };
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "Persisted state sync failed";
+      this.persistenceStatus = "READ_FAILED";
+      this.persistenceError = errMsg;
+      this.autoPaperTradingEnabled = false;
+      this.entriesPaused = true;
+      this.scannerStatus = "STOPPED";
+      return { ok: false, staleDetected: false, error: errMsg };
+    }
+  }
+
+  private buildPersistedStatePayload(): Phase15PersistedState {
+    const metaObj: Phase15PersistedState["tradeMetaByTradeId"] = {};
+    for (const [k, v] of this.tradeMetaByTradeId.entries()) {
+      metaObj[k] = v;
+    }
+    return {
+      autoPaperTradingEnabled: this.autoPaperTradingEnabled,
+      entriesPaused: this.entriesPaused,
+      scannerStatus: this.scannerStatus,
+      lastScanTimeIso: this.lastScanTimeIso,
+      nextScanTimeIso: this.nextScanTimeIso,
+      activeSignals: Array.from(this.activeSignalsById.values()),
+      tradeMetaByTradeId: metaObj,
+      closedTradeJournals: Array.from(this.closedJournalsByTradeId.values()),
+      lifecycleEvents: this.lifecycleEvents,
+      telegramDeliveries: Array.from(this.telegramDeliveriesByDedupKey.values()),
+    };
+  }
+
+  public async flushPersistenceAsync(): Promise<{
+    ok: boolean;
+    error: string | null;
+  }> {
+    try {
+      if (typeof this.storage.flushPendingWrites === "function") {
+        await this.storage.flushPendingWrites();
+      }
+      const err = this.storage.getLastWriteError?.() ?? null;
+      if (err) {
+        this.persistenceStatus = "WRITE_FAILED";
+        this.persistenceError = err;
+        return { ok: false, error: err };
+      }
+      if (this.persistenceStatus === "WRITE_FAILED") {
+        this.persistenceStatus = "VALID_PERSISTED";
+        this.persistenceError = null;
+      }
+      return { ok: true, error: null };
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Persistence flush failed";
+      this.persistenceStatus = "WRITE_FAILED";
+      this.persistenceError = msg;
+      return { ok: false, error: msg };
+    }
+  }
+
+  private async persistControlStateAsync(): Promise<{
+    ok: boolean;
+    error: string | null;
+  }> {
+    const payload = this.buildPersistedStatePayload();
+    if (typeof this.storage.saveStateAsync === "function") {
+      const res = await this.storage.saveStateAsync(payload);
+      if (!res.ok) {
+        const msg = res.error ?? "Supabase control persistence failed";
+        this.persistenceStatus = "WRITE_FAILED";
+        this.persistenceError = msg;
+        return { ok: false, error: msg };
+      }
+      this.persistenceStatus = "VALID_PERSISTED";
+      this.persistenceError = null;
+      this.lastHydratedAtMs = Date.now();
+      return { ok: true, error: null };
+    }
+    this.persistState();
+    const flushed = await this.flushPersistenceAsync();
+    if (flushed.ok) {
+      this.lastHydratedAtMs = Date.now();
+    }
+    return flushed;
+  }
+
+  private enqueueControlMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.controlPersistenceChain.then(fn, fn);
+    this.controlPersistenceChain = next.catch(() => undefined);
+    return next;
   }
 
   private persistState(): void {
@@ -1098,7 +1290,10 @@ export class AutomatedBreakoutPaperTradingEngine {
       };
     }
 
+    await this.syncPersistedControlStateAsync({ maxAgeMs: 1_000 });
+
     if (
+      this.persistenceStatus === "MISSING_STATE" ||
       this.persistenceStatus === "READ_FAILED" ||
       this.persistenceStatus === "WRITE_FAILED" ||
       this.persistenceStatus === "CORRUPT_STATE" ||
@@ -1208,6 +1403,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       null;
     try {
       rpcRes = await this.storage.createPaperTradeAtomic({
+        userId: candidate.ownerUserId ?? null,
         tradeId,
         signalId,
         symbol,
@@ -1358,7 +1554,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       const exitPrice = params.exitPrice ?? pos?.currentPrice ?? 0;
       const reason = params.reason ?? "Manual exit from Paper Trading Desk";
       const journalId = `JRN-${params.tradeId}`;
+      const closeMeta = this.tradeMetaByTradeId.get(params.tradeId);
       const rpcRes = await this.storage.closePaperTradeAtomic({
+        userId: closeMeta?.ownerUserId ?? null,
         tradeId: params.tradeId,
         journalId,
         exitPrice,
@@ -1692,6 +1890,7 @@ export class AutomatedBreakoutPaperTradingEngine {
 
       const pos = execResult.position;
       this.tradeMetaByTradeId.set(pos.tradeId, {
+        ownerUserId: candidate.ownerUserId ?? null,
         sector,
         stopLossSource: slCalc.source,
         targetSource: tpCalc.source,
@@ -1813,108 +2012,167 @@ export class AutomatedBreakoutPaperTradingEngine {
     strategyExitSignal?: boolean;
     strategyExitReason?: string;
     sessionExitRequired?: boolean;
+    exchange?: string;
+    provider?: string;
+    isRealtimeFeed?: boolean;
+    exchangeDataDelayedByMinutes?: number | null;
+    canonicalStatus?: "LIVE" | "DELAYED" | "STALE" | "UNAVAILABLE";
   }): Promise<{
     openPositions: Phase15EnrichedOpenPosition[];
     newlyClosedJournals: Phase15ClosedTradeJournalRecord[];
   }> {
-    if (typeof this.storage.closePaperTradeAtomic === "function") {
-      const symbol = params.symbol.trim().toUpperCase();
+    const symbol = params.symbol.trim().toUpperCase();
+    const referenceNowIso = params.referenceNowIso ?? new Date().toISOString();
+    const referenceNowMs = Date.parse(referenceNowIso);
+    const effectiveNowMs = Number.isFinite(referenceNowMs)
+      ? referenceNowMs
+      : Date.now();
+    const openForSymbol = this.paperEngine
+      .getOpenPositions()
+      .filter((p) => p.symbol === symbol);
+
+    let blockedLegacyPosition = false;
+    let hasNonLegacyPosition = false;
+
+    for (const pos of openForSymbol) {
+      const ownership = this.classifyPositionOwnership(pos.tradeId);
+      if (ownership === "LEGACY_NULL_OWNER") {
+        const freshness = this.validateLegacyMarketDataFreshness(
+          pos,
+          params,
+          effectiveNowMs
+        );
+        if (!freshness.valid) {
+          blockedLegacyPosition = true;
+          this.recordLegacyMonitorDiagnostic({
+            tradeId: pos.tradeId,
+            symbol: pos.symbol,
+            originatingSignalId: pos.originatingSignalId,
+            status: freshness.status,
+            reason: freshness.reason,
+            nowIso: new Date(effectiveNowMs).toISOString(),
+          });
+          continue;
+        }
+      } else {
+        hasNonLegacyPosition = true;
+      }
+
+      if (typeof this.storage.closePaperTradeAtomic !== "function") {
+        continue;
+      }
+
       const nowIso =
         params.referenceNowIso ??
         params.candle?.timestampIso ??
         params.timestampIso ??
-        new Date().toISOString();
-      const openForSymbol = this.paperEngine
-        .getOpenPositions()
-        .filter((p) => p.symbol === symbol);
+        new Date(effectiveNowMs).toISOString();
 
-      for (const pos of openForSymbol) {
-        let triggeredExitPrice: number | null = null;
-        let triggeredExitReason: string | null = null;
+      let triggeredExitPrice: number | null = null;
+      let triggeredExitReason: string | null = null;
 
-        if (params.candle) {
-          const { low, high, close } = params.candle;
-          if (pos.side === "LONG") {
-            if (low <= pos.stopLossPrice) {
-              triggeredExitPrice = pos.stopLossPrice;
-              triggeredExitReason = "STOP_LOSS_HIT";
-            } else if (
-              pos.targetPrice !== null &&
-              high >= pos.targetPrice
-            ) {
-              triggeredExitPrice = pos.targetPrice;
-              triggeredExitReason = "TARGET_HIT";
-            } else if (params.strategyExitSignal || params.sessionExitRequired) {
-              triggeredExitPrice = close;
-              triggeredExitReason = params.sessionExitRequired
-                ? "Market/session close exit rule triggered"
-                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
-            }
-          } else {
-            if (high >= pos.stopLossPrice) {
-              triggeredExitPrice = pos.stopLossPrice;
-              triggeredExitReason = "STOP_LOSS_HIT";
-            } else if (
-              pos.targetPrice !== null &&
-              low <= pos.targetPrice
-            ) {
-              triggeredExitPrice = pos.targetPrice;
-              triggeredExitReason = "TARGET_HIT";
-            } else if (params.strategyExitSignal || params.sessionExitRequired) {
-              triggeredExitPrice = close;
-              triggeredExitReason = params.sessionExitRequired
-                ? "Market/session close exit rule triggered"
-                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
-            }
+      if (params.candle) {
+        const { low, high, close } = params.candle;
+        if (pos.side === "LONG") {
+          if (low <= pos.stopLossPrice) {
+            triggeredExitPrice = pos.stopLossPrice;
+            triggeredExitReason = "STOP_LOSS_HIT";
+          } else if (
+            pos.targetPrice !== null &&
+            high >= pos.targetPrice
+          ) {
+            triggeredExitPrice = pos.targetPrice;
+            triggeredExitReason = "TARGET_HIT";
+          } else if (params.strategyExitSignal || params.sessionExitRequired) {
+            triggeredExitPrice = close;
+            triggeredExitReason = params.sessionExitRequired
+              ? "Market/session close exit rule triggered"
+              : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
           }
-        } else if (
-          typeof params.price === "number" &&
-          Number.isFinite(params.price) &&
-          params.price > 0
-        ) {
-          const px = params.price;
-          if (pos.side === "LONG") {
-            if (px <= pos.stopLossPrice) {
-              triggeredExitPrice = px;
-              triggeredExitReason = "STOP_LOSS_HIT";
-            } else if (pos.targetPrice !== null && px >= pos.targetPrice) {
-              triggeredExitPrice = px;
-              triggeredExitReason = "TARGET_HIT";
-            } else if (params.strategyExitSignal || params.sessionExitRequired) {
-              triggeredExitPrice = px;
-              triggeredExitReason = params.sessionExitRequired
-                ? "Market/session close exit rule triggered"
-                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
-            }
-          } else {
-            if (px >= pos.stopLossPrice) {
-              triggeredExitPrice = px;
-              triggeredExitReason = "STOP_LOSS_HIT";
-            } else if (pos.targetPrice !== null && px <= pos.targetPrice) {
-              triggeredExitPrice = px;
-              triggeredExitReason = "TARGET_HIT";
-            } else if (params.strategyExitSignal || params.sessionExitRequired) {
-              triggeredExitPrice = px;
-              triggeredExitReason = params.sessionExitRequired
-                ? "Market/session close exit rule triggered"
-                : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
-            }
+        } else {
+          if (high >= pos.stopLossPrice) {
+            triggeredExitPrice = pos.stopLossPrice;
+            triggeredExitReason = "STOP_LOSS_HIT";
+          } else if (
+            pos.targetPrice !== null &&
+            low <= pos.targetPrice
+          ) {
+            triggeredExitPrice = pos.targetPrice;
+            triggeredExitReason = "TARGET_HIT";
+          } else if (params.strategyExitSignal || params.sessionExitRequired) {
+            triggeredExitPrice = close;
+            triggeredExitReason = params.sessionExitRequired
+              ? "Market/session close exit rule triggered"
+              : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
           }
         }
-
-        if (triggeredExitPrice !== null && triggeredExitReason !== null) {
-          const rpcRes = await this.storage.closePaperTradeAtomic({
-            tradeId: pos.tradeId,
-            journalId: `JRN-${pos.tradeId}`,
-            exitPrice: triggeredExitPrice,
-            exitReason: triggeredExitReason,
-            closedAtIso: nowIso,
-          });
-          if (!rpcRes.ok) {
-            throw new Error(rpcRes.reason ?? "ATOMIC_SL_TP_CLOSURE_REJECTED");
+      } else if (
+        typeof params.price === "number" &&
+        Number.isFinite(params.price) &&
+        params.price > 0
+      ) {
+        const px = params.price;
+        if (pos.side === "LONG") {
+          if (px <= pos.stopLossPrice) {
+            triggeredExitPrice = px;
+            triggeredExitReason = "STOP_LOSS_HIT";
+          } else if (pos.targetPrice !== null && px >= pos.targetPrice) {
+            triggeredExitPrice = px;
+            triggeredExitReason = "TARGET_HIT";
+          } else if (params.strategyExitSignal || params.sessionExitRequired) {
+            triggeredExitPrice = px;
+            triggeredExitReason = params.sessionExitRequired
+              ? "Market/session close exit rule triggered"
+              : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
+          }
+        } else {
+          if (px >= pos.stopLossPrice) {
+            triggeredExitPrice = px;
+            triggeredExitReason = "STOP_LOSS_HIT";
+          } else if (pos.targetPrice !== null && px <= pos.targetPrice) {
+            triggeredExitPrice = px;
+            triggeredExitReason = "TARGET_HIT";
+          } else if (params.strategyExitSignal || params.sessionExitRequired) {
+            triggeredExitPrice = px;
+            triggeredExitReason = params.sessionExitRequired
+              ? "Market/session close exit rule triggered"
+              : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
           }
         }
       }
+
+      if (triggeredExitPrice !== null && triggeredExitReason !== null) {
+        const monitorMeta = this.tradeMetaByTradeId.get(pos.tradeId);
+        const rpcRes =
+          ownership === "LEGACY_NULL_OWNER" &&
+          typeof this.storage.closeLegacyNullOwnerPaperTradeAtomic === "function"
+            ? await this.storage.closeLegacyNullOwnerPaperTradeAtomic({
+                tradeId: pos.tradeId,
+                journalId: `JRN-${pos.tradeId}`,
+                exitPrice: triggeredExitPrice,
+                exitReason: triggeredExitReason,
+                operatorActor: "SERVER_SL_TP_MONITOR",
+                closedAtIso: nowIso,
+              })
+            : await this.storage.closePaperTradeAtomic({
+                userId: monitorMeta?.ownerUserId ?? null,
+                tradeId: pos.tradeId,
+                journalId: `JRN-${pos.tradeId}`,
+                exitPrice: triggeredExitPrice,
+                exitReason: triggeredExitReason,
+                closedAtIso: nowIso,
+              });
+        if (!rpcRes.ok) {
+          throw new Error(rpcRes.reason ?? "ATOMIC_SL_TP_CLOSURE_REJECTED");
+        }
+      }
+    }
+
+    if (blockedLegacyPosition && !hasNonLegacyPosition) {
+      return {
+        openPositions: this.getEnrichedOpenPositions(),
+        newlyClosedJournals: [],
+      };
     }
 
     return this.monitorPositionMarketUpdate(params);
@@ -2092,6 +2350,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       consolidationHigh: meta.consolidationHigh ?? null,
       breakoutTimestampIso: meta.breakoutTimestampIso ?? null,
       entryPriceSource: meta.entryPriceSource ?? null,
+      ownerUserId: meta.ownerUserId ?? null,
     };
 
     this.closedJournalsByTradeId.set(pos.tradeId, journal);
@@ -2154,7 +2413,28 @@ export class AutomatedBreakoutPaperTradingEngine {
       actor: "AUTO_PAPER_CONTROLLER",
       nowIso,
     });
+    this.lastHydratedAtMs = Date.now();
     this.persistState();
+  }
+
+  public startAutoPaperTradingAsync(
+    nowIso = new Date().toISOString()
+  ): Promise<{ ok: boolean; error: string | null }> {
+    return this.enqueueControlMutation(async () => {
+      this.autoPaperTradingEnabled = true;
+      this.persistenceStatus = "VALID_PERSISTED";
+      this.persistenceError = null;
+      this.entriesPaused = false;
+      this.scannerStatus = "ACTIVE";
+      this.paperEngine.setEngineRunning(true, "Auto Paper Trading Started", nowIso);
+      this.riskEngine.setManualEntryStop({
+        stopped: false,
+        reason: "Operator started Auto Paper Trading",
+        actor: "AUTO_PAPER_CONTROLLER",
+        nowIso,
+      });
+      return this.persistControlStateAsync();
+    });
   }
 
   public stopAutoPaperTrading(nowIso = new Date().toISOString()): void {
@@ -2163,7 +2443,20 @@ export class AutomatedBreakoutPaperTradingEngine {
     this.persistenceStatus = "VALID_PERSISTED";
     this.persistenceError = null;
     this.scannerStatus = "STOPPED";
+    this.lastHydratedAtMs = Date.now();
     this.persistState();
+  }
+
+  public stopAutoPaperTradingAsync(
+    nowIso = new Date().toISOString()
+  ): Promise<{ ok: boolean; error: string | null }> {
+    return this.enqueueControlMutation(async () => {
+      this.autoPaperTradingEnabled = false;
+      this.persistenceStatus = "VALID_PERSISTED";
+      this.persistenceError = null;
+      this.scannerStatus = "STOPPED";
+      return this.persistControlStateAsync();
+    });
   }
 
   public pauseNewEntries(reason?: string, nowIso = new Date().toISOString()): void {
@@ -2175,7 +2468,25 @@ export class AutomatedBreakoutPaperTradingEngine {
       actor: "AUTO_PAPER_CONTROLLER",
       nowIso,
     });
+    this.lastHydratedAtMs = Date.now();
     this.persistState();
+  }
+
+  public pauseNewEntriesAsync(
+    reason?: string,
+    nowIso = new Date().toISOString()
+  ): Promise<{ ok: boolean; error: string | null }> {
+    return this.enqueueControlMutation(async () => {
+      this.entriesPaused = true;
+      this.scannerStatus = "PAUSED";
+      this.riskEngine.setManualEntryStop({
+        stopped: true,
+        reason: reason ?? "Operator paused new paper entries",
+        actor: "AUTO_PAPER_CONTROLLER",
+        nowIso,
+      });
+      return this.persistControlStateAsync();
+    });
   }
 
   public resumeScanning(nowIso = new Date().toISOString()): void {
@@ -2187,7 +2498,24 @@ export class AutomatedBreakoutPaperTradingEngine {
       actor: "AUTO_PAPER_CONTROLLER",
       nowIso,
     });
+    this.lastHydratedAtMs = Date.now();
     this.persistState();
+  }
+
+  public resumeScanningAsync(
+    nowIso = new Date().toISOString()
+  ): Promise<{ ok: boolean; error: string | null }> {
+    return this.enqueueControlMutation(async () => {
+      this.entriesPaused = false;
+      this.scannerStatus = "ACTIVE";
+      this.riskEngine.setManualEntryStop({
+        stopped: false,
+        reason: "Operator resumed breakout scanning and paper entries",
+        actor: "AUTO_PAPER_CONTROLLER",
+        nowIso,
+      });
+      return this.persistControlStateAsync();
+    });
   }
 
   public closePaperPositionManually(params: {
@@ -2837,6 +3165,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       consolidationHigh: meta.consolidationHigh ?? null,
       breakoutTimestampIso: meta.breakoutTimestampIso ?? null,
       entryPriceSource: meta.entryPriceSource ?? null,
+      ownerUserId: meta.ownerUserId ?? null,
     };
   }
 
@@ -3221,11 +3550,16 @@ export class AutomatedBreakoutPaperTradingEngine {
         this.persistenceStatus === "EXPLICIT_OVERRIDE",
       entriesPaused:
         this.entriesPaused || riskSnap.killSwitch.entriesStoppedManually,
-      scannerStatus: riskSnap.killSwitch.isActive
-        ? "STOPPED"
-        : this.entriesPaused
-        ? "PAUSED"
-        : this.scannerStatus,
+      scannerStatus:
+        riskSnap.killSwitch.isActive ||
+        this.persistenceStatus === "MISSING_STATE" ||
+        this.persistenceStatus === "CORRUPT_STATE" ||
+        this.persistenceStatus === "READ_FAILED" ||
+        this.persistenceStatus === "INVALID_CONFIG"
+          ? "STOPPED"
+          : this.entriesPaused
+          ? "PAUSED"
+          : this.scannerStatus,
       lastScanTimeIso: this.lastScanTimeIso,
       nextScanTimeIso: this.nextScanTimeIso,
       killSwitchState: riskSnap.killSwitch.state,
@@ -3247,6 +3581,291 @@ export class AutomatedBreakoutPaperTradingEngine {
         failClosedOnRiskFailure: true,
       },
     };
+  }
+
+  public isTradeOwnedByUser(tradeId: string, userId: string): boolean {
+    const meta = this.tradeMetaByTradeId.get(tradeId);
+    if (meta?.ownerUserId) {
+      return meta.ownerUserId === userId;
+    }
+    const closed = this.closedJournalsByTradeId.get(tradeId);
+    if (closed?.ownerUserId) {
+      return closed.ownerUserId === userId;
+    }
+    return false;
+  }
+
+  public getSnapshotForUser(
+    userId: string,
+    nowIso = new Date().toISOString()
+  ): Phase15AutomatedPaperSnapshot {
+    const full = this.getSnapshot(nowIso);
+    const scopedOpen = full.openPaperPositions.filter(
+      (p) => p.ownerUserId === userId
+    );
+    const scopedHistory = full.tradeHistory.filter(
+      (j) => j.ownerUserId === userId
+    );
+    return {
+      ...full,
+      openPaperPositions: scopedOpen,
+      tradeHistory: scopedHistory,
+    };
+  }
+
+  public classifyPositionOwnership(
+    tradeId: string
+  ): "USER_OWNED" | "LEGACY_NULL_OWNER" | "UNVERIFIED_MISSING_OWNER" {
+    const meta = this.tradeMetaByTradeId.get(tradeId);
+    if (
+      typeof meta?.ownerUserId === "string" &&
+      meta.ownerUserId.trim().length > 0
+    ) {
+      return "USER_OWNED";
+    }
+    if (
+      typeof this.storage.isLegacyNullOwnerTrade === "function" &&
+      this.storage.isLegacyNullOwnerTrade(tradeId)
+    ) {
+      return "LEGACY_NULL_OWNER";
+    }
+    return "UNVERIFIED_MISSING_OWNER";
+  }
+
+  public async closeLegacyNullOwnerPaperPositionAsync(params: {
+    tradeId: string;
+    operatorActor: string;
+    exitPrice?: number;
+    reason?: string;
+    nowIso?: string;
+  }): Promise<Phase15ClosedTradeJournalRecord> {
+    const cleanActor =
+      typeof params.operatorActor === "string"
+        ? params.operatorActor.trim()
+        : "";
+    if (!cleanActor) {
+      throw new Error("OPERATOR_ACTOR_REQUIRED");
+    }
+
+    const ownership = this.classifyPositionOwnership(params.tradeId);
+    if (ownership === "USER_OWNED") {
+      throw new Error("USER_OWNED_POSITION_REQUIRES_USER_RPC");
+    }
+    if (ownership !== "LEGACY_NULL_OWNER") {
+      throw new Error("NOT_VERIFIED_LEGACY_NULL_OWNER_POSITION");
+    }
+    if (typeof this.storage.closeLegacyNullOwnerPaperTradeAtomic !== "function") {
+      throw new Error("LEGACY_ATOMIC_CLOSURE_UNAVAILABLE");
+    }
+
+    const pos = this.paperEngine
+      .getOpenPositions()
+      .find((p) => p.tradeId === params.tradeId);
+    if (!pos) {
+      throw new Error("POSITION_NOT_FOUND");
+    }
+
+    const exitPrice =
+      params.exitPrice ?? pos.currentPrice ?? pos.lastReliablePrice;
+    if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
+      throw new Error("INVALID_EXIT_PRICE");
+    }
+    const reason =
+      params.reason ?? "Explicit server/operator legacy NULL-owner closure";
+    const nowIso = params.nowIso ?? new Date().toISOString();
+
+    const rpcRes = await this.storage.closeLegacyNullOwnerPaperTradeAtomic({
+      tradeId: params.tradeId,
+      journalId: `JRN-${params.tradeId}`,
+      exitPrice,
+      exitReason: reason,
+      operatorActor: cleanActor,
+      closedAtIso: nowIso,
+    });
+    if (!rpcRes.ok) {
+      throw new Error(rpcRes.reason ?? "LEGACY_ATOMIC_CLOSURE_REJECTED");
+    }
+
+    return this.closePaperPositionManually({
+      tradeId: params.tradeId,
+      exitPrice,
+      reason,
+      nowIso,
+    });
+  }
+
+  private legacyMonitorDiagnostics: Array<{
+    tradeId: string;
+    symbol: string;
+    status: "STALE" | "UNAVAILABLE";
+    reason: string;
+    timestampIso: string;
+  }> = [];
+
+  public getLegacyMonitorDiagnostics() {
+    return [...this.legacyMonitorDiagnostics];
+  }
+
+  private recordLegacyMonitorDiagnostic(params: {
+    tradeId: string;
+    symbol: string;
+    originatingSignalId: string;
+    status: "STALE" | "UNAVAILABLE";
+    reason: string;
+    nowIso: string;
+  }): void {
+    this.legacyMonitorDiagnostics.push({
+      tradeId: params.tradeId,
+      symbol: params.symbol,
+      status: params.status,
+      reason: params.reason,
+      timestampIso: params.nowIso,
+    });
+    if (this.legacyMonitorDiagnostics.length > 200) {
+      this.legacyMonitorDiagnostics.shift();
+    }
+    this.recordLifecycleEvent({
+      signalId: params.originatingSignalId,
+      tradeId: params.tradeId,
+      symbol: params.symbol,
+      stage: "POSITION_MONITORED",
+      detail: `Legacy monitor rejected quote (${params.status}): ${params.reason}`,
+    });
+  }
+
+  public validateLegacyMarketDataFreshness(
+    pos: { symbol: string; exchange: string },
+    params: {
+      symbol: string;
+      exchange?: string;
+      price?: number | null;
+      candle?: {
+        timestampIso: string;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+      } | null;
+      timestampIso?: string;
+      provider?: string;
+      isRealtimeFeed?: boolean;
+      exchangeDataDelayedByMinutes?: number | null;
+      canonicalStatus?: "LIVE" | "DELAYED" | "STALE" | "UNAVAILABLE";
+    },
+    nowMs = Date.now()
+  ):
+    | { valid: true; status: "LIVE" | "DELAYED" }
+    | { valid: false; status: "STALE" | "UNAVAILABLE"; reason: string } {
+    const reqSymbol = normalizeNseSymbol(params.symbol);
+    const posSymbol = normalizeNseSymbol(pos.symbol);
+    if (!reqSymbol || reqSymbol !== posSymbol) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: `SYMBOL_MISMATCH:expected=${posSymbol},got=${reqSymbol}`,
+      };
+    }
+
+    const expectedExchange = (pos.exchange || "NSE").trim().toUpperCase();
+    const rawExchange = (params.exchange ?? expectedExchange).trim().toUpperCase();
+    const normalizedExchange = rawExchange === "NSI" ? "NSE" : rawExchange;
+    if (normalizedExchange !== expectedExchange) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: `EXCHANGE_MISMATCH:expected=${expectedExchange},got=${rawExchange}`,
+      };
+    }
+
+    const candidatePrice = params.candle ? params.candle.close : params.price;
+    if (
+      typeof candidatePrice !== "number" ||
+      !Number.isFinite(candidatePrice) ||
+      candidatePrice <= 0
+    ) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: "INVALID_OR_UNAVAILABLE_PRICE",
+      };
+    }
+
+    if (params.candle) {
+      const { open, high, low, close } = params.candle;
+      if (
+        !Number.isFinite(open) ||
+        !Number.isFinite(high) ||
+        !Number.isFinite(low) ||
+        !Number.isFinite(close) ||
+        open <= 0 ||
+        high <= 0 ||
+        low <= 0 ||
+        close <= 0
+      ) {
+        return {
+          valid: false,
+          status: "UNAVAILABLE",
+          reason: "INVALID_CANDLE_PRICES",
+        };
+      }
+    }
+
+    const quoteTimestampIso =
+      params.candle?.timestampIso ?? params.timestampIso ?? null;
+    if (typeof quoteTimestampIso !== "string" || !quoteTimestampIso.trim()) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: "MISSING_QUOTE_TIMESTAMP",
+      };
+    }
+
+    const quoteMs = Date.parse(quoteTimestampIso);
+    if (!Number.isFinite(quoteMs)) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: "INVALID_QUOTE_TIMESTAMP",
+      };
+    }
+
+    if (quoteMs > nowMs) {
+      return {
+        valid: false,
+        status: "UNAVAILABLE",
+        reason: "FUTURE_DATED_QUOTE_TIMESTAMP",
+      };
+    }
+
+    if (
+      params.canonicalStatus === "STALE" ||
+      params.canonicalStatus === "UNAVAILABLE"
+    ) {
+      return {
+        valid: false,
+        status: params.canonicalStatus,
+        reason: `CANONICAL_STATUS_${params.canonicalStatus}`,
+      };
+    }
+
+    const classified = classifyCanonicalQuoteStatus({
+      ltp: candidatePrice,
+      quoteTimestampIso,
+      provider: params.provider,
+      isRealtimeFeed: params.isRealtimeFeed,
+      exchangeDataDelayedByMinutes: params.exchangeDataDelayedByMinutes,
+      nowMs,
+    });
+
+    if (classified.status === "STALE" || classified.status === "UNAVAILABLE") {
+      return {
+        valid: false,
+        status: classified.status,
+        reason: `CANONICAL_QUOTE_${classified.status}`,
+      };
+    }
+
+    return { valid: true, status: classified.status };
   }
 }
 

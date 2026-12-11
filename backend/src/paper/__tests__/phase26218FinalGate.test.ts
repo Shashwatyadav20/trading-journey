@@ -53,11 +53,14 @@ function makeDeps() {
   return { dailyRisk, safetyLock, paperOps, risk };
 }
 
+const TEST_USER_ID_26218 = "00000000-0000-4000-8000-000000000218";
+
 function makeCandidate(
   overrides?: Partial<Phase15BreakoutSignalCandidate>
 ): Phase15BreakoutSignalCandidate {
   return {
     signalId: "SIG-26218-1",
+    ownerUserId: TEST_USER_ID_26218,
     symbol: "BEL",
     companyName: "Bharat Electronics Ltd",
     sector: "Industrials",
@@ -446,6 +449,7 @@ describe("Phase 26.2.18 — Final Pre-Production Gate Tests (6 Scenarios)", () =
 
     const adapter = new SupabasePhase15StorageAdapter({ client: guardedClient });
     const badEntry = await adapter.createPaperTradeAtomic({
+      userId: TEST_USER_ID_26218,
       tradeId: "",
       signalId: "",
       symbol: "BEL",
@@ -462,6 +466,7 @@ describe("Phase 26.2.18 — Final Pre-Production Gate Tests (6 Scenarios)", () =
       dataFreshness: null as unknown as string,
     });
     const badClose = await adapter.closePaperTradeAtomic({
+      userId: TEST_USER_ID_26218,
       tradeId: "",
       journalId: "",
       exitPrice: 0,
@@ -503,12 +508,14 @@ describe("Phase 26.2.18 — Final Pre-Production Gate Tests (6 Scenarios)", () =
 
     const adapter = new SupabasePhase15StorageAdapter({ client: mockClient });
     const badStatus = await adapter.closePaperTradeAtomic({
+      userId: TEST_USER_ID_26218,
       tradeId: "T-PENDING",
       journalId: "J-1",
       exitPrice: 105,
       exitReason: "Manual close",
     });
     const badSide = await adapter.closePaperTradeAtomic({
+      userId: TEST_USER_ID_26218,
       tradeId: "T-BAD-SIDE",
       journalId: "J-2",
       exitPrice: 105,

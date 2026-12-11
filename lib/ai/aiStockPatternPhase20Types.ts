@@ -23,6 +23,29 @@ import type {
   KillSwitchLifecycleState,
 } from "../risk/centralizedRiskTypes";
 import type { CanonicalPriceStatus } from "../market/canonicalPriceTypes";
+import type {
+  Phase15ClosedTradeJournalRecord,
+  Phase15EnrichedOpenPosition,
+} from "../paper/automatedBreakoutPaperTypes";
+
+export type EntryRejectionCode =
+  | "AUTO_PAPER_TRADE_OFF"
+  | "NEW_ENTRIES_PAUSED"
+  | "RETEST_REQUIRED"
+  | "DATA_INVALID_OR_STALE"
+  | "DUPLICATE_SIGNAL_REJECTED"
+  | "MISSING_STOP_LOSS"
+  | "RISK_LIMIT_REJECTED"
+  | "KILL_SWITCH_ACTIVE"
+  | "PERSISTENCE_UNAVAILABLE"
+  | "VOLUME_CONFIRMATION_FAILED";
+
+export interface EntryRejectionDiagnostic {
+  code: EntryRejectionCode;
+  message: string;
+  stage: string;
+  timestampIso: string;
+}
 
 export const PHASE20_LIVE_TRADING = false as const;
 export const PHASE20_BROKER_EXECUTION = false as const;
@@ -367,6 +390,7 @@ export interface Phase20EvaluatedStockPatternRecord {
   unrealizedPnlPct: number | null;
   realizedPnlInr: number | null;
   realizedPnlPct: number | null;
+  entryRejectionDiagnostic?: EntryRejectionDiagnostic | null;
 }
 
 export interface Phase20TopOverviewCounts {
@@ -504,6 +528,10 @@ export interface Phase20PatternScannerSnapshot {
   breakoutCategoryRecords?: BreakoutRetestLifecycleRecord[];
   retestCategoryRecords?: BreakoutRetestLifecycleRecord[];
   retestHistoryRecords?: BreakoutRetestLifecycleRecord[];
+  automatedPaperPositions?: {
+    openPositions: Phase15EnrichedOpenPosition[];
+    closedPositions: Phase15ClosedTradeJournalRecord[];
+  };
   breakoutWatchlist: Phase20BreakoutWatchlistRow[];
   autoTradeVisibilityRows: Phase20AutoTradeVisibilityRow[];
   decisionAuditLog: Array<{

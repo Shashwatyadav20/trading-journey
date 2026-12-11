@@ -78,6 +78,9 @@ export async function handlePatternScannerGet(
       userId: authUser.userId,
       view: viewMode,
     });
+    const userAutoPaper = automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+      authUser.userId
+    );
     return NextResponse.json({
       ok: true,
       view: viewMode,
@@ -87,7 +90,13 @@ export async function handlePatternScannerGet(
       paperTradingOnly: true,
       failClosedOnRiskFailure: true,
       fiveMinuteObservation: fiveMinuteObservationScheduler.getStatus(),
-      snapshot,
+      snapshot: {
+        ...snapshot,
+        automatedPaperPositions: {
+          openPositions: userAutoPaper.openPaperPositions,
+          closedPositions: userAutoPaper.tradeHistory,
+        },
+      },
     });
   } catch (err: unknown) {
     const authResp = authErrorToResponse(err);

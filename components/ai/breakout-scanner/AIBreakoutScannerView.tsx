@@ -35,6 +35,9 @@ import {
   selectQualifiedImpulseMoves,
   type AiStocksMainTabId,
 } from "../../../lib/ai/aiStocksPageHelpers";
+import { selectCanonicalAutomatedPaperPositions } from "../../../lib/ai/automatedPaperTradeHelpers";
+import { selectEntryDiagnostics } from "../../../lib/ai/entryDiagnosticsHelpers";
+import { AiStocksEntryDiagnosticsSection } from "./AiStocksEntryDiagnosticsSection";
 import { AIBreakoutStockDetailDrawer } from "./AIBreakoutStockDetailDrawer";
 import { WaitingForRetestTabPanel } from "./WaitingForRetestTabPanel";
 import { AiStocksOverviewTab } from "./AiStocksOverviewTab";
@@ -226,11 +229,51 @@ export function AIBreakoutScannerView() {
     [patternSnapshot]
   );
 
+  const canonicalPaperPositions = useMemo(
+    () =>
+      selectCanonicalAutomatedPaperPositions({
+        scannerSnapshot: patternSnapshot,
+        userId: authUserIdRef.current,
+      }),
+    [patternSnapshot]
+  );
+
+  const entryDiagnosticItems = useMemo(
+    () =>
+      selectEntryDiagnostics({
+        scannerSnapshot: patternSnapshot,
+        userId: authUserIdRef.current,
+      }),
+    [patternSnapshot]
+  );
+
+  const handleCloseAutomatedPaperTrade = useCallback(
+    async (tradeId: string, exitPrice: number) => {
+      const { authenticatedFetch } = await import(
+        "../../../lib/auth/authenticatedFetch"
+      );
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CLOSE_POSITION_MANUALLY",
+          tradeId,
+          exitPrice,
+          reason: "Manual exit from AI Stocks Paper Trades tab",
+        }),
+      });
+      if (res.ok) {
+        await loadPatternSnapshot();
+      }
+    },
+    [loadPatternSnapshot]
+  );
+
   const historyItems = useMemo(
     () =>
       selectHistorySetups({
         scannerSnapshot: patternSnapshot,
-        closedPaperPositions: pipelineLedger.closedPositions.map((p) => ({
+        closedPaperPositions: canonicalPaperPositions.closedPositions.map((p) => ({
           tradeId: p.id,
           symbol: p.symbol,
           companyName: p.companyName,
@@ -241,7 +284,7 @@ export function AIBreakoutScannerView() {
           closedAtIso: p.closedAtIso ?? undefined,
         })),
       }),
-    [patternSnapshot, pipelineLedger.closedPositions]
+    [patternSnapshot, canonicalPaperPositions.closedPositions]
   );
 
   const summary = useMemo(
@@ -250,14 +293,14 @@ export function AIBreakoutScannerView() {
         stocksFoundCount: bridgeCounts?.totalEvaluatedStocks ?? allRecords.length,
         scannerSnapshot: patternSnapshot,
         confirmedRecords,
-        openPaperPositionsCount: pipelineLedger.openPositions.length,
+        openPaperPositionsCount: canonicalPaperPositions.openPositions.length,
       }),
     [
       bridgeCounts?.totalEvaluatedStocks,
       allRecords.length,
       patternSnapshot,
       confirmedRecords,
-      pipelineLedger.openPositions.length,
+      canonicalPaperPositions.openPositions.length,
     ]
   );
 
@@ -516,7 +559,7 @@ export function AIBreakoutScannerView() {
         >
           <ShieldAlert className="w-3.5 h-3.5 text-violet-400" />
           <span>
-            Paper Trades ({pipelineLedger.openPositions.length})
+            Paper Trades ({canonicalPaperPositions.openPositions.length})
           </span>
         </button>
 
@@ -537,10 +580,18 @@ export function AIBreakoutScannerView() {
 
       {/* TAB CONTENT */}
       {activeTab === "overview" && (
-        <AiStocksOverviewTab
-          items={overviewItems}
-          onSelectSymbol={(sym) => handleOpenView(sym)}
-        />
+        <div className="space-y-6">
+          <AiStocksOverviewTab
+            items={overviewItems}
+            onSelectSymbol={(sym) => handleOpenView(sym)}
+          />
+          <AiStocksEntryDiagnosticsSection
+            items={entryDiagnosticItems}
+            loading={patternLoading}
+            error={patternError}
+            onSelectSymbol={(sym) => handleOpenView(sym)}
+          />
+        </div>
       )}
 
       {activeTab === "waiting_for_retest" && (
@@ -551,10 +602,18 @@ export function AIBreakoutScannerView() {
       )}
 
       {activeTab === "breakout_setups" && (
-        <AiStocksBreakoutSetupsTab
-          items={breakoutSetupItems}
-          onSelectSymbol={(sym) => handleOpenView(sym)}
-        />
+        <div className="space-y-6">
+          <AiStocksBreakoutSetupsTab
+            items={breakoutSetupItems}
+            onSelectSymbol={(sym) => handleOpenView(sym)}
+          />
+          <AiStocksEntryDiagnosticsSection
+            items={entryDiagnosticItems}
+            loading={patternLoading}
+            error={patternError}
+            onSelectSymbol={(sym) => handleOpenView(sym)}
+          />
+        </div>
       )}
 
       {activeTab === "consolidation" && (
@@ -573,10 +632,10 @@ export function AIBreakoutScannerView() {
 
       {activeTab === "paper_trades" && (
         <AiStocksPaperTradesTab
-          openPositions={pipelineLedger.openPositions}
-          closedPositions={pipelineLedger.closedPositions}
+          openPositions={canonicalPaperPositions.openPositions}
+          closedPositions={canonicalPaperPositions.closedPositions}
           onClosePosition={(tradeId, price) =>
-            void closeActivePaperTrade({ tradeId, exitPrice: price })
+            void handleCloseAutomatedPaperTrade(tradeId, price)
           }
         />
       )}
