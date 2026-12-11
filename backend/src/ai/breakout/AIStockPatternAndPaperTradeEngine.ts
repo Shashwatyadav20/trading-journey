@@ -3594,12 +3594,15 @@ export class AIStockPatternAndPaperTradeEngine {
     paperRejectionReason: string | null;
   }> {
     const prep = this.prepareStockEvaluationContext(input, referenceNowIso);
-    const execResult = prep.pendingCandidate
-      ? await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
-          prep.pendingCandidate,
-          referenceNowIso
-        )
-      : null;
+    const hasAuthenticatedUser =
+      typeof input.userId === "string" && input.userId.trim().length > 0;
+    const execResult =
+      prep.pendingCandidate && hasAuthenticatedUser
+        ? await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+            prep.pendingCandidate,
+            referenceNowIso
+          )
+        : null;
     return this.finalizeStockEvaluationContextAsync(prep, execResult);
   }
 
@@ -4854,45 +4857,50 @@ export class AIStockPatternAndPaperTradeEngine {
               prep.input.fundamentalResearchScore ?? null,
           };
 
-          const retestExecRes =
-            await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
-              retestCandidate,
-              prep.referenceNowIso
-            );
+          const hasAuthenticatedUser =
+            typeof prep.input.userId === "string" &&
+            prep.input.userId.trim().length > 0;
+          if (hasAuthenticatedUser) {
+            const retestExecRes =
+              await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+                retestCandidate,
+                prep.referenceNowIso
+              );
 
-          if (retestExecRes.executed && retestExecRes.openPosition) {
-            this.processedBreakoutSignals.add(retestSignalId);
-            paperTradeTriggered = true;
-            activePaperTradeId = retestExecRes.openPosition.tradeId;
-            paperRejectionReason = null;
-            recordWithoutLifecycle = {
-              ...recordWithoutLifecycle,
-              consolidationLifecycleState: "PAPER_TRADE_OPEN",
-              activePaperTradeId: retestExecRes.openPosition.tradeId,
-              autoTradeVisibilityStatus: "POSITION OPEN",
-              paperTradeStatusLabel: "OPEN",
-              entryPrice: retestExecRes.openPosition.entryPrice,
-              stopLossPrice: retestExecRes.openPosition.stopLossPrice,
-              takeProfitPrice: retestExecRes.openPosition.targetPrice,
-            };
-            this.logDecision({
-              symbol: prep.symbol,
-              stage: "PAPER_ORDER_CREATED",
-              decision: "APPROVED",
-              detail: `Opened retest paper trade ${retestExecRes.openPosition.tradeId} (${retestLifecycle.cycleId}): Qty ${retestExecRes.openPosition.quantity} @ ₹${retestExecRes.openPosition.entryPrice}, SL ₹${retestExecRes.openPosition.stopLossPrice}, TP ₹${retestExecRes.openPosition.targetPrice}.`,
-              nowIso: prep.referenceNowIso,
-            });
-          } else {
-            paperRejectionReason =
-              retestExecRes.rejectionReason ??
-              "RISK_OR_SIGNAL_VALIDATION_REJECTED";
-            this.logDecision({
-              symbol: prep.symbol,
-              stage: retestExecRes.stage,
-              decision: "REJECTED",
-              detail: paperRejectionReason,
-              nowIso: prep.referenceNowIso,
-            });
+            if (retestExecRes.executed && retestExecRes.openPosition) {
+              this.processedBreakoutSignals.add(retestSignalId);
+              paperTradeTriggered = true;
+              activePaperTradeId = retestExecRes.openPosition.tradeId;
+              paperRejectionReason = null;
+              recordWithoutLifecycle = {
+                ...recordWithoutLifecycle,
+                consolidationLifecycleState: "PAPER_TRADE_OPEN",
+                activePaperTradeId: retestExecRes.openPosition.tradeId,
+                autoTradeVisibilityStatus: "POSITION OPEN",
+                paperTradeStatusLabel: "OPEN",
+                entryPrice: retestExecRes.openPosition.entryPrice,
+                stopLossPrice: retestExecRes.openPosition.stopLossPrice,
+                takeProfitPrice: retestExecRes.openPosition.targetPrice,
+              };
+              this.logDecision({
+                symbol: prep.symbol,
+                stage: "PAPER_ORDER_CREATED",
+                decision: "APPROVED",
+                detail: `Opened retest paper trade ${retestExecRes.openPosition.tradeId} (${retestLifecycle.cycleId}): Qty ${retestExecRes.openPosition.quantity} @ ₹${retestExecRes.openPosition.entryPrice}, SL ₹${retestExecRes.openPosition.stopLossPrice}, TP ₹${retestExecRes.openPosition.targetPrice}.`,
+                nowIso: prep.referenceNowIso,
+              });
+            } else {
+              paperRejectionReason =
+                retestExecRes.rejectionReason ??
+                "RISK_OR_SIGNAL_VALIDATION_REJECTED";
+              this.logDecision({
+                symbol: prep.symbol,
+                stage: retestExecRes.stage,
+                decision: "REJECTED",
+                detail: paperRejectionReason,
+                nowIso: prep.referenceNowIso,
+              });
+            }
           }
         }
       }
