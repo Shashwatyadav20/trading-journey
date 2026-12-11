@@ -522,6 +522,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       maxRetries?: number;
       baseDelayMs?: number;
       previousCachedState?: Phase15PersistedState | null;
+      preserveRemoteControlFlags?: boolean;
     }
   ): Promise<{ ok: boolean; error?: string; version?: number; attempts: number }> {
     const maxRetries = Math.max(0, opts?.maxRetries ?? 4);
@@ -588,15 +589,38 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
         mergedDeliveriesMap.set(d.dedupKey, d);
       }
 
+      const preserveRemote = Boolean(opts?.preserveRemoteControlFlags);
+      const explicitAutoChange =
+        !preserveRemote &&
+        baselineState !== null &&
+        currentCandidate.autoPaperTradingEnabled !==
+          baselineState.autoPaperTradingEnabled;
       const explicitPauseChange =
+        !preserveRemote &&
         baselineState !== null &&
         currentCandidate.entriesPaused !== baselineState.entriesPaused;
+      const explicitScannerChange =
+        !preserveRemote &&
+        baselineState !== null &&
+        currentCandidate.scannerStatus !== baselineState.scannerStatus;
+
+      const resolvedAuto = explicitAutoChange
+        ? currentCandidate.autoPaperTradingEnabled
+        : Boolean(fresh.auto_paper_trading_enabled);
+      const resolvedPaused = explicitPauseChange
+        ? currentCandidate.entriesPaused
+        : Boolean(fresh.entries_paused);
+      const resolvedScanner =
+        explicitAutoChange || explicitPauseChange || explicitScannerChange
+          ? currentCandidate.scannerStatus
+          : ((fresh.scanner_status as Phase15PersistedState["scannerStatus"]) ??
+              currentCandidate.scannerStatus);
 
       currentCandidate = {
         ...currentCandidate,
-        entriesPaused: explicitPauseChange
-          ? currentCandidate.entriesPaused
-          : currentCandidate.entriesPaused || Boolean(fresh.entries_paused),
+        autoPaperTradingEnabled: resolvedAuto,
+        entriesPaused: resolvedPaused,
+        scannerStatus: resolvedScanner,
         activeSignals: Array.from(mergedSignalsMap.values()),
         tradeMetaByTradeId: {
           ...(freshMeta.tradeMetaByTradeId ?? {}),
@@ -614,7 +638,10 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     return { ...lastRes, attempts: maxRetries + 1 };
   }
 
-  public saveState(state: Phase15PersistedState): void {
+  public saveState(
+    state: Phase15PersistedState,
+    opts?: { preserveRemoteControlFlags?: boolean }
+  ): void {
     const { client, error: clientErr } = resolveSupabaseClient(this.opts);
     if (!client) {
       this.lastWriteError = clientErr ?? "Supabase client unavailable";
@@ -628,6 +655,7 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
         if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
           await this.saveStateWithRetry(state, {
             previousCachedState: previousCached,
+            preserveRemoteControlFlags: opts?.preserveRemoteControlFlags,
           });
         }
       })
@@ -666,8 +694,6 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       }
       if (!result.ok) {
         this.lastWriteError = result.error ?? "Supabase write failed";
-      } else {
-        this.cachedState = structuredClone(state);
       }
     });
     this.pendingWrite = run.catch((err) => {

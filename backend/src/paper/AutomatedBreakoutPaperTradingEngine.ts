@@ -250,7 +250,10 @@ export interface Phase15StorageLoadResult {
 export interface Phase15StorageAdapter {
   loadState(): Phase15PersistedState | null;
   loadStateWithStatus?(): Phase15StorageLoadResult;
-  saveState(state: Phase15PersistedState): void;
+  saveState(
+    state: Phase15PersistedState,
+    opts?: { preserveRemoteControlFlags?: boolean }
+  ): void;
   saveStateAsync?(
     state: Phase15PersistedState
   ): Promise<{ ok: boolean; error?: string; version?: number }>;
@@ -773,24 +776,27 @@ export class AutomatedBreakoutPaperTradingEngine {
     return next;
   }
 
-  private persistState(): void {
+  private persistState(opts?: { preserveRemoteControlFlags?: boolean }): void {
     try {
       const metaObj: Phase15PersistedState["tradeMetaByTradeId"] = {};
       for (const [k, v] of this.tradeMetaByTradeId.entries()) {
         metaObj[k] = v;
       }
-      this.storage.saveState({
-        autoPaperTradingEnabled: this.autoPaperTradingEnabled,
-        entriesPaused: this.entriesPaused,
-        scannerStatus: this.scannerStatus,
-        lastScanTimeIso: this.lastScanTimeIso,
-        nextScanTimeIso: this.nextScanTimeIso,
-        activeSignals: Array.from(this.activeSignalsById.values()),
-        tradeMetaByTradeId: metaObj,
-        closedTradeJournals: Array.from(this.closedJournalsByTradeId.values()),
-        lifecycleEvents: this.lifecycleEvents,
-        telegramDeliveries: Array.from(this.telegramDeliveriesByDedupKey.values()),
-      });
+      this.storage.saveState(
+        {
+          autoPaperTradingEnabled: this.autoPaperTradingEnabled,
+          entriesPaused: this.entriesPaused,
+          scannerStatus: this.scannerStatus,
+          lastScanTimeIso: this.lastScanTimeIso,
+          nextScanTimeIso: this.nextScanTimeIso,
+          activeSignals: Array.from(this.activeSignalsById.values()),
+          tradeMetaByTradeId: metaObj,
+          closedTradeJournals: Array.from(this.closedJournalsByTradeId.values()),
+          lifecycleEvents: this.lifecycleEvents,
+          telegramDeliveries: Array.from(this.telegramDeliveriesByDedupKey.values()),
+        },
+        opts
+      );
       const asyncWriteErr = this.storage.getLastWriteError?.();
       if (asyncWriteErr) {
         this.persistenceStatus = "WRITE_FAILED";
@@ -2175,7 +2181,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       };
     }
 
-    return this.monitorPositionMarketUpdate(params);
+    const result = this.monitorPositionMarketUpdate(params);
+    await this.syncPersistedControlStateAsync({ maxAgeMs: 5_000 });
+    return result;
   }
 
   public monitorPositionMarketUpdate(params: {
@@ -2238,7 +2246,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       }
     }
 
-    this.persistState();
+    this.persistState({ preserveRemoteControlFlags: true });
     return {
       openPositions: this.getEnrichedOpenPositions(),
       newlyClosedJournals,
