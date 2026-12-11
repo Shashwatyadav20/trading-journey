@@ -756,6 +756,56 @@ export function DedicatedPaperTradingDeskView({
     }
   };
 
+  const handleToggleEntriesPaused = async () => {
+    setActionLoading(true);
+    setError(null);
+    setNotice(null);
+    const currentlyPaused =
+      snapshot.entriesPaused || scannerControls.entriesPaused;
+    try {
+      const res = await authenticatedFetch("/api/paper/auto-breakout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          currentlyPaused
+            ? { action: "RESUME_SCANNING" }
+            : {
+                action: "PAUSE_NEW_ENTRIES",
+                reason: "Operator paused new paper entries from Paper Trading Desk",
+              }
+        ),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        snapshot?: Phase15AutomatedPaperSnapshot;
+        scannerControls?: Phase22ScannerMonitoringStatus;
+      };
+      if (!res.ok || !json.ok || !json.snapshot) {
+        throw new Error(
+          json.error ?? "Failed to update New Entries Pause state"
+        );
+      }
+      setSnapshot(json.snapshot);
+      if (json.scannerControls) {
+        setScannerControls(json.scannerControls);
+      }
+      setNotice(
+        json.snapshot.entriesPaused
+          ? "New paper entries are now PAUSED (SL/TP monitoring remains active)."
+          : "New paper entries have been RESUMED."
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to update New Entries Pause state"
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleClosePositionManually = async (
     pos: Phase15EnrichedOpenPosition
   ) => {
@@ -973,6 +1023,24 @@ export function DedicatedPaperTradingDeskView({
                 scannerControls.autoPaperTradeEnabled
                 ? "ON"
                 : "OFF"}
+          </button>
+
+          <button
+            type="button"
+            disabled={loading || actionLoading}
+            onClick={() => void handleToggleEntriesPaused()}
+            data-testid="phase262132-pause-entries-btn"
+            className={`px-2.5 py-1 rounded-lg border font-bold cursor-pointer disabled:opacity-50 ${!loading &&
+                (snapshot.entriesPaused || scannerControls.entriesPaused)
+                ? "bg-rose-500/20 text-rose-200 border-rose-500/40"
+                : "bg-slate-900 text-cyan-300 border-cyan-500/30"
+              }`}
+          >
+            {loading
+              ? "Pause New Entries (SYNCING...)"
+              : snapshot.entriesPaused || scannerControls.entriesPaused
+                ? "New Entries: PAUSED (Resume)"
+                : "Pause New Entries"}
           </button>
 
           <span

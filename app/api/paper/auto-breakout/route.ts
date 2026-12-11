@@ -245,9 +245,15 @@ export async function handleAutoBreakoutPost(
             { status: 500 }
           );
         }
+        aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+          entriesPaused: true,
+        });
         return NextResponse.json({
           ok: true,
-          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+            authUser.userId
+          ),
+          scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
         });
       }
 
@@ -263,9 +269,15 @@ export async function handleAutoBreakoutPost(
             { status: 500 }
           );
         }
+        aiStockPatternAndPaperTradeEngine.updateAutomationControls({
+          entriesPaused: false,
+        });
         return NextResponse.json({
           ok: true,
-          snapshot: automatedBreakoutPaperTradingEngine.getSnapshot(),
+          snapshot: automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+            authUser.userId
+          ),
+          scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
         });
       }
 
