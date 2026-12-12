@@ -34,6 +34,7 @@ import {
   isNseTradingWeekdayDateKey,
   getLastNseTradingWeekdayDateKey,
 } from "@/lib/indian/ledgerSync";
+import type { PaperTradeJournalRow } from "@/types/paperTradeJournal";
 
 // Re-export _v3 storage keys & validators for consumers & verification tests
 export {
@@ -463,11 +464,71 @@ export default function BacktestLedgerView({
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [viewScope, setViewScope] = useState<"SELECTED_DAY" | "ENTIRE_MONTH">("SELECTED_DAY");
 
-  // Load trades from localStorage (after purging any legacy/synthetic entries)
+  // Load trades from localStorage and merge persisted entries from public.paper_trade_journal
   const loadTrades = useCallback(() => {
     purgeLegacyAndSyntheticStorage();
-    const list = parseAllDeskTrades();
-    setTrades(list);
+    const localList = parseAllDeskTrades();
+    setTrades(localList);
+
+    if (typeof fetch !== "function") return;
+    void fetch("/api/indian/ledger/journal")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: { ok?: boolean; entries?: PaperTradeJournalRow[] } | null) => {
+        if (!json?.ok || !Array.isArray(json.entries) || json.entries.length === 0) {
+          return;
+        }
+        const mergedMap = new Map<string, UnifiedLedgerTrade>();
+        for (const t of localList) {
+          mergedMap.set(t.tradeId, t);
+        }
+        for (const row of json.entries) {
+          const dateKey = getISTDateKey(row.closed_at);
+          if (
+            !isNseTradingWeekdayDateKey(dateKey) ||
+            !isTimestampWithinNseMarketHoursIST(row.closed_at, dateKey)
+          ) {
+            continue;
+          }
+          if (mergedMap.has(row.trade_id)) continue;
+          const meta =
+            row.metadata && typeof row.metadata === "object"
+              ? (row.metadata as Record<string, unknown>)
+              : {};
+          const rawDesk = String(meta.desk ?? "").toUpperCase();
+          const desk: DeskType =
+            rawDesk === "FO" ? "FO" : rawDesk === "SWING" ? "SWING" : "INTRADAY";
+          const cleanSym = row.symbol.replace(/\.NS$/i, "").replace(/\.BO$/i, "");
+          mergedMap.set(row.trade_id, {
+            tradeId: row.trade_id,
+            desk,
+            deskLabel: DESK_CONFIG[desk].label,
+            symbol: row.symbol,
+            cleanSymbol: cleanSym,
+            companyName: row.company_name || cleanSym,
+            dateKey,
+            executionTime: row.opened_at,
+            exitTime: row.closed_at,
+            direction: row.side,
+            strategyTag: row.strategy,
+            entryPrice: Number(row.entry_price),
+            exitPrice: Number(row.exit_price),
+            targetPrice: Number(row.target_price),
+            stopLossPrice: Number(row.stop_loss_price),
+            quantity: Number(row.quantity),
+            allocatedCapital: Number(row.allocated_capital_inr),
+            realizedPnLINR: Number(row.realized_pnl_inr),
+            realizedPnLPct: Number(row.realized_pnl_pct),
+            status: row.outcome,
+            auditTag:
+              typeof meta.auditTag === "string" ? meta.auditTag : row.outcome,
+            exitReason: row.exit_reason,
+          });
+        }
+        setTrades(Array.from(mergedMap.values()));
+      })
+      .catch(() => {
+        // Keep localStorage-backed trades if Supabase journal fetch fails
+      });
   }, []);
 
   useEffect(() => {

@@ -16,6 +16,12 @@
  *    BacktestLedgerView and IMOverviewView update immediately without refresh.
  */
 
+import type {
+  PaperTradeJournalInsert,
+  PaperTradeOutcome,
+  PaperTradeSide,
+} from "../../types/paperTradeJournal";
+
 export const STORAGE_KEY_INTRADAY_ACTIVE = "nse_intraday_active_trades_v3";
 export const STORAGE_KEY_INTRADAY_HISTORY = "nse_intraday_history_trades_v3";
 export const STORAGE_KEY_SWING_ACTIVE = "nse_swing_active_trades_v3";
@@ -354,7 +360,202 @@ export function appendSettledTradesSync<T>(
     console.error(`[ledgerSync] Failed to write ${storageKey}:`, err);
   }
 
+  syncSettledTradesToSupabase(settledTrades, desk);
+
   return merged;
+}
+
+/**
+ * Converts heterogeneous IST/ISO time representations into a valid ISO-8601
+ * timestamp string suitable for Postgres `TIMESTAMPTZ` columns.
+ */
+export function toPaperJournalIsoTimestamp(
+  rawTs?: string | number | Date,
+  fallbackDateKey?: string
+): string | null {
+  if (rawTs instanceof Date) {
+    return Number.isNaN(rawTs.getTime()) ? null : rawTs.toISOString();
+  }
+  if (typeof rawTs === "number") {
+    return Number.isFinite(rawTs) ? new Date(rawTs).toISOString() : null;
+  }
+  const raw = typeof rawTs === "string" ? rawTs.trim() : "";
+  if (!raw) return null;
+
+  const inLocale = raw.match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{4})[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?/i
+  );
+  if (inLocale) {
+    const day = inLocale[1].padStart(2, "0");
+    const month = inLocale[2].padStart(2, "0");
+    const year = inLocale[3];
+    let hour = Number(inLocale[4]);
+    const minute = inLocale[5];
+    const second = (inLocale[6] ?? "00").padStart(2, "0");
+    const meridiem = (inLocale[7] || "").toLowerCase();
+    if (meridiem === "pm" && hour < 12) hour += 12;
+    if (meridiem === "am" && hour === 12) hour = 0;
+    const hh = String(hour).padStart(2, "0");
+    const ms = Date.parse(`${year}-${month}-${day}T${hh}:${minute}:${second}+05:30`);
+    return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+  }
+
+  const timeOnly = raw.match(
+    /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\s*(?:IST)?$/i
+  );
+  if (timeOnly && fallbackDateKey && /^\d{4}-\d{2}-\d{2}$/.test(fallbackDateKey)) {
+    let hour = Number(timeOnly[1]);
+    const minute = timeOnly[2];
+    const second = (timeOnly[3] ?? "00").padStart(2, "0");
+    const meridiem = (timeOnly[4] || "").toLowerCase();
+    if (meridiem === "pm" && hour < 12) hour += 12;
+    if (meridiem === "am" && hour === 12) hour = 0;
+    const hh = String(hour).padStart(2, "0");
+    const ms = Date.parse(`${fallbackDateKey}T${hh}:${minute}:${second}+05:30`);
+    return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+  }
+
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+}
+
+/**
+ * Maps a verified closed desk trade into the exact 22-column
+ * `public.paper_trade_journal` insert shape. Returns `null` if the trade fails
+ * real-data or NSE regular market-hours validation (09:15–15:30 IST Mon–Fri).
+ */
+export function toPaperTradeJournalRow(
+  item: unknown,
+  desk: Exclude<LedgerDeskSource, "ALL"> = "INTRADAY"
+): PaperTradeJournalInsert | null {
+  if (!isVerifiedUserExecution(item)) return null;
+  const t = item as Record<string, any>;
+
+  const tradeId = getTradeUniqueId(t);
+  const symbol = String(t.symbol || t.cleanSymbol || "").trim().toUpperCase();
+  const entryPrice = Number(t.entryPrice ?? t.entrySpotPrice ?? 0);
+  const exitPrice = Number(t.exitPrice ?? t.currentMarketPrice ?? entryPrice);
+  const quantity = Math.max(1, Math.round(Number(t.quantity || 1)));
+  if (!tradeId || !symbol || entryPrice <= 0 || exitPrice <= 0) return null;
+
+  const side: PaperTradeSide = t.direction === "SHORT" ? "SHORT" : "LONG";
+  const dateKey = normalizeDateKey(
+    t.dateKey || t.exitDate || t.lockedDateKey || t.exitTime || t.executionTime
+  );
+  const openedAt = toPaperJournalIsoTimestamp(
+    t.entryTimestamp || t.openedAt || t.executionTime,
+    dateKey
+  );
+  const closedAt = toPaperJournalIsoTimestamp(
+    t.exitTimestamp || t.closedAt || t.exitTime,
+    dateKey
+  );
+
+  if (
+    !openedAt ||
+    !closedAt ||
+    !isTimestampWithinNseMarketHoursIST(openedAt, dateKey) ||
+    !isTimestampWithinNseMarketHoursIST(closedAt, dateKey)
+  ) {
+    return null;
+  }
+
+  const allocatedCapital = Number(t.allocatedCapital || entryPrice * quantity);
+  const rawPnl = Number(t.pnlAmount ?? t.netPnLINR ?? t.realizedPnLINR);
+  const realizedPnlInr = Number.isFinite(rawPnl)
+    ? Number(rawPnl.toFixed(2))
+    : Number(
+        (
+          (side === "SHORT" ? entryPrice - exitPrice : exitPrice - entryPrice) *
+          quantity
+        ).toFixed(2)
+      );
+  const rawPct = Number(t.pnlPercent ?? t.netPnLPct ?? t.realizedPnLPct);
+  const realizedPnlPct = Number.isFinite(rawPct)
+    ? Number(rawPct.toFixed(4))
+    : Number(
+        ((realizedPnlInr / Math.max(1, allocatedCapital)) * 100).toFixed(4)
+      );
+
+  const outcome: PaperTradeOutcome =
+    realizedPnlInr > 0 ? "WIN" : realizedPnlInr < 0 ? "LOSS" : "BREAKEVEN";
+
+  const rawSl = Number(t.stopLossPrice);
+  const stopLossPrice =
+    Number.isFinite(rawSl) && rawSl > 0
+      ? Number(rawSl.toFixed(4))
+      : Number((side === "SHORT" ? entryPrice * 1.02 : entryPrice * 0.98).toFixed(4));
+
+  const rawTp = Number(t.targetPrice);
+  const targetPrice =
+    Number.isFinite(rawTp) && rawTp > 0
+      ? Number(rawTp.toFixed(4))
+      : Number((side === "SHORT" ? entryPrice * 0.96 : entryPrice * 1.04).toFixed(4));
+
+  const existingMeta =
+    t.metadata && typeof t.metadata === "object" && !Array.isArray(t.metadata)
+      ? (t.metadata as Record<string, unknown>)
+      : {};
+
+  return {
+    journal_id: String(t.journalId || `JRN-${tradeId}`),
+    trade_id: tradeId,
+    engine_key:
+      typeof t.engineKey === "string" && t.engineKey.trim()
+        ? t.engineKey.trim()
+        : "PHASE15_GLOBAL",
+    signal_id: String(t.signalId || `SIG-${tradeId}`),
+    symbol,
+    company_name: typeof t.companyName === "string" ? t.companyName : "",
+    sector:
+      typeof t.sector === "string" && t.sector.trim()
+        ? t.sector.trim()
+        : "Unknown",
+    strategy: String(t.strategyUsed || t.strategy || `${desk} Desk Execution`),
+    side,
+    entry_price: Number(entryPrice.toFixed(4)),
+    exit_price: Number(exitPrice.toFixed(4)),
+    stop_loss_price: stopLossPrice,
+    target_price: targetPrice,
+    quantity,
+    allocated_capital_inr: Number(Math.max(0.01, allocatedCapital).toFixed(2)),
+    realized_pnl_inr: realizedPnlInr,
+    realized_pnl_pct: realizedPnlPct,
+    outcome,
+    exit_reason: String(t.exitReason || t.status || "CLOSED"),
+    opened_at: openedAt,
+    closed_at: closedAt,
+    metadata: {
+      ...existingMeta,
+      desk,
+      dateKey,
+      userExecuted: true,
+      auditTag: t.auditTag ?? null,
+    },
+  };
+}
+
+/**
+ * Synchronously dispatches settled trades to `/api/indian/ledger/journal` so
+ * `public.paper_trade_journal` stays in sync without blocking UI state updates.
+ */
+export function syncSettledTradesToSupabase<T>(
+  settledTrades: T[],
+  desk: Exclude<LedgerDeskSource, "ALL">
+): void {
+  if (typeof window === "undefined" || typeof fetch !== "function") return;
+  const rows = settledTrades
+    .map((item) => toPaperTradeJournalRow(item, desk))
+    .filter((row): row is PaperTradeJournalInsert => row !== null);
+  if (rows.length === 0) return;
+
+  void fetch("/api/indian/ledger/journal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entries: rows }),
+  }).catch((err) => {
+    console.error("[ledgerSync] Failed to sync paper_trade_journal:", err);
+  });
 }
 
 /**
