@@ -40,6 +40,7 @@ import {
 } from "@/lib/indian/foQuantEngine";
 import { useLiveFoTicker, checkNseMarketHoursIST } from "@/hooks/useLiveFoTicker";
 import FOLiveCommandCenter, { FlashValue } from "./FOLiveCommandCenter";
+import FOOrderBlockEmaView from "./FOOrderBlockEmaView";
 import {
   STORAGE_KEY_FO_ACTIVE as STORAGE_KEY_FO_ACTIVE_SPREADS,
   STORAGE_KEY_FO_HISTORY as STORAGE_KEY_FO_CLOSED_HISTORY,
@@ -53,7 +54,8 @@ type FODeskSubTab =
   | "SPREAD_SCANNER"
   | "OPTION_CHAIN"
   | "PAYOFF_SIMULATOR"
-  | "ACTIVE_POSITIONS";
+  | "ACTIVE_POSITIONS"
+  | "ORDER_BLOCK_EMA20";
 
 function getTodayISTDateKey(): string {
   const now = new Date();
@@ -812,7 +814,21 @@ export default function FOQuantDeskView() {
           <Briefcase className="w-4 h-4" />
           <span>4. Active F&amp;O Spreads &amp; Ledger ({activePositions.length})</span>
         </button>
+
+        <button
+          onClick={() => setSubTab("ORDER_BLOCK_EMA20")}
+          className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+            subTab === "ORDER_BLOCK_EMA20"
+              ? "bg-gradient-to-r from-fuchsia-600 via-violet-600 to-cyan-600 text-white shadow-md"
+              : "text-slate-400 hover:text-slate-100 hover:bg-slate-900"
+          }`}
+        >
+          <Zap className="w-4 h-4" />
+          <span>5. 15m/1H/4H Order Block + EMA 20</span>
+        </button>
       </div>
+
+      {subTab === "ORDER_BLOCK_EMA20" && <FOOrderBlockEmaView />}
 
       {/* Sub-Tab 0: Live F&O Command Center (1.5s ticking) */}
       {subTab === "LIVE_COMMAND_CENTER" && (
