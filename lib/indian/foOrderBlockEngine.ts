@@ -4,18 +4,19 @@
  * Pure, deterministic, non-repainting engine for NIFTY, BANKNIFTY, and SENSEX
  * spot on a 15m execution chart.
  *
- * Rules:
- * - Strictly 15m, 1H, and 4H closed candles (no 5m/LTF, no volume filter).
- * - Bull OB: prev bearish + curr bullish, body > 1.5 * ATR(14), body/range > 0.35,
- *   curr.close > prev.high; box = [prev.low, prev.high].
- * - Bear OB: prev bullish + curr bearish, body > 1.5 * ATR(14), body/range > 0.35,
- *   curr.close < prev.low; box = [prev.low, prev.high].
- * - Lifecycle: extends up to 40 bars on its timeframe; invalidated when a 15m
- *   candle closes beyond far side; max 5 live boxes per side per timeframe.
- * - Touch & reversal: touch + green-after-red (BUY) / red-after-green (SELL)
- *   within 3 completed 15m candles; enter on close.
- * - SL 0.05% beyond far side, TP 2x risk (1:2 R:R), max 1 trade per OB box,
- *   max 1 open trade at a time, no entries after 14:45 IST, square off at 15:15 IST.
+ * Upgraded Rules:
+ * - Default Higher-Timeframe OB Focus: 1H & 4H ON, 15m OB OFF (toggleable).
+ * - Strict EMA(20) Trend Alignment Gate (`onlyTrendAligned` default true):
+ *   requires `close > EMA20` + positive EMA20 slope (`ema20[i] > ema20[i-3]`)
+ *   for Bull OB entries, and reverse for Bear OB entries.
+ * - Impulse displacement `body > 2.0 * ATR(14)` (`dispMult` editable),
+ *   `body / range > 0.35`.
+ * - Touch & rejection reversal within 3 completed 15m candles:
+ *   Bull OB -> green close > box.low with lowerWick >= 0.4*range or body > 0.5*range.
+ *   Bear OB -> red close < box.high with upperWick >= 0.4*range or body > 0.5*range.
+ * - Session window 09:45–14:30 IST (`noEntryBeforeHHMM: 945`, `noEntryHHMM: 1430`),
+ *   square off at 15:15 IST (`exitAllHHMM: 1515`).
+ * - SL 0.12% beyond far side, TP 2x risk (1:2 R:R), 1:1 breakeven trail (`breakevenAtRR: 1.0`).
  * - Zero mock data, configurable commission/slippage, PAPER/SIMULATION ONLY.
  */
 
@@ -34,6 +35,11 @@ export interface FOCandle {
 }
 
 export interface FOOrderBlockConfig {
+  use15m: boolean;
+  use1H: boolean;
+  use4H: boolean;
+  onlyTrendAligned: boolean;
+  requireRejectionCandle: boolean;
   timeframes: readonly FOOrderBlockTimeframe[];
   atrPeriod: number;
   emaPeriod: number;
@@ -45,8 +51,12 @@ export interface FOOrderBlockConfig {
   reversalWindowCandles: number;
   slBufferPct: number;
   riskRewardRatio: number;
+  breakevenAtRR: number;
   maxTradesPerBox: number;
   maxOpenTrades: number;
+  noEntryBeforeHHMM: number;
+  noEntryHHMM: number;
+  exitAllHHMM: number;
   noNewEntriesAfterIstMinutes: number;
   squareOffIstMinutes: number;
   commissionPerTradeInr: number;
@@ -55,20 +65,29 @@ export interface FOOrderBlockConfig {
 }
 
 export const DEFAULT_FO_ORDER_BLOCK_CONFIG: FOOrderBlockConfig = {
-  timeframes: ["15m", "1H", "4H"],
+  use15m: false,
+  use1H: true,
+  use4H: true,
+  onlyTrendAligned: true,
+  requireRejectionCandle: true,
+  timeframes: ["1H", "4H"],
   atrPeriod: 14,
   emaPeriod: 20,
-  impulseAtrMultiplier: 1.5,
+  impulseAtrMultiplier: 2.0,
   strongAtrMultiplier: 3.0,
   minBodyToRange: 0.35,
   boxExtendBars: 40,
   maxBoxesPerSidePerTf: 5,
   reversalWindowCandles: 3,
-  slBufferPct: 0.0005, // 0.05%
+  slBufferPct: 0.0012, // 0.12%
   riskRewardRatio: 2.0,
+  breakevenAtRR: 1.0,
   maxTradesPerBox: 1,
   maxOpenTrades: 1,
-  noNewEntriesAfterIstMinutes: 14 * 60 + 45, // 14:45 IST
+  noEntryBeforeHHMM: 945,
+  noEntryHHMM: 1430,
+  exitAllHHMM: 1515,
+  noNewEntriesAfterIstMinutes: 14 * 60 + 30, // 14:30 IST
   squareOffIstMinutes: 15 * 60 + 15, // 15:15 IST
   commissionPerTradeInr: 40,
   slippageBps: 2,
@@ -107,12 +126,19 @@ export interface FOOrderBlockTrade {
   entryTimeIso: string;
   entryPrice: number;
   stopLossPrice: number;
+  initialStopLossPrice: number;
+  breakevenMoved: boolean;
   targetPrice: number;
   quantity: number;
   status: "OPEN" | "CLOSED";
   exitTimeIso: string | null;
   exitPrice: number | null;
-  exitReason: "TARGET_HIT" | "STOP_LOSS_HIT" | "SESSION_SQUARE_OFF_1515_IST" | null;
+  exitReason:
+    | "TARGET_HIT"
+    | "STOP_LOSS_HIT"
+    | "BREAKEVEN_STOP_HIT"
+    | "SESSION_SQUARE_OFF_1515_IST"
+    | null;
   grossPnlInr: number;
   commissionInr: number;
   slippageCostInr: number;
@@ -167,6 +193,12 @@ function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
 }
 
+function hhmmToMinutes(hhmm: number): number {
+  const h = Math.floor(hhmm / 100);
+  const m = hhmm % 100;
+  return h * 60 + m;
+}
+
 /** Returns IST minutes since midnight (0..1439) and YYYY-MM-DD date key. */
 export function getIstClock(tsMs: number): { dateKey: string; minutesOfDay: number } {
   const ist = new Date(tsMs + 330 * 60 * 1000);
@@ -181,32 +213,113 @@ export function sanitizeOrderBlockConfig(
 ): FOOrderBlockConfig {
   const base = DEFAULT_FO_ORDER_BLOCK_CONFIG;
   const allowedTfs: FOOrderBlockTimeframe[] = ["15m", "1H", "4H"];
-  const requestedTfs = Array.isArray(partial?.timeframes)
-    ? partial.timeframes.filter((tf): tf is FOOrderBlockTimeframe =>
-        allowedTfs.includes(tf)
-      )
-    : [...base.timeframes];
+
+  const hasExplicitFlags =
+    partial?.use15m !== undefined ||
+    partial?.use1H !== undefined ||
+    partial?.use4H !== undefined;
+
+  let use15m = partial?.use15m ?? base.use15m;
+  let use1H = partial?.use1H ?? base.use1H;
+  let use4H = partial?.use4H ?? base.use4H;
+  let timeframes: FOOrderBlockTimeframe[];
+
+  if (Array.isArray(partial?.timeframes) && !hasExplicitFlags) {
+    timeframes = partial.timeframes.filter((tf): tf is FOOrderBlockTimeframe =>
+      allowedTfs.includes(tf)
+    );
+    use15m = timeframes.includes("15m");
+    use1H = timeframes.includes("1H");
+    use4H = timeframes.includes("4H");
+  } else {
+    timeframes = [
+      ...(use15m ? (["15m"] as const) : []),
+      ...(use1H ? (["1H"] as const) : []),
+      ...(use4H ? (["4H"] as const) : []),
+    ];
+  }
+
+  if (timeframes.length === 0) {
+    use1H = true;
+    use4H = true;
+    timeframes = ["1H", "4H"];
+  }
+
+  const noEntryBeforeHHMM = Math.max(
+    915,
+    Math.min(1500, Math.round(partial?.noEntryBeforeHHMM ?? base.noEntryBeforeHHMM))
+  );
+  const noEntryHHMM = Math.max(
+    noEntryBeforeHHMM,
+    Math.min(1525, Math.round(partial?.noEntryHHMM ?? base.noEntryHHMM))
+  );
+  const exitAllHHMM = Math.max(
+    noEntryHHMM,
+    Math.min(1530, Math.round(partial?.exitAllHHMM ?? base.exitAllHHMM))
+  );
 
   return {
-    timeframes: requestedTfs.length > 0 ? requestedTfs : [...base.timeframes],
+    use15m,
+    use1H,
+    use4H,
+    onlyTrendAligned: partial?.onlyTrendAligned ?? base.onlyTrendAligned,
+    requireRejectionCandle:
+      partial?.requireRejectionCandle ?? base.requireRejectionCandle,
+    timeframes,
     atrPeriod: Math.max(2, Math.round(partial?.atrPeriod ?? base.atrPeriod)),
     emaPeriod: Math.max(2, Math.round(partial?.emaPeriod ?? base.emaPeriod)),
-    impulseAtrMultiplier: Math.max(0.5, Number(partial?.impulseAtrMultiplier ?? base.impulseAtrMultiplier)),
-    strongAtrMultiplier: Math.max(1.0, Number(partial?.strongAtrMultiplier ?? base.strongAtrMultiplier)),
-    minBodyToRange: Math.min(0.95, Math.max(0.05, Number(partial?.minBodyToRange ?? base.minBodyToRange))),
-    boxExtendBars: Math.max(5, Math.round(partial?.boxExtendBars ?? base.boxExtendBars)),
-    maxBoxesPerSidePerTf: Math.max(1, Math.round(partial?.maxBoxesPerSidePerTf ?? base.maxBoxesPerSidePerTf)),
-    reversalWindowCandles: Math.max(1, Math.round(partial?.reversalWindowCandles ?? base.reversalWindowCandles)),
+    impulseAtrMultiplier: Math.max(
+      0.5,
+      Number(partial?.impulseAtrMultiplier ?? base.impulseAtrMultiplier)
+    ),
+    strongAtrMultiplier: Math.max(
+      1.0,
+      Number(partial?.strongAtrMultiplier ?? base.strongAtrMultiplier)
+    ),
+    minBodyToRange: Math.min(
+      0.95,
+      Math.max(0.05, Number(partial?.minBodyToRange ?? base.minBodyToRange))
+    ),
+    boxExtendBars: Math.max(
+      5,
+      Math.round(partial?.boxExtendBars ?? base.boxExtendBars)
+    ),
+    maxBoxesPerSidePerTf: Math.max(
+      1,
+      Math.round(partial?.maxBoxesPerSidePerTf ?? base.maxBoxesPerSidePerTf)
+    ),
+    reversalWindowCandles: Math.max(
+      1,
+      Math.round(partial?.reversalWindowCandles ?? base.reversalWindowCandles)
+    ),
     slBufferPct: Math.max(0, Number(partial?.slBufferPct ?? base.slBufferPct)),
-    riskRewardRatio: Math.max(0.5, Number(partial?.riskRewardRatio ?? base.riskRewardRatio)),
-    maxTradesPerBox: Math.max(1, Math.round(partial?.maxTradesPerBox ?? base.maxTradesPerBox)),
-    maxOpenTrades: Math.max(1, Math.round(partial?.maxOpenTrades ?? base.maxOpenTrades)),
-    noNewEntriesAfterIstMinutes: Math.round(
-      partial?.noNewEntriesAfterIstMinutes ?? base.noNewEntriesAfterIstMinutes
+    riskRewardRatio: Math.max(
+      0.5,
+      Number(partial?.riskRewardRatio ?? base.riskRewardRatio)
     ),
-    squareOffIstMinutes: Math.round(
-      partial?.squareOffIstMinutes ?? base.squareOffIstMinutes
+    breakevenAtRR: Math.max(
+      0,
+      Number(partial?.breakevenAtRR ?? base.breakevenAtRR)
     ),
+    maxTradesPerBox: Math.max(
+      1,
+      Math.round(partial?.maxTradesPerBox ?? base.maxTradesPerBox)
+    ),
+    maxOpenTrades: Math.max(
+      1,
+      Math.round(partial?.maxOpenTrades ?? base.maxOpenTrades)
+    ),
+    noEntryBeforeHHMM,
+    noEntryHHMM,
+    exitAllHHMM,
+    noNewEntriesAfterIstMinutes:
+      partial?.noNewEntriesAfterIstMinutes !== undefined
+        ? Math.round(partial.noNewEntriesAfterIstMinutes)
+        : hhmmToMinutes(noEntryHHMM),
+    squareOffIstMinutes:
+      partial?.squareOffIstMinutes !== undefined
+        ? Math.round(partial.squareOffIstMinutes)
+        : hhmmToMinutes(exitAllHHMM),
     commissionPerTradeInr: Math.max(
       0,
       Number(partial?.commissionPerTradeInr ?? base.commissionPerTradeInr)
@@ -219,7 +332,10 @@ export function sanitizeOrderBlockConfig(
   };
 }
 
-export function computeAtrSeries(candles: FOCandle[], period: number): Array<number | null> {
+export function computeAtrSeries(
+  candles: FOCandle[],
+  period: number
+): Array<number | null> {
   const out: Array<number | null> = new Array(candles.length).fill(null);
   if (candles.length < period) return out;
   const trs: number[] = candles.map((c, i) => {
@@ -241,7 +357,10 @@ export function computeAtrSeries(candles: FOCandle[], period: number): Array<num
   return out;
 }
 
-export function computeEmaSeries(candles: FOCandle[], period: number): Array<number | null> {
+export function computeEmaSeries(
+  candles: FOCandle[],
+  period: number
+): Array<number | null> {
   const out: Array<number | null> = new Array(candles.length).fill(null);
   if (candles.length < period) return out;
   let sum = 0;
@@ -340,7 +459,6 @@ export function detectOrderBlocksForTimeframe(params: {
       low: round2(prev.low),
       high: round2(prev.high),
       formedAtIso: curr.timestampIso,
-      // Non-repainting: box becomes tradeable only after formation candle closes
       activeFromMs: formedMs + tfMs,
       expiresAtMs: formedMs + tfMs * (params.config.boxExtendBars + 1),
       ema20AtFormation: ema20 !== null ? round2(ema20) : null,
@@ -375,9 +493,13 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
 }): FOOrderBlockEvaluationResult {
   const cfg = sanitizeOrderBlockConfig(params.config);
   const candles15m = getClosedCandles(params.candlesByTimeframe["15m"] ?? []);
+  const ema15mSeries = computeEmaSeries(candles15m, cfg.emaPeriod);
 
   const ema20ByTimeframe: Record<FOOrderBlockTimeframe, number | null> = {
-    "15m": null,
+    "15m":
+      ema15mSeries.length > 0 && ema15mSeries[ema15mSeries.length - 1] !== null
+        ? round2(ema15mSeries[ema15mSeries.length - 1]!)
+        : null,
     "1H": null,
     "4H": null,
   };
@@ -403,6 +525,9 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
   const trades: FOOrderBlockTrade[] = [];
   let openTrade: FOOrderBlockTrade | null = null;
   let openTradeEntryBarIdx = -1;
+  let openTradeInitialRisk = 0;
+
+  const noEntryBeforeMins = hhmmToMinutes(cfg.noEntryBeforeHHMM);
 
   const closeOpenTrade = (
     trade: FOOrderBlockTrade,
@@ -449,7 +574,6 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
       const box = { ...candidateBoxes[nextBoxIdx] };
       nextBoxIdx += 1;
 
-      // Enforce max 5 live boxes per side per timeframe (evict oldest)
       const sameBucket = liveBoxes.filter(
         (b) =>
           b.status === "LIVE" &&
@@ -464,7 +588,7 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
       allSimulatedBoxes.push(box);
     }
 
-    // 2. Manage open position exits (SL, TP, or 15:15 IST square-off)
+    // 2. Manage open position exits (SL, TP, 1:1 breakeven trail, or 15:15 IST square-off)
     if (openTrade && i > openTradeEntryBarIdx) {
       let exited: FOOrderBlockTrade | null = null;
       if (openTrade.direction === "BUY") {
@@ -473,7 +597,7 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
             openTrade,
             openTrade.stopLossPrice,
             c.timestampIso,
-            "STOP_LOSS_HIT"
+            openTrade.breakevenMoved ? "BREAKEVEN_STOP_HIT" : "STOP_LOSS_HIT"
           );
         } else if (c.high >= openTrade.targetPrice) {
           exited = closeOpenTrade(
@@ -482,6 +606,14 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
             c.timestampIso,
             "TARGET_HIT"
           );
+        } else if (
+          cfg.breakevenAtRR > 0 &&
+          !openTrade.breakevenMoved &&
+          openTradeInitialRisk > 0 &&
+          c.high >= openTrade.entryPrice + openTradeInitialRisk * cfg.breakevenAtRR
+        ) {
+          openTrade.stopLossPrice = openTrade.entryPrice;
+          openTrade.breakevenMoved = true;
         }
       } else {
         if (c.high >= openTrade.stopLossPrice) {
@@ -489,7 +621,7 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
             openTrade,
             openTrade.stopLossPrice,
             c.timestampIso,
-            "STOP_LOSS_HIT"
+            openTrade.breakevenMoved ? "BREAKEVEN_STOP_HIT" : "STOP_LOSS_HIT"
           );
         } else if (c.low <= openTrade.targetPrice) {
           exited = closeOpenTrade(
@@ -498,6 +630,14 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
             c.timestampIso,
             "TARGET_HIT"
           );
+        } else if (
+          cfg.breakevenAtRR > 0 &&
+          !openTrade.breakevenMoved &&
+          openTradeInitialRisk > 0 &&
+          c.low <= openTrade.entryPrice - openTradeInitialRisk * cfg.breakevenAtRR
+        ) {
+          openTrade.stopLossPrice = openTrade.entryPrice;
+          openTrade.breakevenMoved = true;
         }
       }
 
@@ -514,11 +654,15 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
         trades[trades.length - 1] = exited;
         openTrade = null;
         openTradeEntryBarIdx = -1;
+        openTradeInitialRisk = 0;
       }
     }
 
-    // 3. Expire / invalidate boxes & check touch + reversal entries
+    // 3. Expire / invalidate boxes & check touch + rejection reversal entries
     const prev15m = i > 0 ? candles15m[i - 1] : null;
+    const emaNow = ema15mSeries[i] ?? null;
+    const ema3Ago = i >= 3 ? ema15mSeries[i - 3] ?? null : null;
+
     for (const box of liveBoxes) {
       if (box.status !== "LIVE") continue;
 
@@ -527,7 +671,6 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
         continue;
       }
 
-      // Invalidate when 15m candle closes beyond far side of the OB box
       if (
         (box.side === "Bull" && c.close < box.low) ||
         (box.side === "Bear" && c.close > box.high)
@@ -536,18 +679,17 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
         continue;
       }
 
-      // Record touch of the live box
       const touched = c.low <= box.high && c.high >= box.low;
       if (touched && box.touchCandleIndex === null) {
         box.touchedAtMs = barMs;
         box.touchCandleIndex = i;
       }
 
-      // Check entry eligibility on touch candle or within next 3 candles
       const withinReversalWindow =
         box.touchCandleIndex !== null &&
         i - box.touchCandleIndex <= cfg.reversalWindowCandles;
       const canEnterTime =
+        ist.minutesOfDay >= noEntryBeforeMins &&
         ist.minutesOfDay <= cfg.noNewEntriesAfterIstMinutes &&
         ist.minutesOfDay < cfg.squareOffIstMinutes;
 
@@ -558,14 +700,41 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
         openTrade === null &&
         prev15m !== null
       ) {
+        // Strict EMA(20) trend & slope alignment gate
+        if (cfg.onlyTrendAligned) {
+          if (emaNow === null || ema3Ago === null) continue;
+          const bullEmaOk = c.close > emaNow && emaNow > ema3Ago;
+          const bearEmaOk = c.close < emaNow && emaNow < ema3Ago;
+          if (box.side === "Bull" && !bullEmaOk) continue;
+          if (box.side === "Bear" && !bearEmaOk) continue;
+        }
+
+        const candleRange = c.high - c.low;
+        const candleBody = Math.abs(c.close - c.open);
+        const lowerWick = Math.min(c.open, c.close) - c.low;
+        const upperWick = c.high - Math.max(c.open, c.close);
+
+        const bullRejectionOk =
+          !cfg.requireRejectionCandle ||
+          (c.close > box.low &&
+            candleRange > 0 &&
+            (lowerWick >= 0.4 * candleRange || candleBody > 0.5 * candleRange));
+        const bearRejectionOk =
+          !cfg.requireRejectionCandle ||
+          (c.close < box.high &&
+            candleRange > 0 &&
+            (upperWick >= 0.4 * candleRange || candleBody > 0.5 * candleRange));
+
         const isBullReversal =
           box.side === "Bull" &&
           prev15m.close < prev15m.open &&
-          c.close > c.open;
+          c.close > c.open &&
+          bullRejectionOk;
         const isBearReversal =
           box.side === "Bear" &&
           prev15m.close > prev15m.open &&
-          c.close < c.open;
+          c.close < c.open &&
+          bearRejectionOk;
 
         if (isBullReversal || isBearReversal) {
           const direction: "BUY" | "SELL" = isBullReversal ? "BUY" : "SELL";
@@ -597,6 +766,8 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
               entryTimeIso: c.timestampIso,
               entryPrice,
               stopLossPrice: slPrice,
+              initialStopLossPrice: slPrice,
+              breakevenMoved: false,
               targetPrice: tpPrice,
               quantity: qty,
               status: "OPEN",
@@ -605,15 +776,14 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
               exitReason: null,
               grossPnlInr: 0,
               commissionInr: cfg.commissionPerTradeInr,
-              slippageCostInr: round2(
-                Math.abs(entryPrice - c.close) * qty
-              ),
+              slippageCostInr: round2(Math.abs(entryPrice - c.close) * qty),
               netPnlInr: 0,
             };
 
             trades.push(newTrade);
             openTrade = newTrade;
             openTradeEntryBarIdx = i;
+            openTradeInitialRisk = riskPerUnit;
           }
         }
       }
@@ -681,7 +851,11 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
       totalSlippageInr,
       netPnlInr,
       profitFactor:
-        grossLossAbs > 0 ? round2(grossProfit / grossLossAbs) : grossProfit > 0 ? 99 : 0,
+        grossLossAbs > 0
+          ? round2(grossProfit / grossLossAbs)
+          : grossProfit > 0
+            ? 99
+            : 0,
       maxDrawdownInr: round2(maxDrawdownInr),
     },
     safetyInvariants: {
@@ -692,4 +866,3 @@ export function evaluateMultiTfOrderBlockStrategy(params: {
     },
   };
 }
-

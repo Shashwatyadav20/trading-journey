@@ -86,6 +86,7 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
     const res = evaluateMultiTfOrderBlockStrategy({
       symbol: "NIFTY",
       candlesByTimeframe: { "15m": candles15m, "1H": [], "4H": [] },
+      config: { use15m: true },
     });
 
     expect(res.liveBoxes.filter((b) => b.side === "Bull").length).toBeLessThanOrEqual(5);
@@ -98,11 +99,12 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
     const invRes = evaluateMultiTfOrderBlockStrategy({
       symbol: "NIFTY",
       candlesByTimeframe: { "15m": candles15m, "1H": [], "4H": [] },
+      config: { use15m: true },
     });
     expect(invRes.liveBoxes.filter((b) => b.side === "Bull").length).toBe(0);
   });
 
-  it("3. Enters BUY on touch + green-after-red reversal, sets 0.05% SL buffer & 1:2 TP, applies fees/slippage, and squares off at 15:15 IST", () => {
+  it("3. Enters BUY on touch + green-after-red reversal, sets 0.12% SL buffer & 1:2 TP, applies fees/slippage, and squares off at 15:15 IST", () => {
     // 2026-12-11 is Friday (NSE regular weekday)
     // 20 warm-up bars ending before 09:30 IST on 2026-12-11
     const warmupStartIso = "2026-12-10T22:15:00.000Z";
@@ -118,7 +120,7 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
 
     // 10:00 IST: red candle touches Bull OB [23990, 24015]
     bars.push(makeBar("2026-12-11T04:30:00.000Z", 24060, 24065, 24005, 24010));
-    // 10:15 IST: green reversal candle closing after red -> BUY on close (24040)
+    // 10:15 IST: green reversal candle closing after red -> BUY on close (24040), body=28, range=35 (>0.5)
     bars.push(makeBar("2026-12-11T04:45:00.000Z", 24012, 24045, 24010, 24040));
     // 15:15 IST square-off bar (09:30 UTC open -> 15:15 IST close)
     bars.push(makeBar("2026-12-11T09:30:00.000Z", 24040, 24060, 24035, 24055));
@@ -126,15 +128,15 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
     const res = evaluateMultiTfOrderBlockStrategy({
       symbol: "NIFTY",
       candlesByTimeframe: { "15m": bars, "1H": [], "4H": [] },
-      config: { slippageBps: 0, commissionPerTradeInr: 40 },
+      config: { use15m: true, slippageBps: 0, commissionPerTradeInr: 40 },
     });
 
     expect(res.trades.length).toBe(1);
     const trade = res.trades[0];
     expect(trade.direction).toBe("BUY");
     expect(trade.entryPrice).toBe(24040);
-    expect(trade.stopLossPrice).toBeCloseTo(23990 * (1 - 0.0005), 2);
-    const expectedRisk = 24040 - trade.stopLossPrice;
+    expect(trade.initialStopLossPrice).toBeCloseTo(23990 * (1 - 0.0012), 2);
+    const expectedRisk = 24040 - trade.initialStopLossPrice;
     expect(trade.targetPrice).toBeCloseTo(24040 + expectedRisk * 2, 1);
     expect(trade.exitReason).toBe("SESSION_SQUARE_OFF_1515_IST");
     expect(trade.commissionInr).toBe(40);
@@ -144,7 +146,7 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
     expect(res.safetyInvariants.realBrokerOrders).toBe(0);
   });
 
-  it("4. Blocks new entries after 14:45 IST", () => {
+  it("4. Blocks new entries before 09:45 IST and after 14:30 IST", () => {
     const warmupStartIso = "2026-12-10T22:15:00.000Z";
     const bars: FOCandle[] = [];
     for (let i = 0; i < 20; i++) {
@@ -155,16 +157,82 @@ describe("15m / 1H / 4H Order Block + EMA 20 F&O Strategy", () => {
     bars.push(makeBar("2026-12-11T03:45:00.000Z", 24010, 24015, 23990, 23995));
     bars.push(makeBar("2026-12-11T04:00:00.000Z", 23996, 24080, 23994, 24075));
 
-    // Touch & green reversal at 14:45-15:00 IST (09:15 UTC open -> 15:00 IST close > 14:45 IST)
-    bars.push(makeBar("2026-12-11T09:00:00.000Z", 24050, 24055, 24005, 24010));
-    bars.push(makeBar("2026-12-11T09:15:00.000Z", 24012, 24045, 24010, 24040));
+    // Touch & green reversal at 14:30-14:45 IST (09:00 UTC open -> 14:45 IST close >= 14:30 IST)
+    bars.push(makeBar("2026-12-11T08:45:00.000Z", 24050, 24055, 24005, 24010));
+    bars.push(makeBar("2026-12-11T09:00:00.000Z", 24012, 24045, 24010, 24040));
 
     const res = evaluateMultiTfOrderBlockStrategy({
       symbol: "NIFTY",
       candlesByTimeframe: { "15m": bars, "1H": [], "4H": [] },
+      config: { use15m: true },
     });
 
     expect(res.trades.length).toBe(0);
+  });
+
+  it("5. Defaults use15m to false so 15m-only OBs do not trigger trades unless enabled", () => {
+    const warmupStartIso = "2026-12-10T22:15:00.000Z";
+    const bars: FOCandle[] = [];
+    for (let i = 0; i < 20; i++) {
+      bars.push(
+        makeBar(addMinutesIso(warmupStartIso, i * 15), 24000, 24010, 23990, 24002)
+      );
+    }
+    bars.push(makeBar("2026-12-11T03:45:00.000Z", 24010, 24015, 23990, 23995));
+    bars.push(makeBar("2026-12-11T04:00:00.000Z", 23996, 24080, 23994, 24075));
+    bars.push(makeBar("2026-12-11T04:30:00.000Z", 24060, 24065, 24005, 24010));
+    bars.push(makeBar("2026-12-11T04:45:00.000Z", 24012, 24045, 24010, 24040));
+
+    const defaultRes = evaluateMultiTfOrderBlockStrategy({
+      symbol: "NIFTY",
+      candlesByTimeframe: { "15m": bars, "1H": [], "4H": [] },
+    });
+    expect(defaultRes.config.use15m).toBe(false);
+    expect(defaultRes.config.onlyTrendAligned).toBe(true);
+    expect(defaultRes.config.impulseAtrMultiplier).toBe(2.0);
+    expect(defaultRes.trades.length).toBe(0);
+  });
+
+  it("6. Enforces strict EMA(20) + slope gate and rejection candle confirmation, plus 1:1 breakeven trail", () => {
+    const warmupStartIso = "2026-12-10T22:15:00.000Z";
+    const bars: FOCandle[] = [];
+    for (let i = 0; i < 20; i++) {
+      bars.push(
+        makeBar(addMinutesIso(warmupStartIso, i * 15), 24000, 24010, 23990, 24002)
+      );
+    }
+    bars.push(makeBar("2026-12-11T03:45:00.000Z", 24010, 24015, 23990, 23995));
+    bars.push(makeBar("2026-12-11T04:00:00.000Z", 23996, 24080, 23994, 24075));
+    // Touch bar
+    bars.push(makeBar("2026-12-11T04:30:00.000Z", 24060, 24065, 24005, 24010));
+    // Weak green candle (body 2 / range 50 = 0.04 < 0.5, lowerWick 2 < 0.4*50) -> rejected by requireRejectionCandle
+    bars.push(makeBar("2026-12-11T04:45:00.000Z", 24012, 24060, 24010, 24014));
+
+    const weakRes = evaluateMultiTfOrderBlockStrategy({
+      symbol: "NIFTY",
+      candlesByTimeframe: { "15m": bars, "1H": [], "4H": [] },
+      config: { use15m: true, requireRejectionCandle: true },
+    });
+    expect(weakRes.trades.length).toBe(0);
+
+    // Replace last bar with strong lower-wick rejection candle (lowerWick=25 / range=45 >= 0.4)
+    const beBars = bars.slice(0, -1);
+    beBars.push(makeBar("2026-12-11T04:45:00.000Z", 24035, 24045, 24000, 24040));
+    // Next bar hits 1:1 R:R (entry 24040, SL ~23961.21, risk ~78.79 => 1R ~24118.8) -> moves SL to breakeven (24040)
+    beBars.push(makeBar("2026-12-11T05:00:00.000Z", 24042, 24130, 24041, 24100));
+    // Next bar pulls back to entryPrice (24040) -> exits via BREAKEVEN_STOP_HIT
+    beBars.push(makeBar("2026-12-11T05:15:00.000Z", 24095, 24100, 24035, 24050));
+
+    const beRes = evaluateMultiTfOrderBlockStrategy({
+      symbol: "NIFTY",
+      candlesByTimeframe: { "15m": beBars, "1H": [], "4H": [] },
+      config: { use15m: true, requireRejectionCandle: true, breakevenAtRR: 1.0, slippageBps: 0 },
+    });
+    expect(beRes.trades.length).toBe(1);
+    expect(beRes.trades[0].breakevenMoved).toBe(true);
+    expect(beRes.trades[0].stopLossPrice).toBe(beRes.trades[0].entryPrice);
+    expect(beRes.trades[0].exitReason).toBe("BREAKEVEN_STOP_HIT");
+    expect(beRes.trades[0].exitPrice).toBe(beRes.trades[0].entryPrice);
   });
 });
 

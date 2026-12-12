@@ -63,6 +63,20 @@ export default function FOOrderBlockEmaView() {
     setConfig((prev) => ({ ...prev, [key]: v }));
   };
 
+  const updateBool = (
+    key: "use15m" | "use1H" | "use4H" | "onlyTrendAligned" | "requireRejectionCandle",
+    checked: boolean
+  ) => {
+    setConfig((prev) => {
+      const next = { ...prev, [key]: checked };
+      const timeframes: ("15m" | "1H" | "4H")[] = [];
+      if (next.use15m) timeframes.push("15m");
+      if (next.use1H) timeframes.push("1H");
+      if (next.use4H) timeframes.push("4H");
+      return { ...next, timeframes };
+    });
+  };
+
   return (
     <div className="space-y-4">
       {/* Header & Symbol Switcher */}
@@ -75,7 +89,7 @@ export default function FOOrderBlockEmaView() {
             </span>
           </h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Closed candles only · No 5m/LTF · No volume filter · Entry on touch + reversal within {config.reversalWindowCandles} bars · Square off 15:15 IST
+            Closed candles only · No 5m/LTF · No volume filter · Entry {config.noEntryBeforeHHMM}–{config.noEntryHHMM} IST · Square off {config.exitAllHHMM} IST · BE @{config.breakevenAtRR}R
           </p>
         </div>
 
@@ -231,6 +245,90 @@ export default function FOOrderBlockEmaView() {
               onChange={(e) => updateNum("capitalPerTradeInr", e.target.value)}
               className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-100"
             />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400 block">Breakeven @ R:R</span>
+            <input
+              type="number"
+              step="0.1"
+              value={config.breakevenAtRR}
+              onChange={(e) => updateNum("breakevenAtRR", e.target.value)}
+              className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-100"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400 block">No Entry Before</span>
+            <input
+              type="number"
+              value={config.noEntryBeforeHHMM}
+              onChange={(e) => updateNum("noEntryBeforeHHMM", e.target.value)}
+              className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-100"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400 block">No Entry After</span>
+            <input
+              type="number"
+              value={config.noEntryHHMM}
+              onChange={(e) => updateNum("noEntryHHMM", e.target.value)}
+              className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-100"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400 block">Exit All HHMM</span>
+            <input
+              type="number"
+              value={config.exitAllHHMM}
+              onChange={(e) => updateNum("exitAllHHMM", e.target.value)}
+              className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-100"
+            />
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-slate-800/70 text-[11px] text-slate-300">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.use15m}
+              onChange={(e) => updateBool("use15m", e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>15m OB</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.use1H}
+              onChange={(e) => updateBool("use1H", e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>1H OB</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.use4H}
+              onChange={(e) => updateBool("use4H", e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>4H OB</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.onlyTrendAligned}
+              onChange={(e) => updateBool("onlyTrendAligned", e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>EMA20 Trend + Slope</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.requireRejectionCandle}
+              onChange={(e) => updateBool("requireRejectionCandle", e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>Rejection Candle</span>
           </label>
         </div>
       </div>
