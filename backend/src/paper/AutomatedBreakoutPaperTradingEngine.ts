@@ -3077,6 +3077,17 @@ export class AutomatedBreakoutPaperTradingEngine {
       pos.targetPrice ??
       round2(pos.entryPrice + Math.abs(pos.entryPrice - pos.stopLossPrice) * 2);
 
+    const diffPerUnit =
+      pos.side === "SHORT" ? pos.entryPrice - ltp : ltp - pos.entryPrice;
+    const computedUnrealizedPnlInr =
+      ltp > 0 && pos.entryPrice > 0
+        ? round2(diffPerUnit * pos.quantity)
+        : pos.unrealizedPnlInr;
+    const computedUnrealizedPnlPct =
+      ltp > 0 && pos.entryPrice > 0
+        ? round2((diffPerUnit / pos.entryPrice) * 100)
+        : pos.unrealizedPnlPct;
+
     const slDistInr = round2(Math.abs(ltp - pos.stopLossPrice));
     const slDistPct = ltp > 0 ? round2((slDistInr / ltp) * 100) : 0;
     const tpDistInr = round2(Math.abs(target - ltp));
@@ -3141,8 +3152,8 @@ export class AutomatedBreakoutPaperTradingEngine {
       allocatedCapitalInr: pos.allocatedCapitalInr,
       riskAtStopInr: pos.riskExposureInr,
       riskAtStopPct: pos.riskExposurePct,
-      unrealizedPnlInr: pos.unrealizedPnlInr,
-      unrealizedPnlPct: pos.unrealizedPnlPct,
+      unrealizedPnlInr: computedUnrealizedPnlInr,
+      unrealizedPnlPct: computedUnrealizedPnlPct,
       stopLossDistanceInr: slDistInr,
       stopLossDistancePct: slDistPct,
       targetDistanceInr: tpDistInr,

@@ -33,6 +33,14 @@ import {
   authenticatedFetch,
   ApiClientError,
 } from "../../lib/auth/authenticatedFetch";
+
+function isNseRegularMarketHoursIST(nowMs = Date.now()): boolean {
+  const ist = new Date(nowMs + 5.5 * 60 * 60 * 1000);
+  const dow = ist.getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+}
 import { dashboardDataStore } from "../../lib/stores/dashboardDataStore";
 import {
   PHASE15_BROKER_EXECUTION,
@@ -621,14 +629,96 @@ export function DedicatedPaperTradingDeskView({
           `Failed to load Paper Trading Desk snapshot (HTTP ${res.status})`
         );
       }
+      const nextPositions = json.snapshot.openPaperPositions ?? [];
+      let mergedSnapshot = json.snapshot;
+
+      if (mode === "MARKET_DATA" && nextPositions.length > 0) {
+        try {
+          const symbols = Array.from(new Set(nextPositions.map((p) => p.symbol)));
+          const qRes = await authenticatedFetch("/api/ai/visible-quotes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ symbols }),
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (qRes.ok) {
+            const qJson = (await qRes.json()) as {
+              quotes?: Array<{
+                symbol: string;
+                ltp: number | null;
+                dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+                quoteTimestampIso?: string | null;
+              }>;
+            };
+            const quoteMap = new Map(
+              (qJson.quotes ?? []).map((q) => [q.symbol.toUpperCase(), q])
+            );
+            const reconciledPositions = nextPositions.map((pos) => {
+              const q = quoteMap.get(pos.symbol.toUpperCase());
+              if (!q || typeof q.ltp !== "number" || q.ltp <= 0) return pos;
+              const livePrice = Math.round(q.ltp * 100) / 100;
+              const diffPerUnit =
+                pos.side === "SHORT"
+                  ? pos.entryPrice - livePrice
+                  : livePrice - pos.entryPrice;
+              const unrealizedPnlInr =
+                Math.round(diffPerUnit * pos.quantity * 100) / 100;
+              const unrealizedPnlPct =
+                pos.entryPrice > 0
+                  ? Math.round((diffPerUnit / pos.entryPrice) * 10000) / 100
+                  : 0;
+              const currentMarketValueInr =
+                Math.round(livePrice * pos.quantity * 100) / 100;
+              return {
+                ...pos,
+                currentMarketPrice: livePrice,
+                lastReliablePrice: livePrice,
+                lastUpdatedIso: q.quoteTimestampIso ?? pos.lastUpdatedIso,
+                currentMarketValueInr,
+                unrealizedPnlInr,
+                unrealizedPnlPct,
+                dataFreshness:
+                  q.dataFreshness === "FRESH"
+                    ? "FRESH"
+                    : q.dataFreshness === "STALE"
+                      ? "DATA_STALE"
+                      : pos.dataFreshness,
+              };
+            });
+            const totalUnrealized =
+              Math.round(
+                reconciledPositions.reduce((s, p) => s + p.unrealizedPnlInr, 0) *
+                  100
+              ) / 100;
+            mergedSnapshot = {
+              ...json.snapshot,
+              openPaperPositions: reconciledPositions,
+              performance: {
+                ...json.snapshot.performance,
+                unrealizedPnlInr: totalUnrealized,
+                currentEquityInr:
+                  Math.round(
+                    (json.snapshot.performance.accountBalanceInr +
+                      totalUnrealized) *
+                      100
+                  ) / 100,
+              },
+            };
+          }
+        } catch {
+          // Preserve backend snapshot prices if visible-quotes fails
+        }
+      }
+
       setErrorOnce(null);
       setHasLoadedData(true);
       setLastManualRefreshIso(new Date().toISOString());
-      const hasStalePos = (json.snapshot.openPaperPositions ?? []).some(
+      const hasStalePos = (mergedSnapshot.openPaperPositions ?? []).some(
         (p) => p.dataFreshness !== "FRESH"
       );
       setDataStatus(hasStalePos ? "STALE" : "LOADED");
-      applyIncomingPayload(json);
+      applyIncomingPayload({ ...json, snapshot: mergedSnapshot });
     } catch (err: unknown) {
       const msg =
         err instanceof Error && err.name === "AbortError"
@@ -651,8 +741,17 @@ export function DedicatedPaperTradingDeskView({
     }
   };
 
-  // Manual-only mode: no automatic initial fetch, no setInterval polling,
-  // no automatic SSE/WebSocket reconnect, and no tab-visibility/focus refetch.
+  // Automatic live quote polling: 10s during NSE regular hours (09:15–15:30 IST Mon–Fri),
+  // 60s outside regular hours, while keeping manual refresh buttons active.
+  useEffect(() => {
+    void fetchPaperDeskSnapshot("MARKET_DATA");
+    const pollMs = isNseRegularMarketHoursIST() ? 10_000 : 60_000;
+    const timer = setInterval(() => {
+      void fetchPaperDeskSnapshot("MARKET_DATA");
+    }, pollMs);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleAverageOpenPosition = async (pos: Phase15EnrichedOpenPosition) => {
     setActionLoading(true);
@@ -1134,12 +1233,18 @@ export function DedicatedPaperTradingDeskView({
             )}
           </div>
 
-          {/* Phase 26.2.24 — Manual-Only Mode & Sync Timestamp Indicator */}
+          {/* Live NSE Feed / Delayed Status Badge & IST Sync Timestamp */}
           <span
             data-testid="phase26224-manual-mode-badge"
-            className="px-2.5 py-1 rounded-lg border font-bold bg-indigo-500/15 text-indigo-300 border-indigo-500/40"
+            className={`px-2.5 py-1 rounded-lg border font-bold ${
+              isNseRegularMarketHoursIST() && dataStatus === "LOADED"
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                : "bg-indigo-500/15 text-indigo-300 border-indigo-500/40"
+            }`}
           >
-            MANUAL MODE — AUTO REFRESH DISABLED
+            {isNseRegularMarketHoursIST() && dataStatus === "LOADED"
+              ? "LIVE NSE FEED (10s AUTO)"
+              : "1M DELAYED / LAST CLOSE (60s AUTO)"}
           </span>
 
           <div

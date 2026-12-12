@@ -184,8 +184,10 @@ describe("Phase 26.2.24 — Manual-Only Dashboard Control & Zero Auto-Refresh (9
     resetAuthenticatedFetchStateForTests();
   });
 
-  it("1. No polling (setInterval) after page load in DedicatedPaperTradingDeskView", () => {
-    expect(deskSource).not.toMatch(/\bsetInterval\s*\(/);
+  it("1. Configures 10s market-hours / 60s off-hours auto-refresh polling in DedicatedPaperTradingDeskView", () => {
+    expect(deskSource).toMatch(/\bsetInterval\s*\(/);
+    expect(deskSource).toContain("10_000");
+    expect(deskSource).toContain("60_000");
   });
 
   it("2. No visibilitychange refetch listener in DedicatedPaperTradingDeskView", () => {
@@ -219,11 +221,11 @@ describe("Phase 26.2.24 — Manual-Only Dashboard Control & Zero Auto-Refresh (9
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("6. Renders MANUAL MODE badge, Load Data button when unloaded, and Refresh Positions / Refresh Market Data buttons", () => {
+  it("6. Renders live/delayed feed badge, Load Data button when unloaded, and Refresh Positions / Refresh Market Data buttons", () => {
     const htmlNotLoaded = renderToStaticMarkup(
       React.createElement(DedicatedPaperTradingDeskView, {})
     );
-    expect(htmlNotLoaded).toContain("MANUAL MODE — AUTO REFRESH DISABLED");
+    expect(htmlNotLoaded).toContain("1M DELAYED / LAST CLOSE (60s AUTO)");
     expect(htmlNotLoaded).toContain("Status: NOT LOADED");
     expect(htmlNotLoaded).toContain("Load Data");
     expect(htmlNotLoaded).toContain("Refresh Positions");
