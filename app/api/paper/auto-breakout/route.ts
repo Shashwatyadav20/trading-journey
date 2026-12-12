@@ -33,6 +33,8 @@ export async function handleAutoBreakoutGet(
     const snapshot = automatedBreakoutPaperTradingEngine.getSnapshotForUser(
       authUser.userId
     );
+    const legacySystemPositions =
+      automatedBreakoutPaperTradingEngine.getLegacyNullOwnerOpenPositions();
     aiStockPatternAndPaperTradeEngine.updateAutomationControls({
       autoPaperTradeEnabled: snapshot.autoPaperTradingEnabled,
       entriesPaused: snapshot.entriesPaused,
@@ -47,6 +49,7 @@ export async function handleAutoBreakoutGet(
       brokerExecution: false,
       realBrokerOrders: 0,
       snapshot,
+      legacySystemPositions,
       scannerControls,
       fiveMinuteObservation: fiveMinuteObservationScheduler.getStatus(),
       intradaySeriesBySymbol: livePaperMarketFeedService.getIntradaySeriesMap(),

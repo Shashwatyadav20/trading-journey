@@ -365,6 +365,9 @@ export function DedicatedPaperTradingDeskView({
     return null;
   });
   const [isTradeModalOpen, setIsTradeModalOpen] = useState<boolean>(false);
+  const [legacySystemPositions, setLegacySystemPositions] = useState<
+    Phase15EnrichedOpenPosition[]
+  >([]);
 
   const [intradaySeriesBySymbol, setIntradaySeriesBySymbol] = useState<
     Record<string, PaperChartPricePoint[]>
@@ -630,11 +633,81 @@ export function DedicatedPaperTradingDeskView({
         );
       }
       const nextPositions = json.snapshot.openPaperPositions ?? [];
-      let mergedSnapshot = json.snapshot;
+      const nextLegacyPositions = Array.isArray(
+        (json as { legacySystemPositions?: Phase15EnrichedOpenPosition[] })
+          .legacySystemPositions
+      )
+        ? ((json as { legacySystemPositions?: Phase15EnrichedOpenPosition[] })
+            .legacySystemPositions as Phase15EnrichedOpenPosition[])
+        : [];
 
-      if (mode === "MARKET_DATA" && nextPositions.length > 0) {
+      const reconcileWithQuotes = (
+        list: Phase15EnrichedOpenPosition[],
+        quoteMap: Map<
+          string,
+          {
+            symbol: string;
+            ltp: number | null;
+            dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+            quoteTimestampIso?: string | null;
+          }
+        >
+      ): Phase15EnrichedOpenPosition[] =>
+        list.map((pos) => {
+          const q = quoteMap.get(pos.symbol.toUpperCase());
+          const fallbackPrice =
+            pos.currentMarketPrice > 0
+              ? pos.currentMarketPrice
+              : pos.lastReliablePrice > 0
+                ? pos.lastReliablePrice
+                : pos.entryPrice;
+          const livePrice =
+            q && typeof q.ltp === "number" && q.ltp > 0
+              ? Math.round(q.ltp * 100) / 100
+              : fallbackPrice;
+          const diffPerUnit =
+            pos.side === "SHORT"
+              ? pos.entryPrice - livePrice
+              : livePrice - pos.entryPrice;
+          const unrealizedPnlInr =
+            Math.round(diffPerUnit * pos.quantity * 100) / 100;
+          const unrealizedPnlPct =
+            pos.entryPrice > 0
+              ? Math.round((diffPerUnit / pos.entryPrice) * 10000) / 100
+              : 0;
+          const currentMarketValueInr =
+            Math.round(livePrice * pos.quantity * 100) / 100;
+          return {
+            ...pos,
+            currentMarketPrice: livePrice,
+            lastReliablePrice: livePrice,
+            lastUpdatedIso: q?.quoteTimestampIso ?? pos.lastUpdatedIso,
+            currentMarketValueInr,
+            unrealizedPnlInr,
+            unrealizedPnlPct,
+            dataFreshness:
+              q?.dataFreshness === "FRESH"
+                ? "FRESH"
+                : q?.dataFreshness === "STALE"
+                  ? "DATA_STALE"
+                  : pos.dataFreshness,
+          };
+        });
+
+      let quoteMap = new Map<
+        string,
+        {
+          symbol: string;
+          ltp: number | null;
+          dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+          quoteTimestampIso?: string | null;
+        }
+      >();
+
+      const allForQuotes = [...nextPositions, ...nextLegacyPositions];
+      if (mode === "MARKET_DATA" && allForQuotes.length > 0) {
         try {
-          const symbols = Array.from(new Set(nextPositions.map((p) => p.symbol)));
+          const symbols = Array.from(new Set(allForQuotes.map((p) => p.symbol)));
           const qRes = await authenticatedFetch("/api/ai/visible-quotes", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -651,70 +724,47 @@ export function DedicatedPaperTradingDeskView({
                 quoteTimestampIso?: string | null;
               }>;
             };
-            const quoteMap = new Map(
+            quoteMap = new Map(
               (qJson.quotes ?? []).map((q) => [q.symbol.toUpperCase(), q])
             );
-            const reconciledPositions = nextPositions.map((pos) => {
-              const q = quoteMap.get(pos.symbol.toUpperCase());
-              if (!q || typeof q.ltp !== "number" || q.ltp <= 0) return pos;
-              const livePrice = Math.round(q.ltp * 100) / 100;
-              const diffPerUnit =
-                pos.side === "SHORT"
-                  ? pos.entryPrice - livePrice
-                  : livePrice - pos.entryPrice;
-              const unrealizedPnlInr =
-                Math.round(diffPerUnit * pos.quantity * 100) / 100;
-              const unrealizedPnlPct =
-                pos.entryPrice > 0
-                  ? Math.round((diffPerUnit / pos.entryPrice) * 10000) / 100
-                  : 0;
-              const currentMarketValueInr =
-                Math.round(livePrice * pos.quantity * 100) / 100;
-              return {
-                ...pos,
-                currentMarketPrice: livePrice,
-                lastReliablePrice: livePrice,
-                lastUpdatedIso: q.quoteTimestampIso ?? pos.lastUpdatedIso,
-                currentMarketValueInr,
-                unrealizedPnlInr,
-                unrealizedPnlPct,
-                dataFreshness:
-                  q.dataFreshness === "FRESH"
-                    ? "FRESH"
-                    : q.dataFreshness === "STALE"
-                      ? "DATA_STALE"
-                      : pos.dataFreshness,
-              };
-            });
-            const totalUnrealized =
-              Math.round(
-                reconciledPositions.reduce((s, p) => s + p.unrealizedPnlInr, 0) *
-                  100
-              ) / 100;
-            mergedSnapshot = {
-              ...json.snapshot,
-              openPaperPositions: reconciledPositions,
-              performance: {
-                ...json.snapshot.performance,
-                unrealizedPnlInr: totalUnrealized,
-                currentEquityInr:
-                  Math.round(
-                    (json.snapshot.performance.accountBalanceInr +
-                      totalUnrealized) *
-                      100
-                  ) / 100,
-              },
-            };
           }
         } catch {
           // Preserve backend snapshot prices if visible-quotes fails
         }
       }
 
+      const reconciledUserPositions = reconcileWithQuotes(nextPositions, quoteMap);
+      const reconciledLegacyPositions = reconcileWithQuotes(
+        nextLegacyPositions,
+        quoteMap
+      );
+      setLegacySystemPositions(reconciledLegacyPositions);
+
+      const totalUnrealized =
+        Math.round(
+          reconciledUserPositions.reduce(
+            (s, p) => s + p.unrealizedPnlInr,
+            0
+          ) * 100
+        ) / 100;
+      const mergedSnapshot: Phase15AutomatedPaperSnapshot = {
+        ...json.snapshot,
+        openPaperPositions: reconciledUserPositions,
+        performance: {
+          ...json.snapshot.performance,
+          unrealizedPnlInr: totalUnrealized,
+          currentEquityInr:
+            Math.round(
+              (json.snapshot.performance.accountBalanceInr + totalUnrealized) *
+                100
+            ) / 100,
+        },
+      };
+
       setErrorOnce(null);
       setHasLoadedData(true);
       setLastManualRefreshIso(new Date().toISOString());
-      const hasStalePos = (mergedSnapshot.openPaperPositions ?? []).some(
+      const hasStalePos = [...reconciledUserPositions, ...reconciledLegacyPositions].some(
         (p) => p.dataFreshness !== "FRESH"
       );
       setDataStatus(hasStalePos ? "STALE" : "LOADED");
@@ -1001,6 +1051,24 @@ export function DedicatedPaperTradingDeskView({
     ];
   }, [snapshot]);
 
+  const legacyTradeIds = useMemo(
+    () => new Set(legacySystemPositions.map((p) => p.tradeId)),
+    [legacySystemPositions]
+  );
+
+  const displayedOpenPositions = useMemo(() => {
+    const map = new Map<string, Phase15EnrichedOpenPosition>();
+    for (const p of snapshot.openPaperPositions) {
+      map.set(p.tradeId, p);
+    }
+    for (const p of legacySystemPositions) {
+      if (!map.has(p.tradeId)) {
+        map.set(p.tradeId, p);
+      }
+    }
+    return Array.from(map.values());
+  }, [snapshot.openPaperPositions, legacySystemPositions]);
+
   const filteredOpenPositions = useMemo(() => {
     if (
       activeFilter === "CLOSED" ||
@@ -1010,7 +1078,7 @@ export function DedicatedPaperTradingDeskView({
       return [];
     }
     const q = symbolSearch.trim().toLowerCase();
-    return snapshot.openPaperPositions.filter((pos) => {
+    return displayedOpenPositions.filter((pos) => {
       if (
         q &&
         !pos.symbol.toLowerCase().includes(q) &&
@@ -1305,7 +1373,7 @@ export function DedicatedPaperTradingDeskView({
 
       {/* Section 2 & 6 — Compact Portfolio Overview & P&L Presentation Cards (8 Cards, 100% Backend Data) */}
       {(() => {
-        const totalMarketValueInr = snapshot.openPaperPositions.reduce(
+        const totalMarketValueInr = displayedOpenPositions.reduce(
           (acc, p) =>
             acc +
             (p.currentMarketValueInr ??
@@ -1596,8 +1664,13 @@ export function DedicatedPaperTradingDeskView({
                               }`}
                           >
                             <td className="py-2.5 px-2">
-                              <div className="font-bold text-slate-100">
-                                {pos.symbol}
+                              <div className="font-bold text-slate-100 flex items-center gap-1.5">
+                                <span>{pos.symbol}</span>
+                                {legacyTradeIds.has(pos.tradeId) && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                    LEGACY / SYSTEM
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[10px] text-slate-400 truncate max-w-[110px]">
                                 {pos.companyName}

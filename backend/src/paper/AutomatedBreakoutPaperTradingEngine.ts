@@ -3632,6 +3632,12 @@ export class AutomatedBreakoutPaperTradingEngine {
     };
   }
 
+  public getLegacyNullOwnerOpenPositions(): Phase15EnrichedOpenPosition[] {
+    return this.getEnrichedOpenPositions().filter(
+      (p) => this.classifyPositionOwnership(p.tradeId) === "LEGACY_NULL_OWNER"
+    );
+  }
+
   public classifyPositionOwnership(
     tradeId: string
   ): "USER_OWNED" | "LEGACY_NULL_OWNER" | "UNVERIFIED_MISSING_OWNER" {
