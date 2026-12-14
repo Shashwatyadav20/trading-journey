@@ -106,6 +106,10 @@ export interface Phase15BreakoutSignalCandidate {
   candleCompleted: boolean;
   volumeConfirmed: boolean;
   volumeRatio?: number | null;
+  breakoutVolumeRatio?: number | null;
+  breakoutVolumeConfirmed?: boolean;
+  retestVolumeRatio?: number | null;
+  retestVolumeConfirmed?: boolean;
   consolidationTier?: string | null;
   consolidationRangePct?: number | null;
   consolidationLow?: number | null;

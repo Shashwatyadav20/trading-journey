@@ -4550,6 +4550,9 @@ export class AIStockPatternAndPaperTradeEngine {
               referenceNowIso,
             confirmationReason:
               aiExplanation.breakoutConfirmationPriceSummary ?? null,
+            breakoutVolumeRatio:
+              breakoutConfirmation.breakoutVolumeRatio ?? null,
+            breakoutVolumeConfirmed: breakoutConfirmation.volumeConfirmed,
             candles: lifecycleCandles,
             currentLtp: currentPrice,
             priceStatus,
@@ -4799,6 +4802,15 @@ export class AIStockPatternAndPaperTradeEngine {
               prep.breakoutConfirmation.calculatedStopLoss ??
               round2(triggerLevel * 1.02);
 
+        const breakoutVolRatio =
+          retestLifecycle.breakoutVolumeRatio ??
+          prep.breakoutConfirmation.breakoutVolumeRatio ??
+          null;
+        const breakoutVolConfirmed =
+          retestLifecycle.breakoutVolumeConfirmed === true ||
+          (breakoutVolRatio !== null && breakoutVolRatio >= 1.2) ||
+          prep.breakoutConfirmation.volumeConfirmed;
+
         const priorRetestVols = sameTfCandles
           .filter(
             (c) => c !== retestCandle && Number.isFinite(c.volume) && c.volume > 0
@@ -4808,18 +4820,27 @@ export class AIStockPatternAndPaperTradeEngine {
           priorRetestVols.length > 0
             ? priorRetestVols.reduce((s, v) => s + v, 0) / priorRetestVols.length
             : 0;
-        const retestVolRatio =
+        const computedRetestVolRatio =
           retestCandle &&
           Number.isFinite(retestCandle.volume) &&
           retestCandle.volume > 0 &&
           avgRetestVol > 0
             ? round2(retestCandle.volume / avgRetestVol)
-            : prep.breakoutConfirmation.breakoutVolumeRatio;
+            : null;
+        const retestVolRatio =
+          retestLifecycle.retestVolumeRatio ?? computedRetestVolRatio;
         const retestVolConfirmed =
+          retestLifecycle.retestVolumeConfirmed === true ||
           (retestVolRatio !== null &&
             retestVolRatio !== undefined &&
-            retestVolRatio >= 1.2) ||
-          prep.breakoutConfirmation.volumeConfirmed;
+            retestVolRatio >= 1.2);
+        const eitherVolumeConfirmed = breakoutVolConfirmed || retestVolConfirmed;
+        const effectiveVolRatioRaw = Math.max(
+          breakoutVolRatio ?? 0,
+          retestVolRatio ?? 0
+        );
+        const effectiveVolumeRatio =
+          effectiveVolRatioRaw > 0 ? effectiveVolRatioRaw : null;
 
         if (
           retestFreshness !== "FRESH" ||
@@ -4866,8 +4887,12 @@ export class AIStockPatternAndPaperTradeEngine {
             entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
             confirmationTimestampIso: retestTs,
             candleCompleted: retestCandle?.isComplete ?? true,
-            volumeConfirmed: retestVolConfirmed,
-            volumeRatio: retestVolRatio,
+            volumeConfirmed: eitherVolumeConfirmed,
+            volumeRatio: effectiveVolumeRatio,
+            breakoutVolumeRatio: breakoutVolRatio,
+            breakoutVolumeConfirmed: breakoutVolConfirmed,
+            retestVolumeRatio: retestVolRatio,
+            retestVolumeConfirmed: retestVolConfirmed,
             consolidationTier: prep.consolidation.isTightRange
               ? "TIGHT"
               : "MEDIUM_CLEAN",

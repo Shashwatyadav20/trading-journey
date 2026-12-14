@@ -115,6 +115,60 @@ export function buildBreakoutCycleId(params: {
   return `BRK-${sym}-${params.direction}-${params.breakoutConfirmedAtIso}-${round2(params.breakoutLevel)}`;
 }
 
+export function encodeConfirmationReasonWithVolume(
+  reason: string | null,
+  volRatio: number | null | undefined,
+  volConfirmed: boolean | undefined
+): string | null {
+  const base = (reason ?? "").replace(/\s*\[brkVol=[^\]]*\]/g, "").trim();
+  const ratioStr =
+    typeof volRatio === "number" && Number.isFinite(volRatio)
+      ? volRatio.toFixed(2)
+      : "null";
+  const okStr = volConfirmed === true ? "true" : "false";
+  const tag = `[brkVol=${ratioStr},brkVolOk=${okStr}]`;
+  return base ? `${base} ${tag}` : tag;
+}
+
+export function parseConfirmationVolumeMetadata(reason: string | null): {
+  breakoutVolumeRatio: number | null;
+  breakoutVolumeConfirmed: boolean | undefined;
+} {
+  if (!reason) {
+    return { breakoutVolumeRatio: null, breakoutVolumeConfirmed: undefined };
+  }
+  const m = reason.match(/\[brkVol=([^,\]]+),brkVolOk=(true|false)\]/);
+  if (!m) {
+    return { breakoutVolumeRatio: null, breakoutVolumeConfirmed: undefined };
+  }
+  const parsedRatio = m[1] === "null" ? null : Number(m[1]);
+  return {
+    breakoutVolumeRatio:
+      parsedRatio !== null && Number.isFinite(parsedRatio) ? parsedRatio : null,
+    breakoutVolumeConfirmed: m[2] === "true",
+  };
+}
+
+function computeCandleVolumeRatio(
+  candles: readonly Phase20OhlcvCandle[],
+  targetCandle: Phase20OhlcvCandle
+): number | null {
+  if (!Number.isFinite(targetCandle.volume) || targetCandle.volume <= 0) {
+    return null;
+  }
+  const prior = candles.filter(
+    (c) =>
+      c !== targetCandle &&
+      c.timestampIso < targetCandle.timestampIso &&
+      Number.isFinite(c.volume) &&
+      c.volume > 0
+  );
+  if (prior.length === 0) return null;
+  const recent = prior.slice(-20);
+  const avg = recent.reduce((s, c) => s + c.volume, 0) / recent.length;
+  return avg > 0 ? round2(targetCandle.volume / avg) : null;
+}
+
 export interface EvaluateBreakoutRetestInput {
   userId?: string | null;
   symbol: string;
@@ -123,6 +177,8 @@ export interface EvaluateBreakoutRetestInput {
   isBreakoutConfirmed: boolean;
   breakoutConfirmedAtIso?: string | null;
   confirmationReason?: string | null;
+  breakoutVolumeRatio?: number | null;
+  breakoutVolumeConfirmed?: boolean;
   candles: Phase20OhlcvCandle[];
   currentLtp: number | null;
   priceStatus: CanonicalPriceStatus;
@@ -321,6 +377,18 @@ export class BreakoutRetestLifecycleManager {
         expiryReason = `Expired after ${sessionsElapsed} NSE trading sessions without valid retest.`;
       }
 
+      const brkVolRatio =
+        typeof input.breakoutVolumeRatio === "number" &&
+        Number.isFinite(input.breakoutVolumeRatio)
+          ? round2(input.breakoutVolumeRatio)
+          : null;
+      const brkVolConfirmed =
+        input.breakoutVolumeConfirmed === true ||
+        (brkVolRatio !== null && brkVolRatio >= 1.2);
+      const rawConfirmationReason =
+        input.confirmationReason ??
+        `${input.direction} breakout confirmed at ₹${round2(input.breakoutLevel)}; moved atomically to RETEST_PENDING.`;
+
       const created: BreakoutRetestLifecycleRecord = {
         cycleId,
         userId: input.userId ?? null,
@@ -341,14 +409,18 @@ export class BreakoutRetestLifecycleManager {
         sessionsElapsed,
         sessionsRemaining,
         maxSessions: RETEST_EXPIRY_MAX_NSE_SESSIONS,
-        confirmationReason:
-          input.confirmationReason ??
-          `${input.direction} breakout confirmed at ₹${round2(input.breakoutLevel)}; moved atomically to RETEST_PENDING.`,
+        confirmationReason: encodeConfirmationReasonWithVolume(
+          rawConfirmationReason,
+          brkVolRatio,
+          brkVolConfirmed
+        ),
         retestReason: null,
         failureReason: null,
         expiryReason,
         updatedAtIso: nowIso,
         version: 1,
+        breakoutVolumeRatio: brkVolRatio,
+        breakoutVolumeConfirmed: brkVolConfirmed,
       };
 
       this.seenCycleIds.add(cycleId);
@@ -487,11 +559,14 @@ export class BreakoutRetestLifecycleManager {
           next.retestTouchedAtIso = next.retestTouchedAtIso ?? c.timestampIso;
           // Require completed-candle close holding above breakout level
           if (c.close > lvl && c.close >= c.open) {
+            const retVolRatio = computeCandleVolumeRatio(input.candles, c);
             return {
               ...next,
               state: "RETEST_CONFIRMED",
               retestConfirmedAtIso: c.timestampIso,
               retestReason: `Bullish retest held ₹${lvl} (low ₹${round2(c.low)}, completed close ₹${round2(c.close)}).`,
+              retestVolumeRatio: retVolRatio,
+              retestVolumeConfirmed: retVolRatio !== null && retVolRatio >= 1.2,
             };
           }
         }
@@ -510,11 +585,14 @@ export class BreakoutRetestLifecycleManager {
         if (touchedZone) {
           next.retestTouchedAtIso = next.retestTouchedAtIso ?? c.timestampIso;
           if (c.close < lvl && c.close <= c.open) {
+            const retVolRatio = computeCandleVolumeRatio(input.candles, c);
             return {
               ...next,
               state: "RETEST_CONFIRMED",
               retestConfirmedAtIso: c.timestampIso,
               retestReason: `Bearish retest rejected at ₹${lvl} (high ₹${round2(c.high)}, completed close ₹${round2(c.close)}).`,
+              retestVolumeRatio: retVolRatio,
+              retestVolumeConfirmed: retVolRatio !== null && retVolRatio >= 1.2,
             };
           }
         }
@@ -655,6 +733,11 @@ export class BreakoutRetestLifecycleManager {
           didExpireOffline = true;
         }
 
+        const rawConfirmationReason = r.confirmation_reason
+          ? String(r.confirmation_reason)
+          : null;
+        const parsedVol = parseConfirmationVolumeMetadata(rawConfirmationReason);
+
         const record: BreakoutRetestLifecycleRecord = {
           cycleId,
           userId: rowUserId,
@@ -681,9 +764,7 @@ export class BreakoutRetestLifecycleManager {
           sessionsElapsed,
           sessionsRemaining,
           maxSessions,
-          confirmationReason: r.confirmation_reason
-            ? String(r.confirmation_reason)
-            : null,
+          confirmationReason: rawConfirmationReason,
           retestReason: r.retest_reason ? String(r.retest_reason) : null,
           failureReason: r.failure_reason ? String(r.failure_reason) : null,
           expiryReason,
@@ -691,6 +772,8 @@ export class BreakoutRetestLifecycleManager {
             ? nowIso
             : String(r.updated_at ?? nowIso),
           version,
+          breakoutVolumeRatio: parsedVol.breakoutVolumeRatio,
+          breakoutVolumeConfirmed: parsedVol.breakoutVolumeConfirmed,
         };
 
         if (didExpireOffline) {

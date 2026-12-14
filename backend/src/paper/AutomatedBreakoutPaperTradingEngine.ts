@@ -1200,13 +1200,25 @@ export class AutomatedBreakoutPaperTradingEngine {
     if (!candidate.candleCompleted) {
       return "INCOMPLETE_CANDLE_REJECTED: Breakout candle is not yet completed.";
     }
-    if (
-      !candidate.volumeConfirmed &&
-      (candidate.volumeRatio === null ||
-        candidate.volumeRatio === undefined ||
-        candidate.volumeRatio < 1.2)
-    ) {
-      return "INSUFFICIENT_VOLUME_REJECTED: Breakout volume confirmation failed.";
+    const breakoutVolOk =
+      candidate.breakoutVolumeConfirmed === true ||
+      (typeof candidate.breakoutVolumeRatio === "number" &&
+        Number.isFinite(candidate.breakoutVolumeRatio) &&
+        candidate.breakoutVolumeRatio >= 1.2);
+    const retestVolOk =
+      candidate.retestVolumeConfirmed === true ||
+      (typeof candidate.retestVolumeRatio === "number" &&
+        Number.isFinite(candidate.retestVolumeRatio) &&
+        candidate.retestVolumeRatio >= 1.2);
+    const effectiveVolOk =
+      candidate.volumeConfirmed ||
+      breakoutVolOk ||
+      retestVolOk ||
+      (typeof candidate.volumeRatio === "number" &&
+        Number.isFinite(candidate.volumeRatio) &&
+        candidate.volumeRatio >= 1.2);
+    if (!effectiveVolOk) {
+      return "INSUFFICIENT_VOLUME_REJECTED: Breakout and retest volume confirmation failed (< 1.2x).";
     }
     if (
       candidate.consolidationTier === "NONE" ||

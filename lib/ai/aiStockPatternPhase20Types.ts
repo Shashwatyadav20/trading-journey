@@ -329,6 +329,10 @@ export interface BreakoutRetestLifecycleRecord {
   expiryReason: string | null;
   updatedAtIso: string;
   version: number;
+  breakoutVolumeRatio?: number | null;
+  breakoutVolumeConfirmed?: boolean;
+  retestVolumeRatio?: number | null;
+  retestVolumeConfirmed?: boolean;
 }
 
 export interface Phase20EvaluatedStockPatternRecord {
