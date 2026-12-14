@@ -159,7 +159,12 @@ export function buildCanonicalNseQuoteFromYahooMeta(params: {
 
   if (meta.exchangeName) {
     const ex = meta.exchangeName.trim().toUpperCase();
-    if (ex !== "NSI" && ex !== "NSE") {
+    const allowBseFallback =
+      provider.toUpperCase().includes("BSE") ||
+      Boolean(meta.symbol && meta.symbol.trim().toUpperCase().endsWith(".BO"));
+    const isNse = ex === "NSI" || ex === "NSE";
+    const isBse = allowBseFallback && (ex === "BSE" || ex === "BOM");
+    if (!isNse && !isBse) {
       return baseInvalid(`EXCHANGE_MISMATCH:expected=NSI/NSE,got=${ex}`);
     }
   }

@@ -9,7 +9,10 @@ import type {
   Phase20OhlcvCandle,
   Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
-import type { CanonicalNsePriceQuote } from "../../../../lib/market/canonicalPriceTypes";
+import {
+  normalizeNseSymbol,
+  type CanonicalNsePriceQuote,
+} from "../../../../lib/market/canonicalPriceTypes";
 import {
   buildCanonicalNseQuoteFromYahooMeta,
   type YahooMetaLike,
@@ -227,6 +230,88 @@ async function fetchNseEquityCsvUniverse(
   return [];
 }
 
+interface YahooChartQuoteSeries {
+  open?: Array<number | null>;
+  high?: Array<number | null>;
+  low?: Array<number | null>;
+  close?: Array<number | null>;
+  volume?: Array<number | null>;
+}
+
+interface YahooChartFetchResponse {
+  chart?: {
+    result?: Array<{
+      meta?: YahooMetaLike;
+      timestamp?: number[];
+      indicators?: {
+        quote?: YahooChartQuoteSeries[];
+      };
+    }>;
+  };
+}
+
+async function fetchYahooChartWithExchangeFallback(params: {
+  symbol: string;
+  range: string;
+  interval: string;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+}): Promise<{
+  result: NonNullable<NonNullable<YahooChartFetchResponse["chart"]>["result"]>[number];
+  timestamps: number[];
+  quote: YahooChartQuoteSeries;
+  provider: "YAHOO_FINANCE_NSE" | "YAHOO_FINANCE_BSE";
+  lastStatus: number | null;
+}> {
+  const clean = normalizeNseSymbol(params.symbol);
+  const candidates: Array<{
+    suffix: ".NS" | ".BO";
+    provider: "YAHOO_FINANCE_NSE" | "YAHOO_FINANCE_BSE";
+  }> = [
+    { suffix: ".NS", provider: "YAHOO_FINANCE_NSE" },
+    { suffix: ".BO", provider: "YAHOO_FINANCE_BSE" },
+  ];
+
+  let lastStatus: number | null = null;
+  for (const candidate of candidates) {
+    const yahooSym = encodeURIComponent(`${clean}${candidate.suffix}`);
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=${params.range}&interval=${params.interval}&includePrePost=false`;
+    try {
+      const res = await params.fetchImpl(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(params.timeoutMs),
+      });
+      if (!res.ok) {
+        lastStatus = res.status;
+        continue;
+      }
+      const json = (await res.json()) as YahooChartFetchResponse;
+      const result = json?.chart?.result?.[0];
+      const timestamps = result?.timestamp ?? [];
+      const quote = result?.indicators?.quote?.[0];
+      if (result && timestamps.length > 0 && quote) {
+        return {
+          result,
+          timestamps,
+          quote: quote as never,
+          provider: candidate.provider,
+          lastStatus: res.status,
+        };
+      }
+    } catch {
+      // Try next exchange suffix (.BO fallback)
+    }
+  }
+
+  throw new Error(
+    `Yahoo Finance ${params.interval} HTTP ${lastStatus ?? "NO_DATA"} for ${clean} (.NS/.BO)`
+  );
+}
+
 export async function fetchYahoo4hCandlesForSymbol(
   symbol: string,
   fetchImpl: typeof fetch = fetch,
@@ -237,47 +322,15 @@ export async function fetchYahoo4hCandlesForSymbol(
   lastTimestampIso: string | null;
   canonicalQuote?: CanonicalNsePriceQuote;
 }> {
-  const clean = symbol.trim().toUpperCase();
-  const yahooSym = encodeURIComponent(`${clean}.NS`);
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=20d&interval=60m&includePrePost=false`;
-
-  const res = await fetchImpl(url, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Yahoo Finance HTTP ${res.status} for ${clean}`);
-  }
-
-  const json = (await res.json()) as {
-    chart?: {
-      result?: Array<{
-        meta?: YahooMetaLike;
-        timestamp?: number[];
-        indicators?: {
-          quote?: Array<{
-            open?: Array<number | null>;
-            high?: Array<number | null>;
-            low?: Array<number | null>;
-            close?: Array<number | null>;
-            volume?: Array<number | null>;
-          }>;
-        };
-      }>;
-    };
-  };
-
-  const result = json?.chart?.result?.[0];
-  const timestamps = result?.timestamp ?? [];
-  const quote = result?.indicators?.quote?.[0];
-  if (!result || timestamps.length === 0 || !quote) {
-    throw new Error(`No 1H OHLCV chart data returned for ${clean}`);
-  }
+  const clean = normalizeNseSymbol(symbol);
+  const { result, timestamps, quote, provider } =
+    await fetchYahooChartWithExchangeFallback({
+      symbol: clean,
+      range: "20d",
+      interval: "60m",
+      fetchImpl,
+      timeoutMs,
+    });
 
   const raw1h = [];
   for (let i = 0; i < timestamps.length; i++) {
@@ -323,7 +376,7 @@ export async function fetchYahoo4hCandlesForSymbol(
     meta: result.meta,
     candleClose: lastCandle?.close ?? null,
     candleTimestampIso: lastCandle?.timestampIso ?? null,
-    provider: "YAHOO_FINANCE_NSE",
+    provider,
   });
 
   return {
@@ -503,52 +556,23 @@ export async function fetchYahoo15mCandlesForSymbol(
   dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
   canonicalQuote?: CanonicalNsePriceQuote;
 }> {
-  const clean = symbol.trim().toUpperCase();
-  const yahooSym = encodeURIComponent(`${clean}.NS`);
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSym}?range=5d&interval=15m&includePrePost=false`;
-
-  const res = await fetchImpl(url, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Yahoo Finance 15m HTTP ${res.status} for ${clean}`);
+  const clean = normalizeNseSymbol(symbol);
+  let fetched: Awaited<ReturnType<typeof fetchYahooChartWithExchangeFallback>>;
+  try {
+    fetched = await fetchYahooChartWithExchangeFallback({
+      symbol: clean,
+      range: "5d",
+      interval: "15m",
+      fetchImpl,
+      timeoutMs,
+    });
+  } catch (err) {
+    throw err instanceof Error
+      ? err
+      : new Error(`Yahoo Finance 15m fetch failed for ${clean}`);
   }
 
-  const json = (await res.json()) as {
-    chart?: {
-      result?: Array<{
-        meta?: YahooMetaLike;
-        timestamp?: number[];
-        indicators?: {
-          quote?: Array<{
-            open?: Array<number | null>;
-            high?: Array<number | null>;
-            low?: Array<number | null>;
-            close?: Array<number | null>;
-            volume?: Array<number | null>;
-          }>;
-        };
-      }>;
-    };
-  };
-
-  const result = json.chart?.result?.[0];
-  const timestamps = result?.timestamp ?? [];
-  const quote = result?.indicators?.quote?.[0];
-  if (!result || !quote || timestamps.length === 0) {
-    return {
-      candles15m: [],
-      currentPrice: null,
-      lastTimestampIso: null,
-      dataFreshness: "DATA_INVALID",
-    };
-  }
+  const { result, timestamps, quote, provider } = fetched;
 
   const candles15m: Array<{
     timestampIso: string;
@@ -615,7 +639,7 @@ export async function fetchYahoo15mCandlesForSymbol(
     candleClose: lastBar.close,
     candleTimestampIso: lastBar.timestampIso,
     nowMs,
-    provider: "YAHOO_FINANCE_NSE",
+    provider,
   });
 
   const dataFreshness: "FRESH" | "STALE" | "DATA_INVALID" =

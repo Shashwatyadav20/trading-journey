@@ -536,6 +536,22 @@ export class BreakoutRetestLifecycleManager {
     }
   }
 
+  public hasActivePendingSymbol(symbol: string): boolean {
+    const clean = symbol.trim().toUpperCase().replace(/\.NS$/i, "").replace(/\.BO$/i, "");
+    if (!clean) return false;
+    for (const r of this.activeBySymbol.values()) {
+      if (
+        r.symbol.trim().toUpperCase().replace(/\.NS$/i, "").replace(/\.BO$/i, "") === clean &&
+        (r.state === "RETEST_PENDING" ||
+          r.state === "RETEST_CONFIRMED" ||
+          r.state === "BREAKOUT_WATCH")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public getCategoryViews(userId?: string | null): {
     breakoutCategory: BreakoutRetestLifecycleRecord[];
     retestCategory: BreakoutRetestLifecycleRecord[];

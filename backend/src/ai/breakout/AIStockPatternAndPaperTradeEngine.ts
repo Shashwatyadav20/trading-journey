@@ -2742,6 +2742,9 @@ export class AIStockPatternAndPaperTradeEngine {
     ) {
       return false;
     }
+    if (this.lifecycleManager.hasActivePendingSymbol(sym)) {
+      return true;
+    }
     const impCons = detectImpulseConsolidationAndBreakout({
       symbol: sym,
       candles: row.candles,
