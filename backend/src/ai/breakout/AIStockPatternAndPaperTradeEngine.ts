@@ -711,7 +711,9 @@ export function detectStrongBullishImpulse(params: {
     completed.length - 1,
     params.searchUpToIndex ?? completed.length - 1
   );
-  const minEndIdx = Math.max(1, maxEndIdx - 12);
+  // Active real-time impulse must end at the latest completed candle (`maxEndIdx`),
+  // never an old/historical surge followed by sideways consolidation.
+  const minEndIdx = maxEndIdx;
 
   let bestCandidate: Phase20StrongBullishImpulseResult | null = null;
 
@@ -740,7 +742,11 @@ export function detectStrongBullishImpulse(params: {
       const impulseMovePct = round2(
         ((finalClose - originOpen) / originOpen) * 100
       );
-      if (impulseMovePct < cfg.minImpulseTotalMovePct) continue;
+      const minTotalMovePct =
+        params.searchUpToIndex === undefined
+          ? Math.max(2.0, cfg.minImpulseTotalMovePct)
+          : cfg.minImpulseTotalMovePct;
+      if (impulseMovePct < minTotalMovePct) continue;
 
       const avgCandleBodyPct = round2(
         slice.reduce((acc, c) => acc + ((c.close - c.open) / c.open) * 100, 0) /
@@ -758,13 +764,16 @@ export function detectStrongBullishImpulse(params: {
       const priorAvgVol =
         priorSlice.length > 0
           ? priorSlice.reduce((acc, c) => acc + c.volume, 0) / priorSlice.length
-          : slice[0].volume;
+          : 0;
       const impulseAvgVol =
         slice.reduce((acc, c) => acc + c.volume, 0) / runLen;
       const volumeExpansionRatio =
-        priorAvgVol > 0 ? round2(impulseAvgVol / priorAvgVol) : 1.2;
-      const volumeExpanded =
-        volumeExpansionRatio >= cfg.minImpulseVolumeExpansionRatio;
+        priorAvgVol > 0 ? round2(impulseAvgVol / priorAvgVol) : 0;
+      const minVolExpansion = Math.max(1.5, cfg.minImpulseVolumeExpansionRatio);
+      const volumeExpanded = volumeExpansionRatio >= minVolExpansion;
+      if (params.searchUpToIndex === undefined && !volumeExpanded) {
+        continue;
+      }
 
       const structureLow =
         priorSlice.length > 0

@@ -692,7 +692,16 @@ export function selectQualifiedImpulseMoves(params: {
     }
 
     const lc = s.consolidationLifecycleState;
-    if (lc === "INVALIDATED" || lc === "SL_HIT" || lc === "TP_HIT") {
+    if (
+      lc === "INVALIDATED" ||
+      lc === "SL_HIT" ||
+      lc === "TP_HIT" ||
+      lc === "CONSOLIDATION_FORMING" ||
+      lc === "CONSOLIDATION_VALID" ||
+      lc === "BREAKOUT_READY" ||
+      lc === "BREAKOUT_CONFIRMED" ||
+      s.consolidation?.detected
+    ) {
       continue;
     }
 
@@ -701,8 +710,10 @@ export function selectQualifiedImpulseMoves(params: {
       !imp ||
       !imp.detected ||
       !Number.isFinite(imp.impulseMovePct) ||
-      imp.impulseMovePct <= 0 ||
-      imp.consecutiveBullishCandles <= 0
+      imp.impulseMovePct < 2.0 ||
+      imp.consecutiveBullishCandles < 2 ||
+      imp.consecutiveBullishCandles > 3 ||
+      (imp.volumeExpansionRatio > 0 && imp.volumeExpansionRatio < 1.5)
     ) {
       continue;
     }
@@ -739,9 +750,7 @@ export function selectQualifiedImpulseMoves(params: {
       priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
       setupStatus: formatSimpleSetupStatus(lc),
       nextStep:
-        lc === "BREAKOUT_CONFIRMED"
-          ? "Strong impulse followed by confirmed breakout."
-          : "Strong impulse move detected. Monitoring for consolidation or breakout.",
+        "Strong impulse move detected. Monitoring for consolidation or breakout.",
     });
   }
 

@@ -1,0 +1,160 @@
+import { describe, expect, it } from "vitest";
+import {
+  detectStrongBullishImpulse,
+  detectImpulseConsolidationAndBreakout,
+} from "../../ai/breakout/AIStockPatternAndPaperTradeEngine";
+import {
+  selectQualifiedConsolidations,
+  selectQualifiedImpulseMoves,
+} from "../../../../lib/ai/aiStocksPageHelpers";
+import type {
+  Phase20EvaluatedStockPatternRecord,
+  Phase20OhlcvCandle,
+  Phase20PatternScannerSnapshot,
+} from "../../../../lib/ai/aiStockPatternPhase20Types";
+
+function makeCandle(
+  idx: number,
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  volume: number
+): Phase20OhlcvCandle {
+  const day = 8 + Math.floor(idx / 2);
+  const hour = idx % 2 === 0 ? "04:00:00" : "08:00:00";
+  const ts = `2026-12-${String(day).padStart(2, "0")}T${hour}.000Z`;
+  return {
+    timestampIso: ts,
+    timestampIst: ts,
+    open,
+    high,
+    low,
+    close,
+    volume,
+    isComplete: true,
+  };
+}
+
+describe("Phase 26.2.139 — Impulse Move vs Consolidation Classification", () => {
+  it("1. Active 2-3 green high-volume candles (>= 1.5x RVOL, >= 2% move) at latest bar qualify as Impulse Move; low-volume candles do not", () => {
+    const base: Phase20OhlcvCandle[] = [];
+    for (let i = 0; i < 6; i++) {
+      base.push(makeCandle(i, 100, 101, 99, 100.2, 100_000));
+    }
+    const highVolCandles: Phase20OhlcvCandle[] = [
+      ...base,
+      makeCandle(6, 100.2, 103.5, 100.0, 103.0, 200_000),
+      makeCandle(7, 103.0, 106.5, 102.8, 106.0, 220_000),
+    ];
+    const highRes = detectStrongBullishImpulse({ candles: highVolCandles });
+    expect(highRes.detected).toBe(true);
+    expect(highRes.volumeExpansionRatio).toBeGreaterThanOrEqual(1.5);
+    expect(highRes.impulseMovePct).toBeGreaterThanOrEqual(2.0);
+
+    const lowVolCandles: Phase20OhlcvCandle[] = [
+      ...base,
+      makeCandle(6, 100.2, 103.5, 100.0, 103.0, 90_000),
+      makeCandle(7, 103.0, 106.5, 102.8, 106.0, 95_000),
+    ];
+    const lowRes = detectStrongBullishImpulse({ candles: lowVolCandles });
+    expect(lowRes.detected).toBe(false);
+  });
+
+  it("2. Stock that surged earlier and is now consolidating sideways (LAURUSLABS/NUVOCO pattern) is classified as Consolidation, NOT Impulse Move", () => {
+    const candles: Phase20OhlcvCandle[] = [];
+    for (let i = 0; i < 6; i++) {
+      candles.push(makeCandle(i, 500, 504, 498, 501, 100_000));
+    }
+    // Prior 2-bar surge with high volume
+    candles.push(makeCandle(6, 501, 520, 500, 518, 250_000));
+    candles.push(makeCandle(7, 518, 540, 517, 536, 260_000));
+    // Followed by 4 sideways consolidating bars (LAURUSLABS / NUVOCO pattern)
+    candles.push(makeCandle(8, 536, 539, 530, 533, 80_000));
+    candles.push(makeCandle(9, 533, 538, 531, 535, 75_000));
+    candles.push(makeCandle(10, 535, 539, 532, 534, 70_000));
+    candles.push(makeCandle(11, 534, 538, 531, 535, 72_000));
+
+    // Active real-time impulse check must be false because latest bars are consolidating
+    const activeImp = detectStrongBullishImpulse({ candles });
+    expect(activeImp.detected).toBe(false);
+
+    // And UI selector must put consolidating stock in Consolidation, never in Impulse Move
+    const consStock = {
+      symbol: "LAURUSLABS",
+      companyName: "Laurus Labs Ltd",
+      exchange: "NSE",
+      currentPrice: 535,
+      ltp: 535,
+      dailyChangePct: 0.2,
+      priceStatus: "DELAYED",
+      dataFreshness: "FRESH",
+      dataTimestampIso: candles[11].timestampIso,
+      consolidationLifecycleState: "CONSOLIDATION_VALID",
+      breakoutPrice: 539,
+      stopLossPrice: 530,
+      takeProfitPrice: 557,
+      riskRewardRatio: 2,
+      paperTradeStatusLabel: "NONE",
+      activePaperTradeId: null,
+      bullishImpulse: {
+        detected: true,
+        state: "STRONG_BULLISH_IMPULSE",
+        consecutiveBullishCandles: 2,
+        impulseStartTimestampIso: candles[6].timestampIso,
+        impulseEndTimestampIso: candles[7].timestampIso,
+        impulseOriginLow: 500,
+        impulsePeakHigh: 540,
+        impulseMovePct: 6.99,
+        avgCandleBodyPct: 3.4,
+        avgBodyToRangeRatio: 0.85,
+        volumeExpansionRatio: 2.55,
+        volumeExpanded: true,
+        extensionFromStructurePct: 7.0,
+        atrPct: 1.5,
+        impulseCandleIndices: [6, 7],
+        statusDetail: "Prior impulse",
+      },
+      consolidation: {
+        detected: true,
+        state: "TIGHT",
+        consolidationHigh: 539,
+        consolidationLow: 530,
+        candleCount: 4,
+        consolidationStartTimestampIso: "2026-12-10T04:00:00.000Z",
+        consolidationEndTimestampIso: "2026-12-11T08:00:00.000Z",
+        rangePct: 1.7,
+        consolidationStrengthScore: 85,
+        atrContractionRatio: 0.5,
+        volumeContractionRatio: 0.4,
+        isTightRange: true,
+        supportStable: true,
+        nearBreakoutBase: true,
+        retainedImpulseFraction: 0.88,
+        consolidationCandleIndices: [8, 9, 10, 11],
+        statusDetail: "Tight sideways base",
+      },
+      retestLifecycle: null,
+    } as unknown as Phase20EvaluatedStockPatternRecord;
+
+    const snapshot = {
+      evaluatedStocks: [consStock],
+    } as unknown as Phase20PatternScannerSnapshot;
+
+    expect(
+      selectQualifiedConsolidations({ scannerSnapshot: snapshot }).map((c) => c.symbol)
+    ).toEqual(["LAURUSLABS"]);
+    expect(
+      selectQualifiedImpulseMoves({ scannerSnapshot: snapshot })
+    ).toHaveLength(0);
+
+    // Also verify detectImpulseConsolidationAndBreakout reference does not throw
+    const det = detectImpulseConsolidationAndBreakout({
+      symbol: "NUVOCO",
+      candles,
+      currentPrice: 535,
+      dataFreshness: "FRESH",
+    });
+    expect(det.impulse).toBeDefined();
+  });
+});
