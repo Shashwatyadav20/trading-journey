@@ -705,15 +705,20 @@ export function selectQualifiedImpulseMoves(params: {
       continue;
     }
 
+    if (s.dataFreshness !== "FRESH") {
+      continue;
+    }
+
     const imp = s.bullishImpulse;
     if (
       !imp ||
       !imp.detected ||
       !Number.isFinite(imp.impulseMovePct) ||
-      imp.impulseMovePct < 2.0 ||
+      imp.impulseMovePct < 2.5 ||
       imp.consecutiveBullishCandles < 2 ||
       imp.consecutiveBullishCandles > 3 ||
-      (imp.volumeExpansionRatio > 0 && imp.volumeExpansionRatio < 1.5)
+      (imp.avgBodyToRangeRatio > 0 && imp.avgBodyToRangeRatio < 0.65) ||
+      (imp.volumeExpansionRatio > 0 && imp.volumeExpansionRatio < 1.8)
     ) {
       continue;
     }

@@ -739,13 +739,23 @@ export function detectStrongBullishImpulse(params: {
       const peakHigh = Math.max(...slice.map((c) => c.high));
       const finalClose = slice[slice.length - 1].close;
 
+      const isActiveCheck = params.searchUpToIndex === undefined;
+      if (isActiveCheck) {
+        const allFullBuyerBodies = slice.every((c) => {
+          const range = Math.max(0.0001, c.high - c.low);
+          const bodyToRange = (c.close - c.open) / range;
+          const topWickRatio = (c.high - c.close) / range;
+          return bodyToRange >= 0.65 && topWickRatio <= 0.25;
+        });
+        if (!allFullBuyerBodies) continue;
+      }
+
       const impulseMovePct = round2(
         ((finalClose - originOpen) / originOpen) * 100
       );
-      const minTotalMovePct =
-        params.searchUpToIndex === undefined
-          ? Math.max(2.0, cfg.minImpulseTotalMovePct)
-          : cfg.minImpulseTotalMovePct;
+      const minTotalMovePct = isActiveCheck
+        ? Math.max(2.5, cfg.minImpulseTotalMovePct)
+        : cfg.minImpulseTotalMovePct;
       if (impulseMovePct < minTotalMovePct) continue;
 
       const avgCandleBodyPct = round2(
@@ -761,17 +771,46 @@ export function detectStrongBullishImpulse(params: {
       );
 
       const priorSlice = completed.slice(Math.max(0, startIdx - 10), startIdx);
+      const deadBaseSlice = completed.slice(Math.max(0, startIdx - 5), startIdx);
       const priorAvgVol =
         priorSlice.length > 0
           ? priorSlice.reduce((acc, c) => acc + c.volume, 0) / priorSlice.length
           : 0;
+      const deadBaseAvgVol =
+        deadBaseSlice.length > 0
+          ? deadBaseSlice.reduce((acc, c) => acc + c.volume, 0) / deadBaseSlice.length
+          : 0;
       const impulseAvgVol =
         slice.reduce((acc, c) => acc + c.volume, 0) / runLen;
+      const peakImpulseVol = Math.max(...slice.map((c) => c.volume));
       const volumeExpansionRatio =
         priorAvgVol > 0 ? round2(impulseAvgVol / priorAvgVol) : 0;
-      const minVolExpansion = Math.max(1.5, cfg.minImpulseVolumeExpansionRatio);
-      const volumeExpanded = volumeExpansionRatio >= minVolExpansion;
-      if (params.searchUpToIndex === undefined && !volumeExpanded) {
+      const peakImpulseRvol =
+        priorAvgVol > 0 ? round2(peakImpulseVol / priorAvgVol) : 0;
+      const surgeVsDeadBase =
+        deadBaseAvgVol > 0 ? round2(impulseAvgVol / deadBaseAvgVol) : 0;
+      const olderSlice = completed.slice(
+        Math.max(0, startIdx - 12),
+        Math.max(0, startIdx - 5)
+      );
+      const olderAvgVol =
+        olderSlice.length > 0
+          ? olderSlice.reduce((acc, c) => acc + c.volume, 0) / olderSlice.length
+          : priorAvgVol;
+      const preImpulseRvol =
+        olderAvgVol > 0 && deadBaseAvgVol > 0
+          ? round2(deadBaseAvgVol / olderAvgVol)
+          : 1;
+      const minVolExpansion = isActiveCheck
+        ? Math.max(1.8, cfg.minImpulseVolumeExpansionRatio)
+        : Math.max(1.5, cfg.minImpulseVolumeExpansionRatio);
+      const volumeExpanded = isActiveCheck
+        ? deadBaseSlice.length >= 3 &&
+          preImpulseRvol < 1.0 &&
+          peakImpulseRvol >= 1.8 &&
+          surgeVsDeadBase >= 2.0
+        : volumeExpansionRatio >= minVolExpansion;
+      if (isActiveCheck && !volumeExpanded) {
         continue;
       }
 

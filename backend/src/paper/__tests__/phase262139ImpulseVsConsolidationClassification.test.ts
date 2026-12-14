@@ -37,28 +37,50 @@ function makeCandle(
 }
 
 describe("Phase 26.2.139 — Impulse Move vs Consolidation Classification", () => {
-  it("1. Active 2-3 green high-volume candles (>= 1.5x RVOL, >= 2% move) at latest bar qualify as Impulse Move; low-volume candles do not", () => {
+  it("1. Dead volume base + 2-3 full-body (>= 65%) high-volume (>= 1.8x RVOL, >= 2.5% move) green candles qualify as Impulse Move; wick-heavy / low-vol / red-ended bounces are rejected", () => {
     const base: Phase20OhlcvCandle[] = [];
-    for (let i = 0; i < 6; i++) {
-      base.push(makeCandle(i, 100, 101, 99, 100.2, 100_000));
+    // Earlier baseline volume (120k)
+    for (let i = 0; i < 4; i++) {
+      base.push(makeCandle(i, 100, 101, 99, 100.2, 120_000));
     }
-    const highVolCandles: Phase20OhlcvCandle[] = [
-      ...base,
-      makeCandle(6, 100.2, 103.5, 100.0, 103.0, 200_000),
-      makeCandle(7, 103.0, 106.5, 102.8, 106.0, 220_000),
-    ];
-    const highRes = detectStrongBullishImpulse({ candles: highVolCandles });
-    expect(highRes.detected).toBe(true);
-    expect(highRes.volumeExpansionRatio).toBeGreaterThanOrEqual(1.5);
-    expect(highRes.impulseMovePct).toBeGreaterThanOrEqual(2.0);
+    // 4-bar dead/quiet volume base (75k < 1.0x older avg)
+    for (let i = 4; i < 8; i++) {
+      base.push(makeCandle(i, 100, 100.6, 99.6, 100.1, 75_000));
+    }
 
+    const strongBuyerCandles: Phase20OhlcvCandle[] = [
+      ...base,
+      // Full buyer bodies (>= 65% body, top wick <= 25%) + strong volume surge (>= 2.0x dead base, >= 1.8x peak RVOL)
+      makeCandle(8, 100.1, 103.4, 100.0, 103.0, 210_000),
+      makeCandle(9, 103.0, 106.4, 102.8, 106.0, 230_000),
+    ];
+    const highRes = detectStrongBullishImpulse({ candles: strongBuyerCandles });
+    expect(highRes.detected).toBe(true);
+    expect(highRes.volumeExpansionRatio).toBeGreaterThanOrEqual(1.8);
+    expect(highRes.impulseMovePct).toBeGreaterThanOrEqual(2.5);
+
+    // Wick-heavy / choppy bounce (TVSMOTOR pattern: long upper wicks, body/range < 0.65) -> REJECTED
+    const wickHeavyCandles: Phase20OhlcvCandle[] = [
+      ...base,
+      makeCandle(8, 100.1, 106.0, 99.5, 102.5, 210_000),
+      makeCandle(9, 102.5, 108.5, 102.0, 104.8, 230_000),
+    ];
+    expect(detectStrongBullishImpulse({ candles: wickHeavyCandles }).detected).toBe(false);
+
+    // Followed by a red candle -> REJECTED
+    const endedRedCandles: Phase20OhlcvCandle[] = [
+      ...strongBuyerCandles,
+      makeCandle(10, 106.0, 106.5, 104.5, 105.0, 90_000),
+    ];
+    expect(detectStrongBullishImpulse({ candles: endedRedCandles }).detected).toBe(false);
+
+    // Low volume -> REJECTED
     const lowVolCandles: Phase20OhlcvCandle[] = [
       ...base,
-      makeCandle(6, 100.2, 103.5, 100.0, 103.0, 90_000),
-      makeCandle(7, 103.0, 106.5, 102.8, 106.0, 95_000),
+      makeCandle(8, 100.1, 103.4, 100.0, 103.0, 90_000),
+      makeCandle(9, 103.0, 106.4, 102.8, 106.0, 95_000),
     ];
-    const lowRes = detectStrongBullishImpulse({ candles: lowVolCandles });
-    expect(lowRes.detected).toBe(false);
+    expect(detectStrongBullishImpulse({ candles: lowVolCandles }).detected).toBe(false);
   });
 
   it("2. Stock that surged earlier and is now consolidating sideways (LAURUSLABS/NUVOCO pattern) is classified as Consolidation, NOT Impulse Move", () => {
