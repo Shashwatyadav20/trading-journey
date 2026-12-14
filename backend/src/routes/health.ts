@@ -98,6 +98,19 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       },
       schedulerRunning: universeTelemetry.schedulerRunning,
       liveFeedRunning: livePaperMarketFeedService.isBackgroundMonitorRunning(),
+      autonomousExecution: {
+        enabled: snap.autoPaperTradingEnabled && !snap.entriesPaused && !snap.killSwitchActive,
+        mode:
+          snap.autoPaperTradingEnabled && !snap.entriesPaused && !snap.killSwitchActive
+            ? 'AUTONOMOUS_PAPER_EXECUTION'
+            : snap.entriesPaused
+              ? 'PAUSED_NEW_ENTRIES'
+              : 'STOPPED',
+        cycleIntervalMs: 60_000,
+        marketHoursIst: '09:15-15:30',
+        schedulerRunning: universeTelemetry.schedulerRunning,
+        liveFeedRunning: livePaperMarketFeedService.isBackgroundMonitorRunning(),
+      },
       safetyInvariants: snap.safetyInvariants,
     });
   });

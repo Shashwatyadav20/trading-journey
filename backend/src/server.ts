@@ -294,9 +294,13 @@ const start = async () => {
             updatedTelemetry
           );
         },
-        intervalMs: 45_000,
+        intervalMs: 60_000,
         batchSize: 40,
       });
+      server.log.info(
+        "[AutonomousPaperLoop] Active 60s execution cycle bound to approved operator users during NSE market hours (09:15-15:30 IST), liveTrading=false, brokerExecution=false."
+      );
+      void aiStockPatternAndPaperTradeEngine.runBackgroundPriority15mCycleForApprovedUsersAsync().catch(() => undefined);
     } catch (aiUnivErr) {
       server.log.warn(`[AIUniverse] Failed to bootstrap production universe: ${aiUnivErr}`);
     }

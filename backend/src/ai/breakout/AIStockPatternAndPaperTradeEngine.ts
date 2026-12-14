@@ -2879,6 +2879,17 @@ export class AIStockPatternAndPaperTradeEngine {
     }
 
     const refIso = options?.referenceNowIso ?? new Date().toISOString();
+    if (typeof this.autoPaperEngine.syncPersistedControlStateAsync === "function") {
+      await this.autoPaperEngine.syncPersistedControlStateAsync({ maxAgeMs: 5_000 });
+      const latestSnap = this.autoPaperEngine.getSnapshot();
+      this.updateAutomationControls({
+        autoPaperTradeEnabled: latestSnap.autoPaperTradingEnabled,
+        entriesPaused: latestSnap.entriesPaused,
+        ...(latestSnap.autoPaperTradingEnabled
+          ? { patternDetectionEnabled: true, breakoutMonitoringEnabled: true }
+          : {}),
+      });
+    }
     let processedUsers = 0;
     let totalPersistenceBlocked = 0;
 
@@ -2942,17 +2953,32 @@ export class AIStockPatternAndPaperTradeEngine {
     }
 
     const cap = Math.max(1, Math.min(40, options?.maxSymbolsPerCycle ?? 15));
-    if (this.readyPriorityCursor >= eligibleTotal) {
+    const priorityPendingRows = allEligibleRows.filter((r) =>
+      this.lifecycleManager.hasActivePendingSymbol(r.symbol)
+    );
+    const priorityPendingSet = new Set(
+      priorityPendingRows.map((r) => r.symbol.trim().toUpperCase())
+    );
+    const rotatingPool = allEligibleRows.filter(
+      (r) => !priorityPendingSet.has(r.symbol.trim().toUpperCase())
+    );
+
+    const selected: PersistedUniverseStockRow[] = [...priorityPendingRows];
+    if (rotatingPool.length > 0) {
+      if (this.readyPriorityCursor >= rotatingPool.length) {
+        this.readyPriorityCursor = 0;
+      }
+      const remainingCap = Math.max(0, cap - selected.length);
+      const takeCount = Math.min(remainingCap > 0 ? remainingCap : cap, rotatingPool.length);
+      for (let i = 0; i < takeCount; i++) {
+        const idx = (this.readyPriorityCursor + i) % rotatingPool.length;
+        selected.push(rotatingPool[idx]);
+      }
+      this.readyPriorityCursor =
+        (this.readyPriorityCursor + takeCount) % rotatingPool.length;
+    } else {
       this.readyPriorityCursor = 0;
     }
-
-    const selected: PersistedUniverseStockRow[] = [];
-    for (let i = 0; i < Math.min(cap, eligibleTotal); i++) {
-      const idx = (this.readyPriorityCursor + i) % eligibleTotal;
-      selected.push(allEligibleRows[idx]);
-    }
-    this.readyPriorityCursor =
-      (this.readyPriorityCursor + selected.length) % eligibleTotal;
 
     const processedCount = await this.evaluatePersistedUniverseRowsAsync(
       selected,
