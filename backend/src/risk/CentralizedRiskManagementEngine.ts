@@ -1124,12 +1124,16 @@ export class CentralizedRiskManagementEngine {
     const marketDataHealth: WatchdogComponentHealth =
       sysStatus.marketDataConnection === "DISCONNECTED"
         ? "FAILED"
-        : sysStatus.marketDataConnection === "STALE" || hasStaleOrUnavailable
+        : sysStatus.marketDataConnection === "STALE"
         ? "WARNING"
         : "HEALTHY";
     if (marketDataHealth !== "HEALTHY") {
       detectedIssues.push(
         `Market data connection is ${sysStatus.marketDataConnection}.`
+      );
+    } else if (hasStaleOrUnavailable) {
+      detectedIssues.push(
+        "One or more existing open positions have delayed/stale last tick."
       );
     }
 
