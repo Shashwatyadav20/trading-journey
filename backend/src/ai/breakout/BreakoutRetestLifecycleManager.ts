@@ -19,6 +19,7 @@ import {
 } from "../../../../lib/market/canonicalPriceTypes";
 
 export const RETEST_EXPIRY_MAX_NSE_SESSIONS = 5 as const;
+export const DEFAULT_MAX_POST_BREAKOUT_MOVE_PCT = 3.0 as const;
 
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
@@ -185,6 +186,7 @@ export interface EvaluateBreakoutRetestInput {
   quoteTimestampIso: string | null;
   nowIso?: string;
   toleranceMultiplier?: number;
+  maxPostBreakoutMovePct?: number;
 }
 
 /**
@@ -540,9 +542,50 @@ export class BreakoutRetestLifecycleManager {
 
     const lvl = record.breakoutLevel;
     const tol = record.retestToleranceInr;
+    const maxMovePct =
+      typeof input.maxPostBreakoutMovePct === "number" &&
+      Number.isFinite(input.maxPostBreakoutMovePct) &&
+      input.maxPostBreakoutMovePct > 0
+        ? input.maxPostBreakoutMovePct
+        : DEFAULT_MAX_POST_BREAKOUT_MOVE_PCT;
+
+    let trackedExtremePrice: number | null = record.maxPostBreakoutPrice ?? null;
+    const updateExtreme = (candidatePrice: number | null | undefined): number | null => {
+      if (typeof candidatePrice !== "number" || !Number.isFinite(candidatePrice) || candidatePrice <= 0) {
+        return trackedExtremePrice;
+      }
+      if (trackedExtremePrice === null) {
+        trackedExtremePrice = candidatePrice;
+      } else if (record.direction === "BULLISH") {
+        trackedExtremePrice = Math.max(trackedExtremePrice, candidatePrice);
+      } else {
+        trackedExtremePrice = Math.min(trackedExtremePrice, candidatePrice);
+      }
+      return trackedExtremePrice;
+    };
+    const computeMovePct = (extreme: number | null): number | null => {
+      if (extreme === null || lvl <= 0) return null;
+      return record.direction === "BULLISH"
+        ? ((extreme - lvl) / lvl) * 100
+        : ((lvl - extreme) / lvl) * 100;
+    };
 
     for (const c of postBreakoutCompleted) {
       if (record.direction === "BULLISH") {
+        const ext = updateExtreme(c.high);
+        const movePct = computeMovePct(ext);
+        if (movePct !== null) {
+          next.maxPostBreakoutPrice = round2(ext!);
+          next.maxPostBreakoutMovePct = round2(movePct);
+          if (movePct >= maxMovePct) {
+            return {
+              ...next,
+              state: "RETEST_EXPIRED",
+              expiredAtIso: c.timestampIso,
+              expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(movePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
+            };
+          }
+        }
         // Decisive close below support/breakout zone -> RETEST_FAILED
         if (c.close < lvl - tol) {
           return {
@@ -571,6 +614,20 @@ export class BreakoutRetestLifecycleManager {
           }
         }
       } else {
+        const ext = updateExtreme(c.low);
+        const movePct = computeMovePct(ext);
+        if (movePct !== null) {
+          next.maxPostBreakoutPrice = round2(ext!);
+          next.maxPostBreakoutMovePct = round2(movePct);
+          if (movePct >= maxMovePct) {
+            return {
+              ...next,
+              state: "RETEST_EXPIRED",
+              expiredAtIso: c.timestampIso,
+              expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(movePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
+            };
+          }
+        }
         // BEARISH: decisive close back above resistance/breakout zone -> RETEST_FAILED
         if (c.close > lvl + tol) {
           return {
@@ -596,6 +653,22 @@ export class BreakoutRetestLifecycleManager {
             };
           }
         }
+      }
+    }
+
+    // Also check live currentLtp against maxPostBreakoutMovePct before leaving RETEST_PENDING
+    const liveExt = updateExtreme(input.currentLtp);
+    const liveMovePct = computeMovePct(liveExt);
+    if (liveMovePct !== null) {
+      next.maxPostBreakoutPrice = round2(liveExt!);
+      next.maxPostBreakoutMovePct = round2(liveMovePct);
+      if (liveMovePct >= maxMovePct) {
+        return {
+          ...next,
+          state: "RETEST_EXPIRED",
+          expiredAtIso: nowIso,
+          expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(liveMovePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
+        };
       }
     }
 

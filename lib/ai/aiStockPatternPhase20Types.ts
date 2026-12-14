@@ -333,6 +333,8 @@ export interface BreakoutRetestLifecycleRecord {
   breakoutVolumeConfirmed?: boolean;
   retestVolumeRatio?: number | null;
   retestVolumeConfirmed?: boolean;
+  maxPostBreakoutPrice?: number | null;
+  maxPostBreakoutMovePct?: number | null;
 }
 
 export interface Phase20EvaluatedStockPatternRecord {
