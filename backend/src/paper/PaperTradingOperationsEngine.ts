@@ -9,6 +9,7 @@ import {
   PaperPersistenceManager,
   paperPersistenceManager as defaultPaperPersistenceManager,
 } from "../indian/persistence/PaperPersistenceManager";
+import { normalizeNseSymbol } from "../../../lib/market/canonicalPriceTypes";
 import {
   AI_BREAKOUT_AUTO_PAPER_ENABLED_DEFAULT,
   PHASE13_BROKER_EXECUTION_ENABLED,
@@ -673,7 +674,7 @@ export class PaperTradingOperationsEngine {
   ): PaperMonitoredPosition[] {
     this.assertPaperSafetyInvariants();
 
-    const symbol = (input.symbol || "").trim().toUpperCase();
+    const symbol = normalizeNseSymbol(input.symbol || "");
     const referenceNowIso = input.referenceNowIso ?? new Date().toISOString();
     const referenceNowMs = Date.parse(referenceNowIso);
     const tickTsIso =
@@ -681,7 +682,7 @@ export class PaperTradingOperationsEngine {
     const tickTsMs = Date.parse(tickTsIso);
 
     const openForSymbol = Array.from(this.positionsById.values()).filter(
-      (p) => p.symbol === symbol && p.status === "OPEN"
+      (p) => normalizeNseSymbol(p.symbol) === symbol && p.status === "OPEN"
     );
     if (openForSymbol.length === 0) {
       return [];
@@ -937,6 +938,47 @@ export class PaperTradingOperationsEngine {
       });
       this.persistState(nowIso);
     }
+  }
+
+  /**
+   * Updates mark-to-market display price & unrealized P&L for OPEN positions
+   * without triggering SL/TP exits (used when quote is valid > 0 outside market hours).
+   */
+  public syncMarketPriceSnapshot(params: {
+    symbol: string;
+    price: number;
+    timestampIso?: string;
+    freshness?: PaperPositionDataFreshness;
+  }): number {
+    if (!Number.isFinite(params.price) || params.price <= 0) return 0;
+    const normSymbol = normalizeNseSymbol(params.symbol || "");
+    const roundedPrice = Math.round(params.price * 100) / 100;
+    const tsIso = params.timestampIso ?? new Date().toISOString();
+    let updated = 0;
+
+    for (const pos of this.positionsById.values()) {
+      if (pos.status !== "OPEN" || normalizeNseSymbol(pos.symbol) !== normSymbol) {
+        continue;
+      }
+      const diffPerUnit =
+        pos.side === "SHORT"
+          ? pos.entryPrice - roundedPrice
+          : roundedPrice - pos.entryPrice;
+      pos.currentPrice = roundedPrice;
+      pos.lastReliablePrice = roundedPrice;
+      pos.lastReliablePriceTimestampIso = tsIso;
+      pos.unrealizedPnlInr = Math.round(diffPerUnit * pos.quantity * 100) / 100;
+      pos.unrealizedPnlPct =
+        pos.entryPrice > 0
+          ? Math.round((diffPerUnit / pos.entryPrice) * 10000) / 100
+          : 0;
+      pos.updatedAtIso = tsIso;
+      if (params.freshness) {
+        pos.dataFreshness = params.freshness;
+      }
+      updated += 1;
+    }
+    return updated;
   }
 
   private markPositionsUnreliable(params: {

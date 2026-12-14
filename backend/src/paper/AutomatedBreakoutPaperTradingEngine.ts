@@ -2027,7 +2027,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     openPositions: Phase15EnrichedOpenPosition[];
     newlyClosedJournals: Phase15ClosedTradeJournalRecord[];
   }> {
-    const symbol = params.symbol.trim().toUpperCase();
+    const symbol = normalizeNseSymbol(params.symbol);
     const referenceNowIso = params.referenceNowIso ?? new Date().toISOString();
     const referenceNowMs = Date.parse(referenceNowIso);
     const effectiveNowMs = Number.isFinite(referenceNowMs)
@@ -2035,7 +2035,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       : Date.now();
     const openForSymbol = this.paperEngine
       .getOpenPositions()
-      .filter((p) => p.symbol === symbol);
+      .filter((p) => normalizeNseSymbol(p.symbol) === symbol);
 
     let blockedLegacyPosition = false;
     let hasNonLegacyPosition = false;
@@ -2174,7 +2174,29 @@ export class AutomatedBreakoutPaperTradingEngine {
       }
     }
 
+    const quotePrice =
+      typeof params.price === "number" &&
+      Number.isFinite(params.price) &&
+      params.price > 0
+        ? params.price
+        : params.candle &&
+            Number.isFinite(params.candle.close) &&
+            params.candle.close > 0
+          ? params.candle.close
+          : null;
+
     if (blockedLegacyPosition && !hasNonLegacyPosition) {
+      if (quotePrice !== null) {
+        this.paperEngine.syncMarketPriceSnapshot({
+          symbol,
+          price: quotePrice,
+          timestampIso:
+            params.timestampIso ??
+            params.candle?.timestampIso ??
+            new Date(effectiveNowMs).toISOString(),
+          freshness: "DATA_STALE",
+        });
+      }
       return {
         openPositions: this.getEnrichedOpenPositions(),
         newlyClosedJournals: [],
@@ -2213,11 +2235,11 @@ export class AutomatedBreakoutPaperTradingEngine {
       params.timestampIso ??
       new Date().toISOString();
 
-    const symbol = params.symbol.trim().toUpperCase();
+    const symbol = normalizeNseSymbol(params.symbol);
     const openBeforeIds = new Set(
       this.paperEngine
         .getOpenPositions()
-        .filter((p) => p.symbol === symbol)
+        .filter((p) => normalizeNseSymbol(p.symbol) === symbol)
         .map((p) => p.tradeId)
     );
 
@@ -2235,6 +2257,28 @@ export class AutomatedBreakoutPaperTradingEngine {
       strategyExitSignal: exitSig,
       strategyExitReason: exitReasonText,
     });
+
+    const quotePrice =
+      typeof params.price === "number" &&
+      Number.isFinite(params.price) &&
+      params.price > 0
+        ? params.price
+        : params.candle &&
+            Number.isFinite(params.candle.close) &&
+            params.candle.close > 0
+          ? params.candle.close
+          : null;
+    if (
+      quotePrice !== null &&
+      updatedRaw.some((p) => p.status === "OPEN" && p.dataFreshness !== "FRESH")
+    ) {
+      this.paperEngine.syncMarketPriceSnapshot({
+        symbol,
+        price: quotePrice,
+        timestampIso:
+          params.timestampIso ?? params.candle?.timestampIso ?? nowIso,
+      });
+    }
 
     const newlyClosedJournals: Phase15ClosedTradeJournalRecord[] = [];
     for (const pos of updatedRaw) {

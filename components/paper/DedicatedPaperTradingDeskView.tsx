@@ -20,6 +20,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { normalizeNseSymbol } from "../../lib/market/canonicalPriceTypes";
 import {
   PaperTradeLivePriceChart,
   type PaperChartPricePoint,
@@ -654,7 +655,7 @@ export function DedicatedPaperTradingDeskView({
         >
       ): Phase15EnrichedOpenPosition[] =>
         list.map((pos) => {
-          const q = quoteMap.get(pos.symbol.toUpperCase());
+          const q = quoteMap.get(normalizeNseSymbol(pos.symbol));
           const fallbackPrice =
             pos.currentMarketPrice > 0
               ? pos.currentMarketPrice
@@ -707,7 +708,9 @@ export function DedicatedPaperTradingDeskView({
       const allForQuotes = [...nextPositions, ...nextLegacyPositions];
       if (mode === "MARKET_DATA" && allForQuotes.length > 0) {
         try {
-          const symbols = Array.from(new Set(allForQuotes.map((p) => p.symbol)));
+          const symbols = Array.from(
+            new Set(allForQuotes.map((p) => normalizeNseSymbol(p.symbol)).filter(Boolean))
+          );
           const qRes = await authenticatedFetch("/api/ai/visible-quotes", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -725,7 +728,7 @@ export function DedicatedPaperTradingDeskView({
               }>;
             };
             quoteMap = new Map(
-              (qJson.quotes ?? []).map((q) => [q.symbol.toUpperCase(), q])
+              (qJson.quotes ?? []).map((q) => [normalizeNseSymbol(q.symbol), q])
             );
           }
         } catch {
@@ -1720,6 +1723,18 @@ export function DedicatedPaperTradingDeskView({
                                   </span>
                                 )}
                               </div>
+                              {pos.lastUpdatedIso && (
+                                <div className="text-[9px] font-normal text-slate-400">
+                                  {new Date(pos.lastUpdatedIso).toLocaleTimeString("en-IN", {
+                                    timeZone: "Asia/Kolkata",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                    second: "2-digit",
+                                    hour12: false,
+                                  })}{" "}
+                                  IST
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-2 font-bold text-slate-200">
                               <div>{totalQty}</div>
@@ -2063,6 +2078,19 @@ export function DedicatedPaperTradingDeskView({
                       <div className="font-bold text-white">
                         {fmtInr(pos.currentMarketPrice)}
                       </div>
+                      {pos.lastUpdatedIso && (
+                        <div className="text-[10px] text-slate-400">
+                          Quote:{" "}
+                          {new Date(pos.lastUpdatedIso).toLocaleTimeString("en-IN", {
+                            timeZone: "Asia/Kolkata",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                            hour12: false,
+                          })}{" "}
+                          IST
+                        </div>
+                      )}
                     </div>
                     <div>
                       <div className="text-slate-400">Current Market Value</div>

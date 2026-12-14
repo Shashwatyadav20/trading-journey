@@ -6,7 +6,10 @@ import {
   buildCanonicalNseQuoteFromYahooMeta,
   type YahooMetaLike,
 } from "../market/canonicalNsePrice";
-import type { CanonicalNsePriceQuote } from "../../../lib/market/canonicalPriceTypes";
+import {
+  normalizeNseSymbol,
+  type CanonicalNsePriceQuote,
+} from "../../../lib/market/canonicalPriceTypes";
 
 export interface LiveIntradayPricePoint {
   timestampIso: string;
@@ -151,7 +154,7 @@ export class LivePaperMarketFeedService {
     const open = this.autoPaperEngine.getEnrichedOpenPositions();
     const unique = new Set<string>();
     for (const p of open) {
-      const clean = p.symbol.trim().toUpperCase();
+      const clean = normalizeNseSymbol(p.symbol);
       if (clean) unique.add(clean);
     }
     return Array.from(unique);
@@ -250,6 +253,9 @@ export class LivePaperMarketFeedService {
               price: quote.price,
               timestampIso: quote.timestampIso,
               referenceNowIso: nowIso,
+              exchange: "NSE",
+              provider: quote.canonicalQuote?.provider ?? quote.source,
+              canonicalStatus: quote.canonicalQuote?.status,
             });
           syncedSymbols.push(sym);
           for (const closed of monitorRes.newlyClosedJournals ?? []) {
