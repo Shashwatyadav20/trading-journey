@@ -516,6 +516,62 @@ export class BreakoutRetestLifecycleManager {
     };
 
     if (record.state === "RETEST_CONFIRMED") {
+      const maxMovePctConfirmed =
+        typeof input.maxPostBreakoutMovePct === "number" &&
+        Number.isFinite(input.maxPostBreakoutMovePct) &&
+        input.maxPostBreakoutMovePct > 0
+          ? input.maxPostBreakoutMovePct
+          : DEFAULT_MAX_POST_BREAKOUT_MOVE_PCT;
+      const lvlConfirmed = record.breakoutLevel;
+      const extremeCandidates: number[] = [];
+      if (
+        typeof record.maxPostBreakoutPrice === "number" &&
+        Number.isFinite(record.maxPostBreakoutPrice) &&
+        record.maxPostBreakoutPrice > 0
+      ) {
+        extremeCandidates.push(record.maxPostBreakoutPrice);
+      }
+      if (
+        typeof input.currentLtp === "number" &&
+        Number.isFinite(input.currentLtp) &&
+        input.currentLtp > 0
+      ) {
+        extremeCandidates.push(input.currentLtp);
+      }
+      const confMsForConfirmed = record.breakoutConfirmedAtIso
+        ? Date.parse(record.breakoutConfirmedAtIso)
+        : 0;
+      for (const c of input.candles) {
+        if (
+          c.isComplete !== false &&
+          Number.isFinite(Date.parse(c.timestampIso)) &&
+          Date.parse(c.timestampIso) > confMsForConfirmed
+        ) {
+          extremeCandidates.push(
+            record.direction === "BULLISH" ? c.high : c.low
+          );
+        }
+      }
+      if (extremeCandidates.length > 0 && lvlConfirmed > 0) {
+        const extreme =
+          record.direction === "BULLISH"
+            ? Math.max(...extremeCandidates)
+            : Math.min(...extremeCandidates);
+        const movePct =
+          record.direction === "BULLISH"
+            ? ((extreme - lvlConfirmed) / lvlConfirmed) * 100
+            : ((lvlConfirmed - extreme) / lvlConfirmed) * 100;
+        next.maxPostBreakoutPrice = round2(extreme);
+        next.maxPostBreakoutMovePct = round2(movePct);
+        if (movePct >= maxMovePctConfirmed) {
+          return {
+            ...next,
+            state: "RETEST_EXPIRED",
+            expiredAtIso: nowIso,
+            expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(movePct)}% (>= ${maxMovePctConfirmed}%) past breakout level ₹${lvlConfirmed} without open trade.`,
+          };
+        }
+      }
       return next;
     }
 
@@ -703,6 +759,29 @@ export class BreakoutRetestLifecycleManager {
     return false;
   }
 
+  public async markCycleConsumedAsync(params: {
+    symbol: string;
+    userId?: string | null;
+    tradeId: string;
+    nowIso?: string;
+  }): Promise<void> {
+    const key = this.scopeKey(params.symbol, params.userId);
+    const existing = this.activeBySymbol.get(key);
+    if (!existing) return;
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const consumed: BreakoutRetestLifecycleRecord = {
+      ...existing,
+      state: "RETEST_EXPIRED",
+      expiredAtIso: nowIso,
+      expiryReason: `ENTERED_PAPER_TRADE:${params.tradeId}`,
+      updatedAtIso: nowIso,
+      version: existing.version + 1,
+    };
+    this.activeBySymbol.delete(key);
+    this.recordHistory(consumed);
+    await this.persistRecordAsync(consumed, existing.version);
+  }
+
   public getCategoryViews(userId?: string | null): {
     breakoutCategory: BreakoutRetestLifecycleRecord[];
     retestCategory: BreakoutRetestLifecycleRecord[];
@@ -714,7 +793,11 @@ export class BreakoutRetestLifecycleManager {
     const allActive = Array.from(this.activeBySymbol.values()).filter(matchesUser);
     const breakoutCategory = allActive.filter((r) => r.state === "BREAKOUT_WATCH");
     const retestCategory = allActive.filter(
-      (r) => r.state === "RETEST_PENDING" || r.state === "RETEST_CONFIRMED"
+      (r) =>
+        (r.state === "RETEST_PENDING" || r.state === "RETEST_CONFIRMED") &&
+        !r.expiredAtIso &&
+        !r.failedAtIso &&
+        !(typeof r.maxPostBreakoutMovePct === "number" && r.maxPostBreakoutMovePct >= 3.0)
     );
     const retestHistory = this.history.filter(
       (r) =>
@@ -860,7 +943,19 @@ export class BreakoutRetestLifecycleManager {
           stagedCycleIds.push(cycleId);
         }
 
-        if (state === "RETEST_FAILED" || state === "RETEST_EXPIRED") {
+        const isTerminalState =
+          state === "RETEST_FAILED" ||
+          state === "RETEST_EXPIRED" ||
+          String(state) === "EXPIRED" ||
+          String(state) === "OVEREXTENDED" ||
+          String(state) === "ENTERED" ||
+          String(state) === "CONSUMED" ||
+          String(state) === "COMPLETED" ||
+          String(state) === "INVALIDATED" ||
+          Boolean(expiredAtIso) ||
+          Boolean(record.failedAtIso);
+
+        if (isTerminalState) {
           stagedHistory.push(record);
         } else {
           stagedActive.push({
@@ -900,6 +995,13 @@ export class BreakoutRetestLifecycleManager {
 
       for (const cid of stagedCycleIds) {
         this.seenCycleIds.add(cid);
+      }
+      // Clear stale in-memory active entries for the hydrated user scope before committing
+      for (const [activeKey, activeRec] of Array.from(this.activeBySymbol.entries())) {
+        const sameScope = userId ? activeRec.userId === userId : !activeRec.userId;
+        if (sameScope) {
+          this.activeBySymbol.delete(activeKey);
+        }
       }
       for (const h of stagedHistory) {
         this.recordHistory(h);

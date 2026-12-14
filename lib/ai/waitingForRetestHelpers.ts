@@ -54,26 +54,60 @@ export function toSimplePriceStatus(
  * scoped strictly by authenticated userId (when provided) and keyed by cycleId
  * so separate cycles are preserved without cross-user leakage or duplication.
  */
+const EXCLUDED_RETEST_TERMINAL_STATES = new Set<string>([
+  "RETEST_EXPIRED",
+  "EXPIRED",
+  "OVEREXTENDED",
+  "ENTERED",
+  "CONSUMED",
+  "COMPLETED",
+  "INVALIDATED",
+  "RETEST_FAILED",
+]);
+
+function isEligiblePendingRetestRecord(
+  r: BreakoutRetestLifecycleRecord
+): boolean {
+  if (EXCLUDED_RETEST_TERMINAL_STATES.has(String(r.state))) return false;
+  if (r.state !== "RETEST_PENDING") return false;
+  if (r.expiredAtIso !== null && r.expiredAtIso !== undefined) return false;
+  if (r.failedAtIso !== null && r.failedAtIso !== undefined) return false;
+  if (
+    typeof r.maxPostBreakoutMovePct === "number" &&
+    Number.isFinite(r.maxPostBreakoutMovePct) &&
+    r.maxPostBreakoutMovePct >= 3.0
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function selectPendingRetestRecords(params: {
   retestCategoryRecords?: BreakoutRetestLifecycleRecord[] | null;
   evaluatedStocks?: Phase20EvaluatedStockPatternRecord[] | null;
   userId?: string | null;
 }): BreakoutRetestLifecycleRecord[] {
   const byCycleId = new Map<string, BreakoutRetestLifecycleRecord>();
+  const terminalCycleIds = new Set<string>();
   const matchesUser = (r: BreakoutRetestLifecycleRecord) => {
     if (!params.userId) return true;
     return r.userId === params.userId;
   };
 
   for (const r of params.retestCategoryRecords ?? []) {
-    if (r.state === "RETEST_PENDING" && matchesUser(r)) {
-      byCycleId.set(r.cycleId, r);
+    if (!matchesUser(r)) continue;
+    if (!isEligiblePendingRetestRecord(r)) {
+      terminalCycleIds.add(r.cycleId);
+      continue;
     }
+    byCycleId.set(r.cycleId, r);
   }
 
   for (const s of params.evaluatedStocks ?? []) {
     const r = s.retestLifecycle;
-    if (r && r.state === "RETEST_PENDING" && matchesUser(r)) {
+    if (!r || !matchesUser(r)) continue;
+    if (terminalCycleIds.has(r.cycleId)) continue;
+    if (isEligiblePendingRetestRecord(r)) {
       if (!byCycleId.has(r.cycleId)) {
         byCycleId.set(r.cycleId, r);
       }

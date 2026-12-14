@@ -4923,6 +4923,12 @@ export class AIStockPatternAndPaperTradeEngine {
 
             if (retestExecRes.executed && retestExecRes.openPosition) {
               this.processedBreakoutSignals.add(retestSignalId);
+              await this.lifecycleManager.markCycleConsumedAsync({
+                symbol: prep.symbol,
+                userId: prep.input.userId ?? null,
+                tradeId: retestExecRes.openPosition.tradeId,
+                nowIso: prep.referenceNowIso,
+              });
               paperTradeTriggered = true;
               activePaperTradeId = retestExecRes.openPosition.tradeId;
               paperRejectionReason = null;
