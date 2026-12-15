@@ -14,6 +14,11 @@ function fmtPrice(val: number | null | undefined): string {
   })}`;
 }
 
+function fmtMcapCr(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+  return `₹${Math.round(val).toLocaleString("en-IN")} Cr`;
+}
+
 export function AiStocksFundamentalRangeBoxTab({
   items,
   onSelectSymbol,
@@ -42,7 +47,7 @@ export function AiStocksFundamentalRangeBoxTab({
           No Fundamental Range Box Setups
         </h3>
         <p className="text-xs text-slate-400 max-w-md mx-auto">
-          Only fundamentally strong stocks (0 &lt; P/E &le; 45, positive earnings growth, healthy ROE) oscillating in a 10–30 day S/R range box (&le; 8% height) near resistance appear here.
+          Only large/mid-cap holding stocks (Market Cap &ge; ₹15,000 Cr, P/E &lt; 30, positive growing earnings) oscillating inside a multi-week S/R box (4%–18% height) appear here.
         </p>
       </section>
     );
@@ -60,7 +65,7 @@ export function AiStocksFundamentalRangeBoxTab({
             <span>Fundamental Range Box ({items.length})</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Showing {displayed.length} of {items.length} 10–30D horizontal S/R range boxes with strong Yahoo Finance fundamentals.
+            Showing {displayed.length} of {items.length} multi-week S/R holding boxes (Market Cap &ge; ₹15,000 Cr, P/E &lt; 30, Growing Earnings).
           </p>
         </div>
 
@@ -105,7 +110,7 @@ export function AiStocksFundamentalRangeBoxTab({
                   <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
                     {item.isBreakingOutWithVolume
                       ? "Breakout + Vol"
-                      : `${item.tradingDaysInBox}D Range Box`}
+                      : `${item.tradingDaysInBox}D S/R Box`}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
@@ -125,19 +130,20 @@ export function AiStocksFundamentalRangeBoxTab({
 
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
-                <div className="text-[10px] text-slate-400">P/E Ratio</div>
-                <div className="font-mono font-semibold text-emerald-300">
-                  {item.peRatio !== null ? item.peRatio.toFixed(2) : "—"}
+                <div className="text-[10px] text-slate-400">Market Cap</div>
+                <div className="font-mono font-semibold text-indigo-300">
+                  {fmtMcapCr(item.marketCapCr)}
                 </div>
               </div>
               <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
                 <div className="text-[10px] text-slate-400">
-                  Earnings Growth
+                  P/E (&lt; 30) · Growth
                 </div>
                 <div className="font-mono font-semibold text-emerald-300">
+                  {item.peRatio !== null ? item.peRatio.toFixed(1) : "—"}
                   {item.earningsGrowthPct !== null
-                    ? `+${item.earningsGrowthPct.toFixed(1)}%`
-                    : "—"}
+                    ? ` · +${item.earningsGrowthPct.toFixed(1)}%`
+                    : ""}
                 </div>
               </div>
               <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
@@ -158,7 +164,7 @@ export function AiStocksFundamentalRangeBoxTab({
               <span>
                 Touches: {item.supportTouches}S / {item.resistanceTouches}R
                 {item.boxHeightPct !== null
-                  ? ` · Box ${item.boxHeightPct.toFixed(1)}%`
+                  ? ` · Box Range ${item.boxHeightPct.toFixed(1)}%`
                   : ""}
               </span>
               {onSelectSymbol && (

@@ -27,6 +27,7 @@ export interface FundamentalRangeBoxCardItem {
   symbol: string;
   companyName: string;
   currentPrice: number | null;
+  marketCapCr: number | null;
   peRatio: number | null;
   earningsGrowthPct: number | null;
   returnOnEquityPct: number | null;
@@ -909,6 +910,12 @@ export function selectFundamentalRangeBoxSetups(params: {
     if (!box || !box.detected || !box.qualified) continue;
     const price = s.ltp ?? s.currentPrice ?? null;
     if (price === null || !Number.isFinite(price) || price <= 0) continue;
+    if (
+      (box.resistancePrice !== null && price > box.resistancePrice * 1.015) ||
+      (box.supportPrice !== null && price < box.supportPrice * 0.985)
+    ) {
+      continue;
+    }
 
     seen.add(sym);
     const f = box.fundamentals ?? s.fundamentals ?? null;
@@ -916,6 +923,9 @@ export function selectFundamentalRangeBoxSetups(params: {
       symbol: sym,
       companyName: s.companyName || sym,
       currentPrice: price,
+      marketCapCr:
+        f?.marketCapCr ??
+        (f?.marketCapInr ? Math.round((f.marketCapInr / 1e7) * 100) / 100 : null),
       peRatio: f?.peRatio ?? f?.trailingPE ?? f?.forwardPE ?? null,
       earningsGrowthPct: f?.earningsGrowthPct ?? f?.revenueGrowthPct ?? null,
       returnOnEquityPct: f?.returnOnEquityPct ?? null,

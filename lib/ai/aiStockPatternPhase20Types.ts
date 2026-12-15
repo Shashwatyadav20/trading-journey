@@ -341,6 +341,8 @@ export interface FundamentalMetricsSnapshot {
   trailingPE: number | null;
   forwardPE: number | null;
   peRatio: number | null;
+  marketCapInr: number | null;
+  marketCapCr: number | null;
   epsTrailingTwelveMonths: number | null;
   earningsGrowthPct: number | null;
   revenueGrowthPct: number | null;

@@ -74,10 +74,23 @@ export function passesFundamentalQualityGate(
     return { passed: false, reason: "FUNDAMENTALS_UNAVAILABLE" };
   }
   const pe = f.peRatio ?? f.trailingPE ?? f.forwardPE;
-  const hasPositiveEps =
-    f.epsTrailingTwelveMonths !== null &&
-    Number.isFinite(f.epsTrailingTwelveMonths) &&
-    f.epsTrailingTwelveMonths > 0;
+  if (pe === null || !Number.isFinite(pe) || pe <= 0 || pe >= 30) {
+    return {
+      passed: false,
+      reason: `PE_OUT_OF_RANGE (${pe === null ? "null" : round2(pe)}; require 0 < P/E < 30)`,
+    };
+  }
+  const mcapCr =
+    f.marketCapCr ??
+    (f.marketCapInr !== null && Number.isFinite(f.marketCapInr)
+      ? round2(f.marketCapInr / 1e7)
+      : null);
+  if (mcapCr === null || !Number.isFinite(mcapCr) || mcapCr < 15000) {
+    return {
+      passed: false,
+      reason: `MARKET_CAP_BELOW_15000_CR (${mcapCr === null ? "null" : round2(mcapCr)} Cr)`,
+    };
+  }
   if (
     f.epsTrailingTwelveMonths !== null &&
     Number.isFinite(f.epsTrailingTwelveMonths) &&
@@ -85,40 +98,14 @@ export function passesFundamentalQualityGate(
   ) {
     return { passed: false, reason: "NEGATIVE_OR_ZERO_EPS" };
   }
-  if (pe !== null && Number.isFinite(pe)) {
-    if (pe <= 0 || pe > 55) {
-      return {
-        passed: false,
-        reason: `PE_OUT_OF_RANGE (${round2(pe)})`,
-      };
-    }
-  } else if (!hasPositiveEps) {
-    return { passed: false, reason: "PE_AND_EPS_UNAVAILABLE" };
-  }
-
-  const hasGrowthField =
-    (f.earningsGrowthPct !== null && Number.isFinite(f.earningsGrowthPct)) ||
-    (f.revenueGrowthPct !== null && Number.isFinite(f.revenueGrowthPct));
-  const hasPositiveEarningsGrowth =
-    f.earningsGrowthPct !== null &&
-    Number.isFinite(f.earningsGrowthPct) &&
-    f.earningsGrowthPct > 0;
-  const hasPositiveRevenueGrowth =
-    f.revenueGrowthPct !== null &&
-    Number.isFinite(f.revenueGrowthPct) &&
-    f.revenueGrowthPct > 0;
-  if (hasGrowthField && !hasPositiveEarningsGrowth && !hasPositiveRevenueGrowth) {
-    return { passed: false, reason: "NON_POSITIVE_GROWTH" };
-  }
-
   if (
-    f.returnOnEquityPct !== null &&
-    Number.isFinite(f.returnOnEquityPct) &&
-    f.returnOnEquityPct < 8
+    f.earningsGrowthPct === null ||
+    !Number.isFinite(f.earningsGrowthPct) ||
+    f.earningsGrowthPct <= 0
   ) {
     return {
       passed: false,
-      reason: `LOW_ROE (${round2(f.returnOnEquityPct)}%)`,
+      reason: `EARNINGS_NOT_GROWING (${f.earningsGrowthPct === null ? "null" : `${round2(f.earningsGrowthPct)}%`})`,
     };
   }
   return { passed: true, reason: null };
@@ -167,8 +154,9 @@ export function detectFundamentalRangeBox(params: {
     breakingOutWithVol: boolean;
   } | null = null;
 
-  const maxLookback = Math.min(45, daily.length);
-  for (let days = maxLookback; days >= 10; days--) {
+  const maxLookback = Math.min(65, daily.length);
+  const minLookback = daily.length >= 15 ? 15 : 10;
+  for (let days = maxLookback; days >= minLookback; days--) {
     const windowBars = daily.slice(daily.length - days);
     const boxRefBars = windowBars.slice(0, -1);
     if (boxRefBars.length < 9) continue;
@@ -182,7 +170,7 @@ export function detectFundamentalRangeBox(params: {
     }
 
     const heightPct = ((resistance - support) / support) * 100;
-    if (heightPct > 14.0 || heightPct < 3.5) continue;
+    if (heightPct > 18.0 || heightPct < 4.0) continue;
 
     const supTol = support * 0.015;
     const resTol = resistance * 0.015;
@@ -221,11 +209,12 @@ export function detectFundamentalRangeBox(params: {
       avgVol > 0 && latestBar.volume > 0 ? round2(latestBar.volume / avgVol) : null;
 
     const refPrice = params.currentPrice ?? latestBar.close;
+    // Must be inside S/R box (no breakdown < -1.5% below support) or within <= +1.5% above resistance
     const insideRangeOrBreakingOut =
-      refPrice >= support * 0.99 && refPrice <= resistance * 1.02;
+      refPrice >= support * 0.985 && refPrice <= resistance * 1.015;
     const breakingOutWithVol =
       refPrice > resistance &&
-      refPrice <= resistance * 1.02 &&
+      refPrice <= resistance * 1.015 &&
       volRatio !== null &&
       volRatio >= 1.2;
 

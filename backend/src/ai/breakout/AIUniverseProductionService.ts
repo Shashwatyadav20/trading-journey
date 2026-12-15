@@ -457,7 +457,7 @@ export async function fetchYahooFundamentalsWithFallback(
     const crumbParam = auth ? `&crumb=${encodeURIComponent(auth.crumb)}` : "";
     const url = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(
       ticker
-    )}?modules=summaryDetail,defaultKeyStatistics,financialData${crumbParam}`;
+    )}?modules=summaryDetail,defaultKeyStatistics,financialData,price${crumbParam}`;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -477,6 +477,7 @@ export async function fetchYahooFundamentalsWithFallback(
             summaryDetail?: Record<string, unknown>;
             defaultKeyStatistics?: Record<string, unknown>;
             financialData?: Record<string, unknown>;
+            price?: Record<string, unknown>;
           }>;
         };
       };
@@ -486,11 +487,18 @@ export async function fetchYahooFundamentalsWithFallback(
       const sd = first.summaryDetail ?? {};
       const ks = first.defaultKeyStatistics ?? {};
       const fd = first.financialData ?? {};
+      const pr = first.price ?? {};
 
       const trailingPE = readYahooRawNumber(sd.trailingPE);
       const forwardPE =
         readYahooRawNumber(sd.forwardPE) ?? readYahooRawNumber(ks.forwardPE);
       const peRatio = trailingPE ?? forwardPE;
+      const marketCapInr =
+        readYahooRawNumber(sd.marketCap) ?? readYahooRawNumber(pr.marketCap);
+      const marketCapCr =
+        marketCapInr !== null && marketCapInr > 0
+          ? Math.round((marketCapInr / 1e7) * 100) / 100
+          : null;
       const epsTrailingTwelveMonths = readYahooRawNumber(ks.trailingEps);
       const earningsQtrGrowth =
         readYahooRawNumber(ks.earningsQuarterlyGrowth) ??
@@ -503,6 +511,8 @@ export async function fetchYahooFundamentalsWithFallback(
         trailingPE: trailingPE !== null ? Math.round(trailingPE * 100) / 100 : null,
         forwardPE: forwardPE !== null ? Math.round(forwardPE * 100) / 100 : null,
         peRatio: peRatio !== null ? Math.round(peRatio * 100) / 100 : null,
+        marketCapInr: marketCapInr !== null ? Math.round(marketCapInr) : null,
+        marketCapCr,
         epsTrailingTwelveMonths:
           epsTrailingTwelveMonths !== null
             ? Math.round(epsTrailingTwelveMonths * 100) / 100

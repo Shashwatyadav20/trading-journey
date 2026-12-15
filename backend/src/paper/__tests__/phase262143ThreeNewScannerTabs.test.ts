@@ -98,6 +98,8 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       trailingPE: 24.5,
       forwardPE: 21.0,
       peRatio: 24.5,
+      marketCapInr: 250_000_000_000,
+      marketCapCr: 25_000,
       epsTrailingTwelveMonths: 42.1,
       earningsGrowthPct: 18.4,
       revenueGrowthPct: 14.2,
@@ -108,8 +110,8 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
 
     const weakFundamentals: FundamentalMetricsSnapshot = {
       ...strongFundamentals,
-      trailingPE: 78.0,
-      peRatio: 78.0,
+      trailingPE: 32.0,
+      peRatio: 32.0,
       earningsGrowthPct: -8.5,
       revenueGrowthPct: -2.0,
     };
@@ -494,7 +496,7 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     expect(cards[0].status).toBe("Inside Trendline • Near Breakout");
   });
 
-  it("7. Fundamental Range Box qualifies 15–45D horizontal S/R box (3.5%–14% height) even when optional Yahoo ROE/growth fields are omitted", async () => {
+  it("7. Fundamental Range Box enforces P/E < 30, Market Cap >= ₹15,000 Cr, growing earnings, and excludes > +1.5% breakouts", async () => {
     // 20 trading days oscillating cleanly between Support 200 and Resistance 220 (10% box height)
     const rangeBars: Phase20OhlcvCandle[] = [];
     for (let d = 0; d < 20; d++) {
@@ -506,13 +508,15 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       rangeBars.push(dayBar(d, 208, high, low, close, 90_000));
     }
 
-    const partialFundamentals: FundamentalMetricsSnapshot = {
-      trailingPE: 28.4,
-      forwardPE: null,
-      peRatio: 28.4,
+    const qualifyingFund: FundamentalMetricsSnapshot = {
+      trailingPE: 26.4,
+      forwardPE: 24.0,
+      peRatio: 26.4,
+      marketCapInr: 180_000_000_000,
+      marketCapCr: 18_000,
       epsTrailingTwelveMonths: 18.5,
-      earningsGrowthPct: null,
-      revenueGrowthPct: null,
+      earningsGrowthPct: 16.2,
+      revenueGrowthPct: 12.0,
       returnOnEquityPct: null,
       debtToEquity: null,
       retrievedAtIso: "2026-12-15T06:00:00.000Z",
@@ -521,9 +525,10 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     const engine = new AIStockPatternAndPaperTradeEngine({
       autoPaperTradeEnabled: false,
     });
-    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
-      symbol: "PARTIALBOX",
-      companyName: "Partial Fund Box Ltd",
+    // 1) Qualifying large-cap P/E < 30 inside box -> PASS
+    const resPass = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "HOLDINGBOX",
+      companyName: "Holding Fund Box Ltd",
       exchange: "NSE",
       userId: "user-1",
       requireDurableLifecyclePersistence: false,
@@ -531,19 +536,64 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       priceStatus: "LIVE",
       dataFreshness: "FRESH",
       candles: rangeBars,
-      fundamentals: partialFundamentals,
+      fundamentals: qualifyingFund,
     });
+    expect(resPass.record.fundamentalRangeBox?.detected).toBe(true);
+    expect(resPass.record.fundamentalRangeBox?.qualified).toBe(true);
+    expect(resPass.record.fundamentalRangeBox?.boxHeightPct).toBeGreaterThanOrEqual(4.0);
+    expect(resPass.record.fundamentalRangeBox?.boxHeightPct).toBeLessThanOrEqual(18.0);
 
-    expect(res.record.fundamentalRangeBox?.detected).toBe(true);
-    expect(res.record.fundamentalRangeBox?.qualified).toBe(true);
-    expect(res.record.fundamentalRangeBox?.boxHeightPct).toBeGreaterThanOrEqual(3.5);
-    expect(res.record.fundamentalRangeBox?.boxHeightPct).toBeLessThanOrEqual(14.0);
+    // 2) P/E >= 30 -> REJECT
+    const resHighPe = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "HIGHPEBOX",
+      companyName: "High PE Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 212,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: rangeBars,
+      fundamentals: { ...qualifyingFund, peRatio: 30.5, trailingPE: 30.5 },
+    });
+    expect(resHighPe.record.fundamentalRangeBox?.qualified).toBe(false);
+
+    // 3) Market Cap < ₹15,000 Cr -> REJECT
+    const resSmallCap = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "SMALLCAPBOX",
+      companyName: "Small Cap Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 212,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: rangeBars,
+      fundamentals: { ...qualifyingFund, marketCapCr: 12_000, marketCapInr: 120_000_000_000 },
+    });
+    expect(resSmallCap.record.fundamentalRangeBox?.qualified).toBe(false);
+
+    // 4) Already broke out > +1.5% above resistance (220 * 1.03 = 226.6) -> EXCLUDE
+    const resExtended = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "EXTBOX",
+      companyName: "Extended Box Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 226.6,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: rangeBars,
+      fundamentals: qualifyingFund,
+    });
+    expect(resExtended.record.fundamentalRangeBox?.detected).toBe(false);
 
     const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
       includeAllUniverseStocks: true,
       userId: "user-1",
     });
     const cards = selectFundamentalRangeBoxSetups({ scannerSnapshot: snap });
-    expect(cards.map((c) => c.symbol)).toEqual(["PARTIALBOX"]);
+    expect(cards.map((c) => c.symbol)).toEqual(["HOLDINGBOX"]);
+    expect(cards[0].marketCapCr).toBe(18_000);
   });
 });
