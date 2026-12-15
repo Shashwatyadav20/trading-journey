@@ -617,6 +617,14 @@ export function selectQualifiedConsolidations(params: {
 
     const currentPrice = s.ltp ?? s.currentPrice ?? null;
     const breakoutLevel = cons.consolidationHigh;
+    if (
+      currentPrice !== null &&
+      Number.isFinite(currentPrice) &&
+      currentPrice > breakoutLevel
+    ) {
+      // Already above consolidation resistance (e.g. EIHOTEL); exclude from Consolidation / Near Breakout
+      continue;
+    }
     let distanceToBreakoutInr: number | null = null;
     let distanceToBreakoutPct: number | null = null;
     if (
@@ -625,10 +633,13 @@ export function selectQualifiedConsolidations(params: {
       currentPrice > 0
     ) {
       distanceToBreakoutInr =
-        Math.round((breakoutLevel - currentPrice) * 100) / 100;
+        Math.max(0, Math.round((breakoutLevel - currentPrice) * 100) / 100);
       distanceToBreakoutPct =
-        Math.round(((breakoutLevel - currentPrice) / currentPrice) * 10_000) /
-        100;
+        Math.max(
+          0,
+          Math.round(((breakoutLevel - currentPrice) / currentPrice) * 10_000) /
+            100
+        );
     }
 
     const hasImpulse = Boolean(s.bullishImpulse?.detected);

@@ -1776,7 +1776,17 @@ export function detectImpulseConsolidationAndBreakout(params: {
   const consIndices: number[] = [];
   for (let idx = consStartIdx; idx <= consEndIdx; idx++) consIndices.push(idx);
 
-  if (!supportStable || !isRangeValid) {
+  const postConsBars = completedCandles.slice(consEndIdx + 1);
+  const postConsPeakHigh = Math.max(
+    params.currentPrice ?? 0,
+    ...postConsBars.map((c) => c.high)
+  );
+  const alreadyBrokenOutExtended =
+    consHigh > 0 &&
+    postConsBars.length >= 2 &&
+    postConsPeakHigh >= consHigh * 1.03;
+
+  if (!supportStable || !isRangeValid || alreadyBrokenOutExtended) {
     const failedState: Phase20ConsolidationState = !supportStable
       ? "FAILED"
       : "INVALID";
