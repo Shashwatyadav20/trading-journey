@@ -352,6 +352,10 @@ export function detectLongTrendlineBreakout(params: {
     status: "Watching Trendline Breakout" | "Trendline Breakout Triggered";
     distInr: number;
     distPct: number;
+    startTimestampIso: string;
+    startPrice: number;
+    endTimestampIso: string;
+    touchpointCoords: Array<{ timestampIso: string; price: number }>;
   } | null = null;
 
   for (let i1 = minAnchorIdx; i1 <= maxAnchorIdx; i1++) {
@@ -377,6 +381,7 @@ export function detectLongTrendlineBreakout(params: {
       let staleBreakout = false;
       let touches = 0;
       let lastTouch = -3;
+      const touchpointCoords: Array<{ timestampIso: string; price: number }> = [];
       for (let k = i1; k < breakoutIdx; k++) {
         const expected = lineAt(k);
         if (k < breakoutIdx - 2 && bars[k].close > expected * 1.005) {
@@ -393,6 +398,10 @@ export function detectLongTrendlineBreakout(params: {
         ) {
           touches++;
           lastTouch = k;
+          touchpointCoords.push({
+            timestampIso: bars[k].timestampIso,
+            price: round2(bars[k].high),
+          });
         }
       }
       if (staleBreakout || touches < 3) continue;
@@ -438,6 +447,10 @@ export function detectLongTrendlineBreakout(params: {
           status,
           distInr,
           distPct,
+          startTimestampIso: bars[i1].timestampIso,
+          startPrice: round2(p1.high),
+          endTimestampIso: breakoutBar.timestampIso,
+          touchpointCoords,
         };
       }
     }
@@ -469,6 +482,13 @@ export function detectLongTrendlineBreakout(params: {
     volumeRatio,
     stopLossPrice: sl,
     targetPrice: tp,
+    trendlineOverlay: {
+      startTimestampIso: best.startTimestampIso,
+      startPrice: best.startPrice,
+      endTimestampIso: best.endTimestampIso,
+      endPrice: best.trendlineLevel,
+      touchpoints: best.touchpointCoords,
+    },
     rejectionReason: volOk
       ? null
       : `VOLUME_BELOW_1_2X (${volumeRatio ?? "null"}x)`,
@@ -549,6 +569,7 @@ export function detectImpulse4hTrendline15m(params: {
       volRatio: number;
       impStart: number;
       impHigh: number;
+      impStartIso: string;
       impEndIso: string;
     } | null = null;
 
@@ -590,6 +611,7 @@ export function detectImpulse4hTrendline15m(params: {
         volRatio: round2(volRatio),
         impStart,
         impHigh,
+        impStartIso: impBars[0].timestampIso,
         impEndIso: impBars[impBars.length - 1].timestampIso,
       };
       break;
@@ -685,6 +707,24 @@ export function detectImpulse4hTrendline15m(params: {
       trigger15mVolumeRatio: triggerVolRatio,
       stopLossPrice: sl,
       targetPrice: tp,
+      impulseStartTimestampIso: foundImpulse.impStartIso,
+      impulseEndTimestampIso: foundImpulse.impEndIso,
+      trendlineOverlay: {
+        startTimestampIso: pullback[0].timestampIso,
+        startPrice: round2(firstHigh),
+        endTimestampIso: pullback[pullback.length - 1].timestampIso,
+        endPrice: projectedTrigger,
+        touchpoints: [
+          {
+            timestampIso: pullback[0].timestampIso,
+            price: round2(firstHigh),
+          },
+          {
+            timestampIso: pullback[pullback.length - 1].timestampIso,
+            price: round2(lastHigh),
+          },
+        ],
+      },
       rejectionReason: null,
     };
   }

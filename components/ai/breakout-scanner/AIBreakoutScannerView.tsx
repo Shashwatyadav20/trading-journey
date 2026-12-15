@@ -45,6 +45,7 @@ import { selectCanonicalAutomatedPaperPositions } from "../../../lib/ai/automate
 import { selectEntryDiagnostics } from "../../../lib/ai/entryDiagnosticsHelpers";
 import { AiStocksEntryDiagnosticsSection } from "./AiStocksEntryDiagnosticsSection";
 import { AIBreakoutStockDetailDrawer } from "./AIBreakoutStockDetailDrawer";
+import { ScannerSetupChartModal } from "./ScannerSetupChartModal";
 import { WaitingForRetestTabPanel } from "./WaitingForRetestTabPanel";
 import { AiStocksOverviewTab } from "./AiStocksOverviewTab";
 import { AiStocksBreakoutSetupsTab } from "./AiStocksBreakoutSetupsTab";
@@ -58,6 +59,7 @@ import { AiStocksHistoryTab } from "./AiStocksHistoryTab";
 
 export function AIBreakoutScannerView() {
   const [activeTab, setActiveTab] = useState<AiStocksMainTabId>("overview");
+  const [chartModalSymbol, setChartModalSymbol] = useState<string | null>(null);
   const [symbolInput, setSymbolInput] = useState("");
   const [evaluatingSymbol, setEvaluatingSymbol] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
@@ -165,10 +167,7 @@ export function AIBreakoutScannerView() {
   const handleOpenView = (symbol: string) => {
     const clean = symbol.trim().toUpperCase();
     if (!clean) return;
-    setSelectedSymbol(clean);
-    if (!reportsBySymbol[clean]) {
-      void handleFetchStockDetail(clean);
-    }
+    setChartModalSymbol(clean);
   };
 
   const handleEvaluateSymbol = async (e: React.FormEvent) => {
@@ -737,6 +736,33 @@ export function AIBreakoutScannerView() {
       )}
 
       {activeTab === "history" && <AiStocksHistoryTab items={historyItems} />}
+
+      {/* Annotated Pattern Chart Modal */}
+      <ScannerSetupChartModal
+        symbol={chartModalSymbol}
+        activeTab={activeTab}
+        evaluatedRecord={
+          chartModalSymbol
+            ? patternSnapshot?.evaluatedStocks.find(
+                (s) => s.symbol === chartModalSymbol
+              ) ?? null
+            : null
+        }
+        retestRecord={
+          chartModalSymbol
+            ? patternSnapshot?.retestCategoryRecords?.find(
+                (r) => r.symbol === chartModalSymbol
+              ) ?? null
+            : null
+        }
+        onClose={() => setChartModalSymbol(null)}
+        onOpenResearchDrawer={(sym) => {
+          setSelectedSymbol(sym);
+          if (!reportsBySymbol[sym]) {
+            void handleFetchStockDetail(sym);
+          }
+        }}
+      />
 
       {/* Stock Detail Drawer */}
       <AIBreakoutStockDetailDrawer

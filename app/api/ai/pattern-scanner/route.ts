@@ -66,6 +66,33 @@ export async function handlePatternScannerGet(
       automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync(),
     ]);
 
+    const chartSymbolRaw = url.searchParams.get("chartSymbol");
+    if (chartSymbolRaw && chartSymbolRaw.trim()) {
+      const cleanChartSym = chartSymbolRaw
+        .trim()
+        .toUpperCase()
+        .replace(/^NSE:/, "")
+        .replace(/\.(NS|BO)$/, "");
+      const persistedRow = engine.getPersistedRowsBySymbol().get(cleanChartSym);
+      const chartSnap = engine.getSnapshot(new Date().toISOString(), {
+        includeAllUniverseStocks: true,
+        userId: authUser.userId,
+      });
+      const evaluatedRecord =
+        chartSnap.evaluatedStocks.find((s) => s.symbol === cleanChartSym) ?? null;
+      const retestRecord =
+        chartSnap.retestCategoryRecords?.find(
+          (r) => r.symbol === cleanChartSym
+        ) ?? null;
+      return NextResponse.json({
+        ok: true,
+        symbol: cleanChartSym,
+        candles: persistedRow?.candles ?? [],
+        evaluatedRecord,
+        retestRecord,
+      });
+    }
+
     const paperSnap = automatedBreakoutPaperTradingEngine.getSnapshot();
     engine.updateAutomationControls({
       autoPaperTradeEnabled: paperSnap.autoPaperTradingEnabled,

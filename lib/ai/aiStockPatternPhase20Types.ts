@@ -365,6 +365,14 @@ export interface FundamentalRangeBoxResult {
   rejectionReason: string | null;
 }
 
+export interface TrendlineOverlayGeometry {
+  startTimestampIso: string;
+  startPrice: number;
+  endTimestampIso: string;
+  endPrice: number;
+  touchpoints: Array<{ timestampIso: string; price: number }>;
+}
+
 export interface LongTrendlineBreakoutResult {
   detected: boolean;
   qualified: boolean;
@@ -383,6 +391,7 @@ export interface LongTrendlineBreakoutResult {
   volumeRatio: number | null;
   stopLossPrice: number | null;
   targetPrice: number | null;
+  trendlineOverlay?: TrendlineOverlayGeometry | null;
   rejectionReason: string | null;
 }
 
@@ -400,6 +409,9 @@ export interface Impulse4hTrendline15mResult {
   trigger15mVolumeRatio: number | null;
   stopLossPrice: number | null;
   targetPrice: number | null;
+  trendlineOverlay?: TrendlineOverlayGeometry | null;
+  impulseStartTimestampIso?: string | null;
+  impulseEndTimestampIso?: string | null;
   rejectionReason: string | null;
 }
 
