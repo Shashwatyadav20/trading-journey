@@ -3208,6 +3208,11 @@ export class AIStockPatternAndPaperTradeEngine {
     this.hasAttemptedLazyPreload = true;
 
     if (this.evaluatedBySymbol.size > 0 && !options?.forceReload) {
+      try {
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+      } catch {
+        // Non-fatal: fundamentals hydration can retry on next refresh
+      }
       return this.buildCurrentUniverseTelemetry();
     }
 
@@ -3240,6 +3245,11 @@ export class AIStockPatternAndPaperTradeEngine {
           nowMs: refMs,
           productionService: svc,
         });
+      }
+      try {
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+      } catch {
+        // Non-fatal: fundamentals hydration can retry on next refresh
       }
       return this.buildCurrentUniverseTelemetry();
     }
@@ -3285,6 +3295,11 @@ export class AIStockPatternAndPaperTradeEngine {
         rows: localRows,
         telemetry: localTelemetry,
       });
+      try {
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+      } catch {
+        // Non-fatal: fundamentals hydration can retry on next refresh
+      }
       return this.buildCurrentUniverseTelemetry();
     }
 
@@ -3300,7 +3315,12 @@ export class AIStockPatternAndPaperTradeEngine {
           batchRes.updatedRows,
           batchRes.telemetry
         );
-        return this.buildCurrentUniverseTelemetry();
+        try {
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+      } catch {
+        // Non-fatal: fundamentals hydration can retry on next refresh
+      }
+      return this.buildCurrentUniverseTelemetry();
       }
       this.universeTelemetry = {
         ...batchRes.telemetry,

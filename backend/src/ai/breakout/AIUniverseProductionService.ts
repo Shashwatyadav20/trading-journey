@@ -41,7 +41,7 @@ export interface UniverseEquityDescriptor {
   sector?: string | null;
 }
 
-const MAX_PERSISTED_4H_CANDLES = 25;
+const MAX_PERSISTED_4H_CANDLES = 130;
 const DEFAULT_MAX_FRESH_AGE_HOURS = 48;
 
 export function isValidPatternOhlcvCandle(
@@ -386,6 +386,47 @@ const fundamentalsCache = new Map<
   { expiresAtMs: number; value: FundamentalMetricsSnapshot | null }
 >();
 
+let cachedYahooCrumb: { cookie: string; crumb: string; expiresAtMs: number } | null = null;
+
+async function getYahooCrumbAsync(
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  nowMs: number
+): Promise<{ cookie: string; crumb: string } | null> {
+  if (cachedYahooCrumb && cachedYahooCrumb.expiresAtMs > nowMs) {
+    return cachedYahooCrumb;
+  }
+  try {
+    const c1 = new AbortController();
+    const t1 = setTimeout(() => c1.abort(), timeoutMs);
+    const r1 = await fetchImpl("https://fc.yahoo.com", {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: c1.signal,
+    }).finally(() => clearTimeout(t1));
+    const setCookie = r1.headers.get("set-cookie") ?? "";
+    const cookie = setCookie
+      .split(",")
+      .map((s) => s.split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+    if (!cookie) return null;
+
+    const c2 = new AbortController();
+    const t2 = setTimeout(() => c2.abort(), timeoutMs);
+    const r2 = await fetchImpl("https://query1.finance.yahoo.com/v1/test/getcrumb", {
+      headers: { "User-Agent": "Mozilla/5.0", Cookie: cookie },
+      signal: c2.signal,
+    }).finally(() => clearTimeout(t2));
+    if (!r2.ok) return null;
+    const crumb = (await r2.text()).trim();
+    if (!crumb) return null;
+    cachedYahooCrumb = { cookie, crumb, expiresAtMs: nowMs + 2 * 60 * 60 * 1000 };
+    return cachedYahooCrumb;
+  } catch {
+    return null;
+  }
+}
+
 function readYahooRawNumber(field: unknown): number | null {
   if (typeof field === "number" && Number.isFinite(field)) return field;
   if (field && typeof field === "object" && "raw" in field) {
@@ -409,11 +450,14 @@ export async function fetchYahooFundamentalsWithFallback(
     return cached.value;
   }
 
+  const auth = await getYahooCrumbAsync(fetchImpl, timeoutMs, nowMs);
+
   for (const suffix of [".NS", ".BO"]) {
     const ticker = `${clean}${suffix}`;
+    const crumbParam = auth ? `&crumb=${encodeURIComponent(auth.crumb)}` : "";
     const url = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(
       ticker
-    )}?modules=summaryDetail,defaultKeyStatistics,financialData`;
+    )}?modules=summaryDetail,defaultKeyStatistics,financialData${crumbParam}`;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -421,6 +465,7 @@ export async function fetchYahooFundamentalsWithFallback(
         headers: {
           "User-Agent": "Mozilla/5.0",
           Accept: "application/json",
+          ...(auth ? { Cookie: auth.cookie } : {}),
         },
         signal: controller.signal,
       }).finally(() => clearTimeout(timer));
@@ -507,7 +552,7 @@ export async function fetchYahoo4hCandlesForSymbol(
   const { result, timestamps, quote, provider } =
     await fetchYahooChartWithExchangeFallback({
       symbol: clean,
-      range: "20d",
+      range: "3mo",
       interval: "60m",
       fetchImpl,
       timeoutMs,

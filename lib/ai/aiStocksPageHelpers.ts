@@ -967,8 +967,8 @@ export function selectLongTrendlineBreakouts(params: {
     if (price === null || !Number.isFinite(price) || price <= 0) continue;
 
     const lvl = tl.trendlineBreakoutLevel;
-    if (lvl !== null && lvl > 0 && price > lvl * 1.02) {
-      continue; // exclude extended > +2.0% post-breakout stocks
+    if (lvl !== null && lvl > 0 && price > lvl * 1.025) {
+      continue; // exclude extended > +2.5% post-breakout stocks
     }
     const distInr =
       lvl !== null && lvl > 0

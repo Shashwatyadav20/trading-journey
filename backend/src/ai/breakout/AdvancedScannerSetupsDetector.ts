@@ -74,12 +74,10 @@ export function passesFundamentalQualityGate(
     return { passed: false, reason: "FUNDAMENTALS_UNAVAILABLE" };
   }
   const pe = f.peRatio ?? f.trailingPE ?? f.forwardPE;
-  if (pe === null || !Number.isFinite(pe) || pe <= 0 || pe > 45) {
-    return {
-      passed: false,
-      reason: `PE_OUT_OF_RANGE (${pe === null ? "null" : round2(pe)})`,
-    };
-  }
+  const hasPositiveEps =
+    f.epsTrailingTwelveMonths !== null &&
+    Number.isFinite(f.epsTrailingTwelveMonths) &&
+    f.epsTrailingTwelveMonths > 0;
   if (
     f.epsTrailingTwelveMonths !== null &&
     Number.isFinite(f.epsTrailingTwelveMonths) &&
@@ -87,6 +85,20 @@ export function passesFundamentalQualityGate(
   ) {
     return { passed: false, reason: "NEGATIVE_OR_ZERO_EPS" };
   }
+  if (pe !== null && Number.isFinite(pe)) {
+    if (pe <= 0 || pe > 55) {
+      return {
+        passed: false,
+        reason: `PE_OUT_OF_RANGE (${round2(pe)})`,
+      };
+    }
+  } else if (!hasPositiveEps) {
+    return { passed: false, reason: "PE_AND_EPS_UNAVAILABLE" };
+  }
+
+  const hasGrowthField =
+    (f.earningsGrowthPct !== null && Number.isFinite(f.earningsGrowthPct)) ||
+    (f.revenueGrowthPct !== null && Number.isFinite(f.revenueGrowthPct));
   const hasPositiveEarningsGrowth =
     f.earningsGrowthPct !== null &&
     Number.isFinite(f.earningsGrowthPct) &&
@@ -95,13 +107,14 @@ export function passesFundamentalQualityGate(
     f.revenueGrowthPct !== null &&
     Number.isFinite(f.revenueGrowthPct) &&
     f.revenueGrowthPct > 0;
-  if (!hasPositiveEarningsGrowth && !hasPositiveRevenueGrowth) {
+  if (hasGrowthField && !hasPositiveEarningsGrowth && !hasPositiveRevenueGrowth) {
     return { passed: false, reason: "NON_POSITIVE_GROWTH" };
   }
+
   if (
     f.returnOnEquityPct !== null &&
     Number.isFinite(f.returnOnEquityPct) &&
-    f.returnOnEquityPct < 10
+    f.returnOnEquityPct < 8
   ) {
     return {
       passed: false,
@@ -154,10 +167,9 @@ export function detectFundamentalRangeBox(params: {
     breakingOutWithVol: boolean;
   } | null = null;
 
-  const maxLookback = Math.min(30, daily.length);
+  const maxLookback = Math.min(45, daily.length);
   for (let days = maxLookback; days >= 10; days--) {
     const windowBars = daily.slice(daily.length - days);
-    // Use prior bars (excluding latest bar if breaking out) or full window to establish box bounds
     const boxRefBars = windowBars.slice(0, -1);
     if (boxRefBars.length < 9) continue;
 
@@ -170,10 +182,10 @@ export function detectFundamentalRangeBox(params: {
     }
 
     const heightPct = ((resistance - support) / support) * 100;
-    if (heightPct > 8.0 || heightPct < 0.5) continue;
+    if (heightPct > 14.0 || heightPct < 3.5) continue;
 
-    const supTol = support * 0.012;
-    const resTol = resistance * 0.012;
+    const supTol = support * 0.015;
+    const resTol = resistance * 0.015;
 
     let supTouches = 0;
     let resTouches = 0;
@@ -197,7 +209,7 @@ export function detectFundamentalRangeBox(params: {
     }
 
     if (supTouches < 2 || resTouches < 2) continue;
-    if (insideCount / boxRefBars.length < 0.75) continue;
+    if (insideCount / boxRefBars.length < 0.7) continue;
 
     const latestBar = windowBars[windowBars.length - 1];
     const priorVols = boxRefBars.map((b) => b.volume).filter((v) => v > 0);
@@ -209,12 +221,15 @@ export function detectFundamentalRangeBox(params: {
       avgVol > 0 && latestBar.volume > 0 ? round2(latestBar.volume / avgVol) : null;
 
     const refPrice = params.currentPrice ?? latestBar.close;
-    const nearResistance =
-      refPrice >= resistance * 0.97 && refPrice <= resistance * 1.02;
+    const insideRangeOrBreakingOut =
+      refPrice >= support * 0.99 && refPrice <= resistance * 1.02;
     const breakingOutWithVol =
-      refPrice > resistance && volRatio !== null && volRatio >= 1.2;
+      refPrice > resistance &&
+      refPrice <= resistance * 1.02 &&
+      volRatio !== null &&
+      volRatio >= 1.2;
 
-    if (!nearResistance && !breakingOutWithVol) continue;
+    if (!insideRangeOrBreakingOut) continue;
 
     bestBox = {
       support: round2(support),
@@ -284,20 +299,41 @@ export function detectLongTrendlineBreakout(params: {
     rejectionReason: reason,
   });
 
-  const daily = aggregateToDailyBars(params.candles);
-  if (daily.length < 21) {
-    return empty("INSUFFICIENT_DAILY_HISTORY (< 21 days)");
+  const completed4h = params.candles.filter((c) => c.isComplete !== false);
+  const use4hMode = completed4h.length >= 40;
+  const daily = use4hMode ? [] : aggregateToDailyBars(params.candles);
+  const bars: Array<{
+    timestampIso: string;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  }> = use4hMode ? completed4h : daily;
+
+  const minSpanBars = use4hMode ? 40 : 20;
+  const maxSpanBars = use4hMode ? 130 : 45;
+  const minPivotGap = use4hMode ? 8 : 6;
+  const touchTolPct = use4hMode ? 0.006 : 0.015;
+  const maxBelowPct = use4hMode ? 6.0 : 2.5;
+  const maxAbovePct = 2.5;
+
+  if (bars.length < minSpanBars + 1) {
+    return empty(
+      use4hMode
+        ? "INSUFFICIENT_4H_HISTORY (< 41 bars)"
+        : "INSUFFICIENT_DAILY_HISTORY (< 21 days)"
+    );
   }
 
-  const breakoutIdx = daily.length - 1;
-  const breakoutBar = daily[breakoutIdx];
+  const breakoutIdx = bars.length - 1;
+  const breakoutBar = bars[breakoutIdx];
   const refPrice =
     typeof params.currentPrice === "number" &&
     Number.isFinite(params.currentPrice) &&
     params.currentPrice > 0
       ? params.currentPrice
       : breakoutBar.close;
-  const avgVolBars = daily.slice(Math.max(0, breakoutIdx - 20), breakoutIdx);
+  const avgVolBars = bars.slice(Math.max(0, breakoutIdx - 20), breakoutIdx);
   const avgVol =
     avgVolBars.length > 0
       ? avgVolBars.reduce((s, b) => s + b.volume, 0) / avgVolBars.length
@@ -305,8 +341,8 @@ export function detectLongTrendlineBreakout(params: {
   const volumeRatio =
     avgVol > 0 && breakoutBar.volume > 0 ? round2(breakoutBar.volume / avgVol) : null;
 
-  const minAnchorIdx = Math.max(0, breakoutIdx - 45);
-  const maxAnchorIdx = breakoutIdx - 20;
+  const minAnchorIdx = Math.max(0, breakoutIdx - maxSpanBars);
+  const maxAnchorIdx = breakoutIdx - minSpanBars;
 
   let best: {
     spanDays: number;
@@ -319,16 +355,16 @@ export function detectLongTrendlineBreakout(params: {
   } | null = null;
 
   for (let i1 = minAnchorIdx; i1 <= maxAnchorIdx; i1++) {
-    const p1 = daily[i1];
+    const p1 = bars[i1];
     // Anchor must be a local peak
-    if (i1 > 0 && daily[i1 - 1].high > p1.high) continue;
-    if (i1 + 1 < breakoutIdx && daily[i1 + 1].high > p1.high) continue;
+    if (i1 > 0 && bars[i1 - 1].high > p1.high) continue;
+    if (i1 + 1 < breakoutIdx && bars[i1 + 1].high > p1.high) continue;
 
-    for (let i2 = i1 + 6; i2 <= breakoutIdx - 2; i2++) {
-      const p2 = daily[i2];
+    for (let i2 = i1 + minPivotGap; i2 <= breakoutIdx - 2; i2++) {
+      const p2 = bars[i2];
       if (p2.high >= p1.high) continue;
       // p2 must be a local swing high
-      if (daily[i2 - 1].high > p2.high || daily[i2 + 1].high > p2.high) continue;
+      if (bars[i2 - 1].high > p2.high || bars[i2 + 1].high > p2.high) continue;
 
       const slope = (p2.high - p1.high) / (i2 - i1);
       if (slope >= 0) continue;
@@ -337,19 +373,23 @@ export function detectLongTrendlineBreakout(params: {
       const levelAtBreakout = lineAt(breakoutIdx);
       if (!Number.isFinite(levelAtBreakout) || levelAtBreakout <= 0) continue;
 
-      // Exclude stale breakouts: no bar older than the last 2 sessions may close above the trendline
+      // Exclude stale breakouts: no bar older than the last 2 bars may close above the trendline
       let staleBreakout = false;
       let touches = 0;
       let lastTouch = -3;
       for (let k = i1; k < breakoutIdx; k++) {
         const expected = lineAt(k);
-        if (k < breakoutIdx - 1 && daily[k].close > expected * 1.005) {
+        if (k < breakoutIdx - 2 && bars[k].close > expected * 1.005) {
           staleBreakout = true;
           break;
         }
+        const isLocalPeak =
+          (k === 0 || bars[k - 1].high <= bars[k].high) &&
+          (k >= breakoutIdx - 1 || bars[k + 1].high <= bars[k].high);
         if (
-          Math.abs(daily[k].high - expected) / expected <= 0.015 &&
-          k - lastTouch >= 2
+          isLocalPeak &&
+          Math.abs(bars[k].high - expected) / expected <= touchTolPct &&
+          k - lastTouch >= (use4hMode ? 4 : 2)
         ) {
           touches++;
           lastTouch = k;
@@ -357,31 +397,33 @@ export function detectLongTrendlineBreakout(params: {
       }
       if (staleBreakout || touches < 3) continue;
 
-      // Check sideways consolidation base in the 3–8 bars immediately preceding current bar
-      const baseSlice = daily.slice(Math.max(i1 + 2, breakoutIdx - 6), breakoutIdx);
+      // Check sideways consolidation base in recent bars
+      const baseLookback = use4hMode ? 12 : 6;
+      const baseSlice = bars.slice(Math.max(i1 + 2, breakoutIdx - baseLookback), breakoutIdx);
       if (baseSlice.length < 3) continue;
       const baseHigh = Math.max(...baseSlice.map((b) => b.high));
       const baseLow = Math.min(...baseSlice.map((b) => b.low));
-      if (baseLow <= 0 || ((baseHigh - baseLow) / baseLow) * 100 > 9.0) continue;
+      if (baseLow <= 0 || ((baseHigh - baseLow) / baseLow) * 100 > 12.0) continue;
 
-      // Exclude extended post-breakout stocks (> +2.0% above trendlineLevel)
+      // Exclude extended post-breakout stocks (> +2.5% above trendlineLevel)
       const abovePct = ((refPrice - levelAtBreakout) / levelAtBreakout) * 100;
-      if (abovePct > 2.0) continue;
+      if (abovePct > maxAbovePct) continue;
 
       const distInr = round2(levelAtBreakout - refPrice);
       const distPct = round2(((levelAtBreakout - refPrice) / levelAtBreakout) * 100);
 
       let status: "Watching Trendline Breakout" | "Trendline Breakout Triggered" | null =
         null;
-      if (refPrice <= levelAtBreakout && distPct >= 0 && distPct <= 2.5) {
+      if (refPrice <= levelAtBreakout && distPct >= 0 && distPct <= maxBelowPct) {
         status = "Watching Trendline Breakout";
-      } else if (refPrice > levelAtBreakout && abovePct <= 2.0) {
+      } else if (refPrice > levelAtBreakout && abovePct <= maxAbovePct) {
         status = "Trendline Breakout Triggered";
       }
       if (!status) continue;
 
-      const spanDays = breakoutIdx - i1;
-      if (spanDays < 20 || spanDays > 45) continue;
+      const spanBars = breakoutIdx - i1;
+      if (spanBars < minSpanBars || spanBars > maxSpanBars) continue;
+      const spanDays = use4hMode ? Math.round(spanBars / 2) : spanBars;
 
       if (
         !best ||

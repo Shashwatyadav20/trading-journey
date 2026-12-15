@@ -441,4 +441,109 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     expect(cards[0].currentPrice).toBe(111.5);
     expect(cards[0].priceStatus).toBe("Live");
   });
+
+  it("6. CREDITACC-style 4H 1–2M upper-envelope descending trendline (40–130 bars, <= 6% below) qualifies as Inside Trendline • Near Breakout", async () => {
+    // 55 4H bars (~27 trading days): outer peaks at idx 2 (high 1080), idx 22 (high 1040), idx 42 (high 1000)
+    // Slope = -2.0/bar -> at idx 54 trendlineLevel = 976, currentPrice = 945 (-3.18% below, within 6%)
+    const bars: Phase20OhlcvCandle[] = [];
+    for (let i = 0; i < 55; i++) {
+      const line = 1080 - 2 * (i - 2);
+      if (i === 2) {
+        bars.push(h4Bar(i, 1065, 1080, 1055, 1070, 90_000));
+      } else if (i === 22) {
+        bars.push(h4Bar(i, 1025, 1040, 1015, 1028, 85_000));
+      } else if (i === 42) {
+        bars.push(h4Bar(i, 985, 1000, 975, 988, 80_000));
+      } else if (i >= 44 && i <= 54) {
+        bars.push(h4Bar(i, 940, 952, 932, 945, 65_000));
+      } else {
+        const mid = Math.max(945, line - 30);
+        bars.push(h4Bar(i, mid, mid + 8, mid - 8, mid + 2, 70_000));
+      }
+    }
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "CREDITACC_SIM",
+        companyName: "CreditAccess Sim",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 945,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: bars,
+      },
+      bars[bars.length - 1].timestampIso
+    );
+
+    expect(res.record.longTrendlineBreakout?.qualified).toBe(true);
+    expect(res.record.longTrendlineBreakout?.status).toBe("Watching Trendline Breakout");
+    expect(res.record.longTrendlineBreakout?.touchpoints).toBeGreaterThanOrEqual(3);
+    expect(res.record.longTrendlineBreakout?.distanceToTrendlinePct).toBeLessThanOrEqual(6.0);
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const cards = selectLongTrendlineBreakouts({ scannerSnapshot: snap });
+    expect(cards.map((c) => c.symbol)).toEqual(["CREDITACC_SIM"]);
+    expect(cards[0].status).toBe("Inside Trendline • Near Breakout");
+  });
+
+  it("7. Fundamental Range Box qualifies 15–45D horizontal S/R box (3.5%–14% height) even when optional Yahoo ROE/growth fields are omitted", async () => {
+    // 20 trading days oscillating cleanly between Support 200 and Resistance 220 (10% box height)
+    const rangeBars: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d < 20; d++) {
+      const isSup = d % 5 === 0;
+      const isRes = d % 5 === 2;
+      const low = isSup ? 200 : 204;
+      const high = isRes ? 220 : 215;
+      const close = isRes ? 217 : isSup ? 203 : 210;
+      rangeBars.push(dayBar(d, 208, high, low, close, 90_000));
+    }
+
+    const partialFundamentals: FundamentalMetricsSnapshot = {
+      trailingPE: 28.4,
+      forwardPE: null,
+      peRatio: 28.4,
+      epsTrailingTwelveMonths: 18.5,
+      earningsGrowthPct: null,
+      revenueGrowthPct: null,
+      returnOnEquityPct: null,
+      debtToEquity: null,
+      retrievedAtIso: "2026-12-15T06:00:00.000Z",
+    };
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "PARTIALBOX",
+      companyName: "Partial Fund Box Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 212,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: rangeBars,
+      fundamentals: partialFundamentals,
+    });
+
+    expect(res.record.fundamentalRangeBox?.detected).toBe(true);
+    expect(res.record.fundamentalRangeBox?.qualified).toBe(true);
+    expect(res.record.fundamentalRangeBox?.boxHeightPct).toBeGreaterThanOrEqual(3.5);
+    expect(res.record.fundamentalRangeBox?.boxHeightPct).toBeLessThanOrEqual(14.0);
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const cards = selectFundamentalRangeBoxSetups({ scannerSnapshot: snap });
+    expect(cards.map((c) => c.symbol)).toEqual(["PARTIALBOX"]);
+  });
 });
