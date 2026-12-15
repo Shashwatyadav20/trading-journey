@@ -303,5 +303,96 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     const tab3Cards = selectImpulse4hTrendlineSetups({ scannerSnapshot: snap });
     expect(tab3Cards.map((c) => c.symbol)).toEqual(["IMP4H"]);
     expect(tab3Cards[0].status).toBe("15m Breakout Triggered");
+    // Quick 3%–4% target (default 3.5%) above 15m trigger close
+    const close15m = trigRes.record.impulse4hTrendline15m!.trigger15mClosePrice!;
+    const tpPct =
+      ((trigRes.record.impulse4hTrendline15m!.targetPrice! - close15m) /
+        close15m) *
+      100;
+    expect(tpPct).toBeGreaterThanOrEqual(3.0);
+    expect(tpPct).toBeLessThanOrEqual(4.0);
+  });
+
+  it("4. Rejects 4H Impulse Trendline when prior price action is a falling breakdown instead of an established bullish trend", async () => {
+    // Falling pre-impulse bars (120 -> 100) followed by a bounce
+    const fallingCandles: Phase20OhlcvCandle[] = [
+      h4Bar(0, 120, 121, 118, 119, 40_000),
+      h4Bar(1, 119, 119.5, 114, 115, 42_000),
+      h4Bar(2, 115, 115.5, 108, 109, 45_000),
+      h4Bar(3, 109, 110, 100, 101, 44_000),
+      // Bounce impulse
+      h4Bar(4, 101, 106.5, 100.8, 106.0, 160_000),
+      h4Bar(5, 106, 112.5, 105.8, 112.0, 180_000),
+      // 4 descending pullback bars
+      h4Bar(6, 112, 112.2, 109.5, 110.5, 45_000),
+      h4Bar(7, 110.5, 111.4, 108.8, 109.8, 40_000),
+      h4Bar(8, 109.8, 110.6, 108.2, 109.2, 35_000),
+      h4Bar(9, 109.2, 110.0, 108.0, 109.0, 32_000),
+    ];
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "FALLING",
+      companyName: "Falling Prior Trend Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 109.2,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: fallingCandles,
+    });
+
+    expect(res.record.impulse4hTrendline15m?.qualified).toBe(false);
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    expect(selectImpulse4hTrendlineSetups({ scannerSnapshot: snap })).toHaveLength(0);
+  });
+
+  it("5. Transitions Watching 15m Breakout to 15m Breakout Triggered when live price breaks above trendlineTriggerPrice", async () => {
+    const candles4h: Phase20OhlcvCandle[] = [
+      h4Bar(0, 100, 101, 99, 100.2, 40_000),
+      h4Bar(1, 100.2, 101.2, 99.5, 100.5, 38_000),
+      h4Bar(2, 100.5, 101.3, 99.8, 100.6, 36_000),
+      h4Bar(3, 100.6, 101.5, 100, 100.8, 35_000),
+      h4Bar(4, 101.0, 106.5, 100.8, 106.0, 160_000),
+      h4Bar(5, 106.0, 112.5, 105.8, 112.0, 180_000),
+      h4Bar(6, 112.0, 112.2, 109.5, 110.5, 45_000),
+      h4Bar(7, 110.5, 111.4, 108.8, 109.8, 40_000),
+      h4Bar(8, 109.8, 110.6, 108.2, 109.2, 35_000),
+      h4Bar(9, 109.2, 110.0, 108.0, 109.0, 32_000),
+    ];
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "NAUKRITEST",
+      companyName: "Naukri Live Break Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 111.5, // above trendlineTriggerPrice (~110.0)
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: candles4h,
+    });
+
+    expect(res.record.impulse4hTrendline15m?.status).toBe("15m Breakout Triggered");
+    expect(res.record.impulse4hTrendline15m?.targetPrice).toBeCloseTo(111.5 * 1.035, 1);
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const cards = selectImpulse4hTrendlineSetups({ scannerSnapshot: snap });
+    expect(cards).toHaveLength(1);
+    expect(cards[0].status).toBe("15m Breakout Triggered");
+    expect(cards[0].currentPrice).toBe(111.5);
+    expect(cards[0].priceStatus).toBe("Live");
   });
 });

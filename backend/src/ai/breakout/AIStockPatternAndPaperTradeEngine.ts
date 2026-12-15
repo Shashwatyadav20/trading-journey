@@ -3520,6 +3520,7 @@ export class AIStockPatternAndPaperTradeEngine {
                   : "FRESH";
 
             const existingEval = this.evaluatedBySymbol.get(sym);
+            const existingRow = this.persistedRowsBySymbol.get(sym);
             if (existingEval) {
               const originLow = existingEval.bullishImpulse?.impulseOriginLow;
               const updatedImpMovePct =
@@ -3529,6 +3530,38 @@ export class AIStockPatternAndPaperTradeEngine {
                 originLow > 0
                   ? round2(((livePrice - originLow) / originLow) * 100)
                   : existingEval.bullishImpulse?.impulseMovePct ?? 0;
+
+              let updatedImpulse4hTrendline = existingEval.impulse4hTrendline15m;
+              if (existingEval.impulse4hTrendline15m?.detected && existingRow?.candles) {
+                let candles15m =
+                  this.candles15mCacheBySymbol.get(sym)?.output.candles15m ??
+                  null;
+                if (!candles15m) {
+                  try {
+                    const fetched15m = await this.fetch15mCandlesFn(sym, nowMs);
+                    if (fetched15m.candles15m.length > 0) {
+                      candles15m = fetched15m.candles15m;
+                    }
+                  } catch {
+                    // fallback to livePrice check only
+                  }
+                }
+                updatedImpulse4hTrendline = detectImpulse4hTrendline15m({
+                  candles4h: existingRow.candles,
+                  candles15m,
+                  currentPrice: livePrice,
+                });
+              }
+
+              const updatedRangeBox =
+                existingEval.fundamentalRangeBox?.detected && existingRow?.candles
+                  ? detectFundamentalRangeBox({
+                      candles: existingRow.candles,
+                      currentPrice: livePrice,
+                      fundamentals: existingEval.fundamentals ?? null,
+                    })
+                  : existingEval.fundamentalRangeBox;
+
               this.evaluatedBySymbol.set(sym, {
                 ...existingEval,
                 currentPrice: livePrice,
@@ -3544,10 +3577,11 @@ export class AIStockPatternAndPaperTradeEngine {
                       impulseMovePct: updatedImpMovePct,
                     }
                   : existingEval.bullishImpulse,
+                impulse4hTrendline15m: updatedImpulse4hTrendline,
+                fundamentalRangeBox: updatedRangeBox,
               });
             }
 
-            const existingRow = this.persistedRowsBySymbol.get(sym);
             if (existingRow) {
               this.persistedRowsBySymbol.set(sym, {
                 ...existingRow,
@@ -5375,12 +5409,23 @@ export class AIStockPatternAndPaperTradeEngine {
             retestSide === "LONG"
               ? retestEntryPrice - structuralSl
               : structuralSl - retestEntryPrice;
-          const retestTp =
-            riskDist > 0
-              ? retestSide === "LONG"
-                ? round2(retestEntryPrice + riskDist * 2)
-                : round2(retestEntryPrice - riskDist * 2)
-              : prep.breakoutConfirmation.calculatedTargetPrice;
+          const is15mQuickExitSetup =
+            Boolean(
+              retestLifecycle.confirmationReason?.includes(
+                "4H_IMPULSE_15M_TRENDLINE"
+              )
+            ) ||
+            recordWithoutLifecycle.impulse4hTrendline15m?.status ===
+              "15m Breakout Triggered";
+          const retestTp = is15mQuickExitSetup
+            ? retestSide === "LONG"
+              ? round2(retestEntryPrice * 1.035)
+              : round2(retestEntryPrice * 0.965)
+            : riskDist > 0
+            ? retestSide === "LONG"
+              ? round2(retestEntryPrice + riskDist * 2)
+              : round2(retestEntryPrice - riskDist * 2)
+            : prep.breakoutConfirmation.calculatedTargetPrice;
 
           const retestCandidate: Phase15BreakoutSignalCandidate = {
             signalId: retestSignalId,

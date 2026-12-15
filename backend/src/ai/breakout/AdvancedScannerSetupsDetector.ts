@@ -395,17 +395,44 @@ export function detectLongTrendlineBreakout(params: {
   };
 }
 
+export function hasEstablishedBullishTrend(
+  priorBars: Phase20OhlcvCandle[]
+): boolean {
+  if (priorBars.length < 4) return false;
+  const latestClose = priorBars[priorBars.length - 1].close;
+  if (priorBars.length < 10) {
+    const avgClose =
+      priorBars.reduce((s, c) => s + c.close, 0) / priorBars.length;
+    return latestClose >= priorBars[0].close && latestClose >= avgClose;
+  }
+  const window = priorBars.slice(-20);
+  const smaLong = window.reduce((s, c) => s + c.close, 0) / window.length;
+  const shortSlice = window.slice(-5);
+  const smaShort =
+    shortSlice.reduce((s, c) => s + c.close, 0) / shortSlice.length;
+  const mid = Math.floor(window.length / 2);
+  const firstHalfLow = Math.min(...window.slice(0, mid).map((c) => c.low));
+  const secondHalfLow = Math.min(...window.slice(mid).map((c) => c.low));
+  return (
+    latestClose >= smaLong &&
+    smaShort >= smaLong * 0.995 &&
+    secondHalfLow >= firstHalfLow * 0.985
+  );
+}
+
 /**
  * Tab 3 — 4H Impulse Trendline (15m Breakout):
- * 4H Setup: Confirmed bullish impulse (quiet pre-impulse -> >= 1.8x volume + 2–3
- * full-body green candles) followed immediately by 4–5 tight descending pullback bars
- * on 4H (<= 50% retracement).
- * 15m Trigger: Completed 15m close above the 4H descending trendline with >= 1.2x RVOL.
+ * 4H Setup: Established prior bullish uptrend -> confirmed bullish impulse
+ * (quiet pre-impulse -> >= 1.8x volume + 2–3 full-body green candles) followed
+ * immediately by 4–5 tight descending pullback bars on 4H (<= 50% retracement).
+ * 15m Trigger: Completed 15m close (or live price) above the 4H descending trendline,
+ * targeting a fast 3%–4% (default 3.5%) post-breakout exit.
  */
 export function detectImpulse4hTrendline15m(params: {
   candles4h: Phase20OhlcvCandle[];
   candles15m?: Phase20OhlcvCandle[] | null;
   currentPrice: number | null;
+  quickTargetPct?: number;
 }): Impulse4hTrendline15mResult {
   const empty = (reason: string): Impulse4hTrendline15mResult => ({
     detected: false,
@@ -447,10 +474,9 @@ export function detectImpulse4hTrendline15m(params: {
 
     for (const impLen of [3, 2]) {
       const impBars = beforePb.slice(-impLen);
-      const preImpBars = beforePb.slice(
-        Math.max(0, beforePb.length - impLen - 5),
-        beforePb.length - impLen
-      );
+      const priorBars = beforePb.slice(0, beforePb.length - impLen);
+      if (!hasEstablishedBullishTrend(priorBars)) continue;
+      const preImpBars = priorBars.slice(-5);
       if (impBars.length < impLen || preImpBars.length < 2) continue;
 
       const allFullGreen = impBars.every((c, idx) => {
@@ -509,7 +535,6 @@ export function detectImpulse4hTrendline15m(params: {
       Math.max(lastHigh, firstHigh + slope * pullback.length)
     );
     const sl = round2(pbLow);
-    const tp = round2(projectedTrigger + (projectedTrigger - sl) * 2);
 
     // Check 15m candles after the pullback start/end for confirmed 15m breakout
     const pbStartMs = Date.parse(pullback[0].timestampIso) || 0;
@@ -543,16 +568,39 @@ export function detectImpulse4hTrendline15m(params: {
       }
     }
 
+    const liveAboveTrendline =
+      typeof params.currentPrice === "number" &&
+      Number.isFinite(params.currentPrice) &&
+      params.currentPrice > projectedTrigger;
+    const triggered = Boolean(triggerBar) || liveAboveTrendline;
+
+    const rawQuickTargetPct =
+      typeof params.quickTargetPct === "number" &&
+      Number.isFinite(params.quickTargetPct)
+        ? params.quickTargetPct
+        : 3.5;
+    const quickTargetPct = Math.min(4.0, Math.max(3.0, rawQuickTargetPct));
+    const entryRef = triggerBar
+      ? triggerBar.close
+      : liveAboveTrendline
+      ? params.currentPrice!
+      : projectedTrigger;
+    const tp = round2(entryRef * (1 + quickTargetPct / 100));
+
     return {
       detected: true,
       qualified: true,
-      status: triggerBar ? "15m Breakout Triggered" : "Watching 15m Breakout",
+      status: triggered ? "15m Breakout Triggered" : "Watching 15m Breakout",
       impulseMovePct: foundImpulse.movePct,
       impulseVolumeRatio: foundImpulse.volRatio,
       pullbackCandles: pbLen,
       retracementPct,
       trendlineTriggerPrice: projectedTrigger,
-      trigger15mClosePrice: triggerBar ? round2(triggerBar.close) : null,
+      trigger15mClosePrice: triggerBar
+        ? round2(triggerBar.close)
+        : liveAboveTrendline
+        ? round2(params.currentPrice!)
+        : null,
       trigger15mTimestampIso: triggerBar ? triggerBar.timestampIso : null,
       trigger15mVolumeRatio: triggerVolRatio,
       stopLossPrice: sl,
@@ -563,3 +611,4 @@ export function detectImpulse4hTrendline15m(params: {
 
   return empty("NO_4H_IMPULSE_4_5_BAR_TRENDLINE");
 }
+

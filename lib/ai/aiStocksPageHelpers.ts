@@ -1018,17 +1018,26 @@ export function selectImpulse4hTrendlineSetups(params: {
     if (price === null || !Number.isFinite(price) || price <= 0) continue;
 
     seen.add(sym);
+    const liveTriggered =
+      setup.trendlineTriggerPrice !== null &&
+      setup.trendlineTriggerPrice > 0 &&
+      price > setup.trendlineTriggerPrice;
+    const effectiveStatus =
+      setup.status === "15m Breakout Triggered" || liveTriggered
+        ? "15m Breakout Triggered"
+        : "Watching 15m Breakout";
     results.push({
       symbol: sym,
       companyName: s.companyName || sym,
       currentPrice: price,
-      status: setup.status,
+      status: effectiveStatus,
       impulseMovePct: setup.impulseMovePct,
       impulseVolumeRatio: setup.impulseVolumeRatio,
       pullbackCandles: setup.pullbackCandles,
       retracementPct: setup.retracementPct,
       trendlineTriggerPrice: setup.trendlineTriggerPrice,
-      trigger15mClosePrice: setup.trigger15mClosePrice,
+      trigger15mClosePrice:
+        setup.trigger15mClosePrice ?? (liveTriggered ? price : null),
       trigger15mVolumeRatio: setup.trigger15mVolumeRatio,
       stopLossPrice: setup.stopLossPrice,
       targetPrice: setup.targetPrice,
