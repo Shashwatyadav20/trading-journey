@@ -93,8 +93,8 @@ export interface ConfigurableRiskSettings {
   readonly maxTradesPerDay: number; // 3
   readonly maxConsecutiveLosses: number; // 2
   /** Configurable portfolio & per-trade guardrails with safe defaults */
-  maxRiskPerTradeInr: number; // default ₹2,500
-  maxRiskPerTradePct: number; // default 1.0%
+  maxRiskPerTradeInr: number | null; // null = removed (no fixed rupee risk cap)
+  maxRiskPerTradePct: number | null; // null = removed
   maxTotalOpenPositionRiskInr: number | null; // null = unlimited (aggregate ₹5k open-risk cap removed)
   maxTotalOpenPositionRiskPct: number | null; // null = unlimited
   maxPortfolioExposureInr: number; // default ₹300,000

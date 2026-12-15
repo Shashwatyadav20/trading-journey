@@ -1064,21 +1064,24 @@ export class AutomatedBreakoutPaperTradingEngine {
       return { quantity: 0, limitingFactor: "MAX_SIMULTANEOUS_POSITIONS_REACHED" };
     }
 
-    // 1. Per-trade risk cap (default ₹2,500)
-    const maxPerTradeRiskInr = Math.min(
-      settings.maxRiskPerTradeInr,
-      (cap.startingPaperCapitalInr * settings.maxRiskPerTradePct) / 100
-    );
-    const qtyByPerTradeRisk = Math.floor(maxPerTradeRiskInr / riskPerShare);
+    if (cap.dailyLossRemainingInr <= 0) {
+      return { quantity: 0, limitingFactor: "DAILY_LOSS_BUDGET_CAP" };
+    }
 
-    // 2. Remaining daily loss budget (₹5,000 daily max loss remains strictly enforced)
-    //    Account for estimated slippage & NSE equity transaction charges (~0.12% round-trip)
-    const estimatedCostPerShare = entryPrice * 0.0012;
-    const plannedLossPerShare = riskPerShare + estimatedCostPerShare;
-    const qtyByDailyLossBudget =
-      plannedLossPerShare > 0
-        ? Math.floor(Math.max(0, cap.dailyLossRemainingInr) / plannedLossPerShare)
-        : 0;
+    // 1. Optional per-trade risk cap (only if explicitly configured; null = removed)
+    const hasPerTradeRiskCap =
+      settings.maxRiskPerTradeInr !== null || settings.maxRiskPerTradePct !== null;
+    const maxPerTradeRiskInr = hasPerTradeRiskCap
+      ? Math.min(
+          settings.maxRiskPerTradeInr ?? Number.MAX_SAFE_INTEGER,
+          settings.maxRiskPerTradePct !== null
+            ? (cap.startingPaperCapitalInr * settings.maxRiskPerTradePct) / 100
+            : Number.MAX_SAFE_INTEGER
+        )
+      : Number.MAX_SAFE_INTEGER;
+    const qtyByPerTradeRisk = hasPerTradeRiskCap
+      ? Math.floor(maxPerTradeRiskInr / riskPerShare)
+      : Number.MAX_SAFE_INTEGER;
 
     // 3. Remaining total open risk cap (only if explicitly configured; null = removed)
     const hasTotalOpenRiskCap =
@@ -1142,8 +1145,9 @@ export class AutomatedBreakoutPaperTradingEngine {
     const qtyByAvailableCash = Math.floor(cap.availableCapitalInr / entryPrice);
 
     const candidates: Array<{ qty: number; label: string }> = [
-      { qty: qtyByPerTradeRisk, label: "PER_TRADE_RISK_CAP" },
-      { qty: qtyByDailyLossBudget, label: "DAILY_LOSS_BUDGET_CAP" },
+      ...(hasPerTradeRiskCap
+        ? [{ qty: qtyByPerTradeRisk, label: "PER_TRADE_RISK_CAP" }]
+        : []),
       ...(hasTotalOpenRiskCap
         ? [{ qty: qtyByTotalOpenRisk, label: "TOTAL_OPEN_RISK_CAP" }]
         : []),
@@ -2901,20 +2905,28 @@ export class AutomatedBreakoutPaperTradingEngine {
       };
     }
 
-    const maxAllowedPerTradeRiskInr = Math.min(
-      settings.maxRiskPerTradeInr,
-      round2(
-        (capBefore.startingPaperCapitalInr * settings.maxRiskPerTradePct) / 100
-      )
-    );
-    if (newPositionRiskAtStopInr > maxAllowedPerTradeRiskInr) {
-      return {
-        averaged: false,
-        rejectionCode: "PER_TRADE_RISK_EXCEEDED",
-        rejectionReason: `Resulting total position risk-at-stop (₹${newPositionRiskAtStopInr}) exceeds per-trade risk limit (₹${maxAllowedPerTradeRiskInr}).`,
-        transaction: null,
-        openPosition: this.enrichOpenPosition(pos),
-      };
+    if (
+      settings.maxRiskPerTradeInr !== null ||
+      settings.maxRiskPerTradePct !== null
+    ) {
+      const maxAllowedPerTradeRiskInr = Math.min(
+        settings.maxRiskPerTradeInr ?? Number.MAX_SAFE_INTEGER,
+        settings.maxRiskPerTradePct !== null
+          ? round2(
+              (capBefore.startingPaperCapitalInr * settings.maxRiskPerTradePct) /
+                100
+            )
+          : Number.MAX_SAFE_INTEGER
+      );
+      if (newPositionRiskAtStopInr > maxAllowedPerTradeRiskInr) {
+        return {
+          averaged: false,
+          rejectionCode: "PER_TRADE_RISK_EXCEEDED",
+          rejectionReason: `Resulting total position risk-at-stop (₹${newPositionRiskAtStopInr}) exceeds per-trade risk limit (₹${maxAllowedPerTradeRiskInr}).`,
+          transaction: null,
+          openPosition: this.enrichOpenPosition(pos),
+        };
+      }
     }
 
     if (

@@ -1497,7 +1497,10 @@ export class PaperPerformanceValidationEngine {
       if (t.allocatedCapitalInr > observedMaxSymbolExposureInr) {
         observedMaxSymbolExposureInr = t.allocatedCapitalInr;
       }
-      if (t.initialRiskInr > settings.maxRiskPerTradeInr + 1) {
+      if (
+        settings.maxRiskPerTradeInr !== null &&
+        t.initialRiskInr > settings.maxRiskPerTradeInr + 1
+      ) {
         violationDetails.push(
           `Trade ${t.tradeId} (${t.symbol}) initial risk ₹${t.initialRiskInr} exceeded per-trade risk limit ₹${settings.maxRiskPerTradeInr}.`
         );
@@ -1578,7 +1581,7 @@ export class PaperPerformanceValidationEngine {
       allTradesCompliedWithRiskControls: violationDetails.length === 0,
       anyTradeBypassedRiskControls: violationDetails.length > 0,
       riskViolationsCount: violationDetails.length,
-      configuredMaxRiskPerTradeInr: settings.maxRiskPerTradeInr,
+      configuredMaxRiskPerTradeInr: settings.maxRiskPerTradeInr ?? 0,
       observedMaxRiskPerTradeInr: round2(observedMaxRiskPerTradeInr),
       configuredMaxTotalOpenRiskInr: settings.maxTotalOpenPositionRiskInr ?? 0,
       observedCurrentOpenRiskInr: cap.riskAtStopInr,

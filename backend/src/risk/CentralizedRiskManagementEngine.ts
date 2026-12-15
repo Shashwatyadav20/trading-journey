@@ -137,8 +137,8 @@ export function createDefaultRiskSettings(
     dailyProfitTargetInr: PHASE14_HARD_DAILY_PROFIT_TARGET_INR, // ₹1,000
     maxTradesPerDay: PHASE14_HARD_MAX_TRADES_PER_DAY, // 3
     maxConsecutiveLosses: PHASE14_HARD_MAX_CONSECUTIVE_LOSSES, // 2
-    maxRiskPerTradeInr: round2(startingCapitalInr * 0.005), // ₹2,500 (0.5%)
-    maxRiskPerTradePct: 1.0, // 1.0% max per trade
+    maxRiskPerTradeInr: null, // Removed: structural SL distance never rejected on fixed rupee risk
+    maxRiskPerTradePct: null, // Removed
     maxTotalOpenPositionRiskInr: null, // Unlimited (aggregate ₹5,000 open-risk restriction removed)
     maxTotalOpenPositionRiskPct: null,
     maxPortfolioExposureInr: round2(startingCapitalInr * 0.6), // ₹300,000 (60%)
@@ -363,8 +363,12 @@ export class CentralizedRiskManagementEngine {
       }
     };
 
-    checkPositive(updates.maxRiskPerTradeInr, "maxRiskPerTradeInr", 5_000);
-    checkPositive(updates.maxRiskPerTradePct, "maxRiskPerTradePct", 5.0);
+    if (updates.maxRiskPerTradeInr !== null && updates.maxRiskPerTradeInr !== undefined) {
+      checkPositive(updates.maxRiskPerTradeInr, "maxRiskPerTradeInr", 5_000);
+    }
+    if (updates.maxRiskPerTradePct !== null && updates.maxRiskPerTradePct !== undefined) {
+      checkPositive(updates.maxRiskPerTradePct, "maxRiskPerTradePct", 5.0);
+    }
     if (updates.maxTotalOpenPositionRiskInr !== null) {
       checkPositive(updates.maxTotalOpenPositionRiskInr, "maxTotalOpenPositionRiskInr", 15_000);
     }
@@ -386,10 +390,20 @@ export class CentralizedRiskManagementEngine {
     this.settings = {
       ...this.settings,
       ...(updates.maxRiskPerTradeInr !== undefined
-        ? { maxRiskPerTradeInr: round2(updates.maxRiskPerTradeInr) }
+        ? {
+            maxRiskPerTradeInr:
+              updates.maxRiskPerTradeInr === null
+                ? null
+                : round2(updates.maxRiskPerTradeInr),
+          }
         : {}),
       ...(updates.maxRiskPerTradePct !== undefined
-        ? { maxRiskPerTradePct: round2(updates.maxRiskPerTradePct) }
+        ? {
+            maxRiskPerTradePct:
+              updates.maxRiskPerTradePct === null
+                ? null
+                : round2(updates.maxRiskPerTradePct),
+          }
         : {}),
       ...(updates.maxTotalOpenPositionRiskInr !== undefined
         ? {
@@ -1593,19 +1607,29 @@ export class CentralizedRiskManagementEngine {
       passedChecks.push("POSITION_COUNT_LIMIT_PASSED");
     }
 
-    // 10. Maximum per-position risk & single-symbol exposure
-    const maxAllowedPerTradeRiskInr = Math.min(
-      this.settings.maxRiskPerTradeInr,
-      round2(
-        (capBefore.startingPaperCapitalInr * this.settings.maxRiskPerTradePct) /
-          100
-      )
-    );
-    if (proposedTradeRiskAtStopInr > maxAllowedPerTradeRiskInr) {
-      addFailure(
-        "PER_TRADE_RISK_EXCEEDED",
-        `Proposed trade risk-at-stop (₹${proposedTradeRiskAtStopInr}) exceeds per-trade risk limit (₹${maxAllowedPerTradeRiskInr}).`
+    // 10. Maximum per-position risk (only if explicitly configured; null = removed) & single-symbol exposure
+    if (
+      this.settings.maxRiskPerTradeInr !== null ||
+      this.settings.maxRiskPerTradePct !== null
+    ) {
+      const maxAllowedPerTradeRiskInr = Math.min(
+        this.settings.maxRiskPerTradeInr ?? Number.MAX_SAFE_INTEGER,
+        this.settings.maxRiskPerTradePct !== null
+          ? round2(
+              (capBefore.startingPaperCapitalInr *
+                this.settings.maxRiskPerTradePct) /
+                100
+            )
+          : Number.MAX_SAFE_INTEGER
       );
+      if (proposedTradeRiskAtStopInr > maxAllowedPerTradeRiskInr) {
+        addFailure(
+          "PER_TRADE_RISK_EXCEEDED",
+          `Proposed trade risk-at-stop (₹${proposedTradeRiskAtStopInr}) exceeds per-trade risk limit (₹${maxAllowedPerTradeRiskInr}).`
+        );
+      } else {
+        passedChecks.push("PER_TRADE_RISK_PASSED");
+      }
     } else {
       passedChecks.push("PER_TRADE_RISK_PASSED");
     }
