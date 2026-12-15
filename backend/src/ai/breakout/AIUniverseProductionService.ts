@@ -6,6 +6,7 @@ import {
   isSupabaseConfigured,
 } from "../../db/supabaseClient";
 import type {
+  FundamentalMetricsSnapshot,
   Phase20OhlcvCandle,
   Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
@@ -378,6 +379,118 @@ export async function fetchYahooLiveQuoteWithFallback(
     canonicalQuote,
     provider,
   };
+}
+
+const fundamentalsCache = new Map<
+  string,
+  { expiresAtMs: number; value: FundamentalMetricsSnapshot | null }
+>();
+
+function readYahooRawNumber(field: unknown): number | null {
+  if (typeof field === "number" && Number.isFinite(field)) return field;
+  if (field && typeof field === "object" && "raw" in field) {
+    const raw = (field as { raw?: unknown }).raw;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  }
+  return null;
+}
+
+export async function fetchYahooFundamentalsWithFallback(
+  symbol: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 5_000,
+  nowMs = Date.now()
+): Promise<FundamentalMetricsSnapshot | null> {
+  const clean = normalizeNseSymbol(symbol);
+  if (!clean) return null;
+
+  const cached = fundamentalsCache.get(clean);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.value;
+  }
+
+  for (const suffix of [".NS", ".BO"]) {
+    const ticker = `${clean}${suffix}`;
+    const url = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(
+      ticker
+    )}?modules=summaryDetail,defaultKeyStatistics,financialData`;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const res = await fetchImpl(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0",
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+      if (!res.ok) continue;
+
+      const json = (await res.json()) as {
+        quoteSummary?: {
+          result?: Array<{
+            summaryDetail?: Record<string, unknown>;
+            defaultKeyStatistics?: Record<string, unknown>;
+            financialData?: Record<string, unknown>;
+          }>;
+        };
+      };
+      const first = json?.quoteSummary?.result?.[0];
+      if (!first) continue;
+
+      const sd = first.summaryDetail ?? {};
+      const ks = first.defaultKeyStatistics ?? {};
+      const fd = first.financialData ?? {};
+
+      const trailingPE = readYahooRawNumber(sd.trailingPE);
+      const forwardPE =
+        readYahooRawNumber(sd.forwardPE) ?? readYahooRawNumber(ks.forwardPE);
+      const peRatio = trailingPE ?? forwardPE;
+      const epsTrailingTwelveMonths = readYahooRawNumber(ks.trailingEps);
+      const earningsQtrGrowth =
+        readYahooRawNumber(ks.earningsQuarterlyGrowth) ??
+        readYahooRawNumber(fd.earningsGrowth);
+      const revenueGrowth = readYahooRawNumber(fd.revenueGrowth);
+      const roe = readYahooRawNumber(fd.returnOnEquity);
+      const debtToEquity = readYahooRawNumber(fd.debtToEquity);
+
+      const snapshot: FundamentalMetricsSnapshot = {
+        trailingPE: trailingPE !== null ? Math.round(trailingPE * 100) / 100 : null,
+        forwardPE: forwardPE !== null ? Math.round(forwardPE * 100) / 100 : null,
+        peRatio: peRatio !== null ? Math.round(peRatio * 100) / 100 : null,
+        epsTrailingTwelveMonths:
+          epsTrailingTwelveMonths !== null
+            ? Math.round(epsTrailingTwelveMonths * 100) / 100
+            : null,
+        earningsGrowthPct:
+          earningsQtrGrowth !== null
+            ? Math.round(earningsQtrGrowth * 10_000) / 100
+            : null,
+        revenueGrowthPct:
+          revenueGrowth !== null
+            ? Math.round(revenueGrowth * 10_000) / 100
+            : null,
+        returnOnEquityPct:
+          roe !== null ? Math.round(roe * 10_000) / 100 : null,
+        debtToEquity:
+          debtToEquity !== null ? Math.round(debtToEquity * 100) / 100 : null,
+        retrievedAtIso: new Date(nowMs).toISOString(),
+      };
+      fundamentalsCache.set(clean, {
+        expiresAtMs: nowMs + 6 * 60 * 60 * 1000,
+        value: snapshot,
+      });
+      return snapshot;
+    } catch {
+      // try .BO fallback
+    }
+  }
+
+  fundamentalsCache.set(clean, {
+    expiresAtMs: nowMs + 15 * 60 * 1000,
+    value: null,
+  });
+  return null;
 }
 
 export async function fetchYahoo4hCandlesForSymbol(

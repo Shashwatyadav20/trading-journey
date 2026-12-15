@@ -17,8 +17,61 @@ export type AiStocksMainTabId =
   | "breakout_setups"
   | "consolidation"
   | "impulse_move"
+  | "fundamental_range_box"
+  | "long_trendline_breakout"
+  | "impulse_4h_trendline"
   | "paper_trades"
   | "history";
+
+export interface FundamentalRangeBoxCardItem {
+  symbol: string;
+  companyName: string;
+  currentPrice: number | null;
+  peRatio: number | null;
+  earningsGrowthPct: number | null;
+  returnOnEquityPct: number | null;
+  supportPrice: number | null;
+  resistancePrice: number | null;
+  boxHeightPct: number | null;
+  tradingDaysInBox: number;
+  supportTouches: number;
+  resistanceTouches: number;
+  distanceToResistancePct: number | null;
+  isBreakingOutWithVolume: boolean;
+  volumeRatio: number | null;
+  priceStatus: SimplePriceStatusLabel;
+}
+
+export interface LongTrendlineBreakoutCardItem {
+  symbol: string;
+  companyName: string;
+  currentPrice: number | null;
+  trendlineSpanDays: number;
+  touchpoints: number;
+  trendlineBreakoutLevel: number | null;
+  volumeRatio: number | null;
+  baseLowPrice: number | null;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  priceStatus: SimplePriceStatusLabel;
+}
+
+export interface Impulse4hTrendline15mCardItem {
+  symbol: string;
+  companyName: string;
+  currentPrice: number | null;
+  status: "Watching 15m Breakout" | "15m Breakout Triggered";
+  impulseMovePct: number | null;
+  impulseVolumeRatio: number | null;
+  pullbackCandles: number;
+  retracementPct: number | null;
+  trendlineTriggerPrice: number | null;
+  trigger15mClosePrice: number | null;
+  trigger15mVolumeRatio: number | null;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  priceStatus: SimplePriceStatusLabel;
+}
 
 export interface ConsolidatingStockCardItem {
   symbol: string;
@@ -814,4 +867,179 @@ export function selectQualifiedImpulseMoves(params: {
   }
 
   return results;
+}
+
+function getExcludedOpenPaperSymbols(
+  scannerSnapshot?: Phase20PatternScannerSnapshot | null
+): Set<string> {
+  return new Set<string>(
+    (scannerSnapshot?.automatedPaperPositions?.openPositions ?? []).map((p) =>
+      p.symbol.trim().toUpperCase()
+    )
+  );
+}
+
+export function selectFundamentalRangeBoxSetups(params: {
+  scannerSnapshot?: Phase20PatternScannerSnapshot | null;
+  userId?: string | null;
+}): FundamentalRangeBoxCardItem[] {
+  const openPaperSymbols = getExcludedOpenPaperSymbols(params.scannerSnapshot);
+  const seen = new Set<string>();
+  const results: FundamentalRangeBoxCardItem[] = [];
+
+  for (const s of params.scannerSnapshot?.evaluatedStocks ?? []) {
+    const sym = s.symbol.trim().toUpperCase();
+    if (
+      !sym ||
+      seen.has(sym) ||
+      openPaperSymbols.has(sym) ||
+      s.activePaperTradeId ||
+      s.paperTradeStatusLabel === "OPEN" ||
+      s.consolidationLifecycleState === "PAPER_TRADE_OPEN"
+    ) {
+      continue;
+    }
+    if (s.dataFreshness === "DATA_INVALID" || s.priceStatus === "UNAVAILABLE") {
+      continue;
+    }
+    const box = s.fundamentalRangeBox;
+    if (!box || !box.detected || !box.qualified) continue;
+    const price = s.ltp ?? s.currentPrice ?? null;
+    if (price === null || !Number.isFinite(price) || price <= 0) continue;
+
+    seen.add(sym);
+    const f = box.fundamentals ?? s.fundamentals ?? null;
+    results.push({
+      symbol: sym,
+      companyName: s.companyName || sym,
+      currentPrice: price,
+      peRatio: f?.peRatio ?? f?.trailingPE ?? f?.forwardPE ?? null,
+      earningsGrowthPct: f?.earningsGrowthPct ?? f?.revenueGrowthPct ?? null,
+      returnOnEquityPct: f?.returnOnEquityPct ?? null,
+      supportPrice: box.supportPrice,
+      resistancePrice: box.resistancePrice,
+      boxHeightPct: box.boxHeightPct,
+      tradingDaysInBox: box.tradingDaysInBox,
+      supportTouches: box.supportTouches,
+      resistanceTouches: box.resistanceTouches,
+      distanceToResistancePct: box.distanceToResistancePct,
+      isBreakingOutWithVolume: box.isBreakingOutWithVolume,
+      volumeRatio: box.volumeRatio,
+      priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
+    });
+  }
+
+  return results.sort(
+    (a, b) =>
+      (a.distanceToResistancePct ?? 999) - (b.distanceToResistancePct ?? 999)
+  );
+}
+
+export function selectLongTrendlineBreakouts(params: {
+  scannerSnapshot?: Phase20PatternScannerSnapshot | null;
+  userId?: string | null;
+}): LongTrendlineBreakoutCardItem[] {
+  const openPaperSymbols = getExcludedOpenPaperSymbols(params.scannerSnapshot);
+  const seen = new Set<string>();
+  const results: LongTrendlineBreakoutCardItem[] = [];
+
+  for (const s of params.scannerSnapshot?.evaluatedStocks ?? []) {
+    const sym = s.symbol.trim().toUpperCase();
+    if (
+      !sym ||
+      seen.has(sym) ||
+      openPaperSymbols.has(sym) ||
+      s.activePaperTradeId ||
+      s.paperTradeStatusLabel === "OPEN" ||
+      s.consolidationLifecycleState === "PAPER_TRADE_OPEN"
+    ) {
+      continue;
+    }
+    if (s.dataFreshness === "DATA_INVALID" || s.priceStatus === "UNAVAILABLE") {
+      continue;
+    }
+    const tl = s.longTrendlineBreakout;
+    if (!tl || !tl.detected || !tl.qualified) continue;
+    const price = s.ltp ?? s.currentPrice ?? null;
+    if (price === null || !Number.isFinite(price) || price <= 0) continue;
+
+    seen.add(sym);
+    results.push({
+      symbol: sym,
+      companyName: s.companyName || sym,
+      currentPrice: price,
+      trendlineSpanDays: tl.trendlineSpanDays,
+      touchpoints: tl.touchpoints,
+      trendlineBreakoutLevel: tl.trendlineBreakoutLevel,
+      volumeRatio: tl.volumeRatio,
+      baseLowPrice: tl.baseLowPrice,
+      stopLossPrice: tl.stopLossPrice,
+      targetPrice: tl.targetPrice,
+      priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
+    });
+  }
+
+  return results.sort((a, b) => (b.volumeRatio ?? 0) - (a.volumeRatio ?? 0));
+}
+
+export function selectImpulse4hTrendlineSetups(params: {
+  scannerSnapshot?: Phase20PatternScannerSnapshot | null;
+  userId?: string | null;
+}): Impulse4hTrendline15mCardItem[] {
+  const openPaperSymbols = getExcludedOpenPaperSymbols(params.scannerSnapshot);
+  const seen = new Set<string>();
+  const results: Impulse4hTrendline15mCardItem[] = [];
+
+  for (const s of params.scannerSnapshot?.evaluatedStocks ?? []) {
+    const sym = s.symbol.trim().toUpperCase();
+    if (
+      !sym ||
+      seen.has(sym) ||
+      openPaperSymbols.has(sym) ||
+      s.activePaperTradeId ||
+      s.paperTradeStatusLabel === "OPEN" ||
+      s.consolidationLifecycleState === "PAPER_TRADE_OPEN"
+    ) {
+      continue;
+    }
+    if (s.dataFreshness === "DATA_INVALID" || s.priceStatus === "UNAVAILABLE") {
+      continue;
+    }
+    const setup = s.impulse4hTrendline15m;
+    if (
+      !setup ||
+      !setup.detected ||
+      !setup.qualified ||
+      setup.status === "NONE"
+    ) {
+      continue;
+    }
+    const price = s.ltp ?? s.currentPrice ?? null;
+    if (price === null || !Number.isFinite(price) || price <= 0) continue;
+
+    seen.add(sym);
+    results.push({
+      symbol: sym,
+      companyName: s.companyName || sym,
+      currentPrice: price,
+      status: setup.status,
+      impulseMovePct: setup.impulseMovePct,
+      impulseVolumeRatio: setup.impulseVolumeRatio,
+      pullbackCandles: setup.pullbackCandles,
+      retracementPct: setup.retracementPct,
+      trendlineTriggerPrice: setup.trendlineTriggerPrice,
+      trigger15mClosePrice: setup.trigger15mClosePrice,
+      trigger15mVolumeRatio: setup.trigger15mVolumeRatio,
+      stopLossPrice: setup.stopLossPrice,
+      targetPrice: setup.targetPrice,
+      priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
+    });
+  }
+
+  return results.sort((a, b) => {
+    if (a.status !== b.status) {
+      return a.status === "15m Breakout Triggered" ? -1 : 1;
+    }
+    return (b.impulseMovePct ?? 0) - (a.impulseMovePct ?? 0);
+  });
 }

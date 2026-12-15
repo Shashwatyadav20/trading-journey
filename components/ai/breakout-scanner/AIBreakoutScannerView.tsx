@@ -16,6 +16,9 @@ import {
   ShieldAlert,
   History,
   TrendingUp,
+  Box,
+  GitCommitHorizontal,
+  Activity,
 } from "lucide-react";
 import { useAIScannerData } from "../../../lib/ai/useAIScannerData";
 import type { Phase20PatternScannerSnapshot } from "../../../lib/ai/aiStockPatternPhase20Types";
@@ -33,6 +36,9 @@ import {
   selectOverviewSetups,
   selectQualifiedConsolidations,
   selectQualifiedImpulseMoves,
+  selectFundamentalRangeBoxSetups,
+  selectLongTrendlineBreakouts,
+  selectImpulse4hTrendlineSetups,
   type AiStocksMainTabId,
 } from "../../../lib/ai/aiStocksPageHelpers";
 import { selectCanonicalAutomatedPaperPositions } from "../../../lib/ai/automatedPaperTradeHelpers";
@@ -44,6 +50,9 @@ import { AiStocksOverviewTab } from "./AiStocksOverviewTab";
 import { AiStocksBreakoutSetupsTab } from "./AiStocksBreakoutSetupsTab";
 import { AiStocksConsolidationTab } from "./AiStocksConsolidationTab";
 import { AiStocksImpulseMoveTab } from "./AiStocksImpulseMoveTab";
+import { AiStocksFundamentalRangeBoxTab } from "./AiStocksFundamentalRangeBoxTab";
+import { AiStocksLongTrendlineBreakoutTab } from "./AiStocksLongTrendlineBreakoutTab";
+import { AiStocksImpulse4hTrendlineTab } from "./AiStocksImpulse4hTrendlineTab";
 import { AiStocksPaperTradesTab } from "./AiStocksPaperTradesTab";
 import { AiStocksHistoryTab } from "./AiStocksHistoryTab";
 
@@ -224,6 +233,30 @@ export function AIBreakoutScannerView() {
   const impulseMoveItems = useMemo(
     () =>
       selectQualifiedImpulseMoves({
+        scannerSnapshot: patternSnapshot,
+      }),
+    [patternSnapshot]
+  );
+
+  const fundamentalRangeBoxItems = useMemo(
+    () =>
+      selectFundamentalRangeBoxSetups({
+        scannerSnapshot: patternSnapshot,
+      }),
+    [patternSnapshot]
+  );
+
+  const longTrendlineItems = useMemo(
+    () =>
+      selectLongTrendlineBreakouts({
+        scannerSnapshot: patternSnapshot,
+      }),
+    [patternSnapshot]
+  );
+
+  const impulse4hTrendlineItems = useMemo(
+    () =>
+      selectImpulse4hTrendlineSetups({
         scannerSnapshot: patternSnapshot,
       }),
     [patternSnapshot]
@@ -549,6 +582,48 @@ export function AIBreakoutScannerView() {
 
         <button
           type="button"
+          data-testid="tab-fundamental-range-box"
+          onClick={() => setActiveTab("fundamental_range_box")}
+          className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            activeTab === "fundamental_range_box"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-slate-900 text-slate-300 border-slate-800 hover:text-indigo-200"
+          }`}
+        >
+          <Box className="w-3.5 h-3.5 text-indigo-400" />
+          <span>Fundamental Range Box ({fundamentalRangeBoxItems.length})</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="tab-long-trendline-breakout"
+          onClick={() => setActiveTab("long_trendline_breakout")}
+          className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            activeTab === "long_trendline_breakout"
+              ? "bg-teal-500/20 text-teal-200 border-teal-500/40"
+              : "bg-slate-900 text-slate-300 border-slate-800 hover:text-teal-200"
+          }`}
+        >
+          <GitCommitHorizontal className="w-3.5 h-3.5 text-teal-400" />
+          <span>1–2M Trendline Breakout ({longTrendlineItems.length})</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="tab-impulse-4h-trendline"
+          onClick={() => setActiveTab("impulse_4h_trendline")}
+          className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            activeTab === "impulse_4h_trendline"
+              ? "bg-amber-500/20 text-amber-200 border-amber-500/40"
+              : "bg-slate-900 text-slate-300 border-slate-800 hover:text-amber-200"
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5 text-amber-400" />
+          <span>4H Impulse Trendline ({impulse4hTrendlineItems.length})</span>
+        </button>
+
+        <button
+          type="button"
           data-testid="tab-paper-trades"
           onClick={() => setActiveTab("paper_trades")}
           className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
@@ -626,6 +701,27 @@ export function AIBreakoutScannerView() {
       {activeTab === "impulse_move" && (
         <AiStocksImpulseMoveTab
           items={impulseMoveItems}
+          onSelectSymbol={(sym) => handleOpenView(sym)}
+        />
+      )}
+
+      {activeTab === "fundamental_range_box" && (
+        <AiStocksFundamentalRangeBoxTab
+          items={fundamentalRangeBoxItems}
+          onSelectSymbol={(sym) => handleOpenView(sym)}
+        />
+      )}
+
+      {activeTab === "long_trendline_breakout" && (
+        <AiStocksLongTrendlineBreakoutTab
+          items={longTrendlineItems}
+          onSelectSymbol={(sym) => handleOpenView(sym)}
+        />
+      )}
+
+      {activeTab === "impulse_4h_trendline" && (
+        <AiStocksImpulse4hTrendlineTab
+          items={impulse4hTrendlineItems}
           onSelectSymbol={(sym) => handleOpenView(sym)}
         />
       )}

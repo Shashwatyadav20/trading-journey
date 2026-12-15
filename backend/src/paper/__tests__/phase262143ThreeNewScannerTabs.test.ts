@@ -1,0 +1,307 @@
+import { describe, expect, it } from "vitest";
+import { AIStockPatternAndPaperTradeEngine } from "../../ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { BreakoutRetestLifecycleManager } from "../../ai/breakout/BreakoutRetestLifecycleManager";
+import {
+  selectFundamentalRangeBoxSetups,
+  selectImpulse4hTrendlineSetups,
+  selectLongTrendlineBreakouts,
+} from "../../../../lib/ai/aiStocksPageHelpers";
+import type {
+  FundamentalMetricsSnapshot,
+  Phase20OhlcvCandle,
+} from "../../../../lib/ai/aiStockPatternPhase20Types";
+
+function dayBar(
+  dayOffset: number,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number
+): Phase20OhlcvCandle {
+  const baseMs = Date.parse("2026-10-15T09:15:00+05:30");
+  const iso = new Date(baseMs + dayOffset * 86_400_000).toISOString();
+  return {
+    timestampIso: iso,
+    timestampIst: iso,
+    open: o,
+    high: h,
+    low: l,
+    close: c,
+    volume: v,
+    isComplete: true,
+  };
+}
+
+function h4Bar(
+  idx: number,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number
+): Phase20OhlcvCandle {
+  const baseMs = Date.parse("2026-12-01T09:15:00+05:30");
+  const iso = new Date(baseMs + idx * 4 * 3600_000).toISOString();
+  return {
+    timestampIso: iso,
+    timestampIst: iso,
+    open: o,
+    high: h,
+    low: l,
+    close: c,
+    volume: v,
+    isComplete: true,
+  };
+}
+
+function m15Bar(
+  iso: string,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number
+): Phase20OhlcvCandle {
+  return {
+    timestampIso: iso,
+    timestampIst: iso,
+    open: o,
+    high: h,
+    low: l,
+    close: c,
+    volume: v,
+    isComplete: true,
+  };
+}
+
+describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
+  it("1. Fundamental Range Box qualifies 10–30D S/R box with strong P/E & earnings growth and rejects weak fundamentals", async () => {
+    // 16 trading days oscillating cleanly between Support ~100 and Resistance ~106 (box height ~6%)
+    const boxCandles: Phase20OhlcvCandle[] = [
+      dayBar(0, 102, 106.0, 100.2, 104, 100_000), // R1, S1
+      dayBar(1, 104, 105.0, 101.0, 102, 95_000),
+      dayBar(2, 102, 103.5, 100.0, 101, 90_000), // S2
+      dayBar(3, 101, 104.5, 100.8, 104, 92_000),
+      dayBar(4, 104, 106.1, 103.0, 105, 98_000), // R2
+      dayBar(5, 105, 105.5, 101.5, 102, 88_000),
+      dayBar(6, 102, 103.0, 100.1, 101, 85_000), // S3
+      dayBar(7, 101, 104.0, 101.0, 103.5, 87_000),
+      dayBar(8, 103.5, 106.0, 102.5, 104.5, 93_000), // R3
+      dayBar(9, 104.5, 105.2, 102.0, 103.0, 91_000),
+      dayBar(10, 103, 104.8, 101.5, 104.2, 90_000),
+      dayBar(11, 104.2, 105.8, 103.0, 105.0, 110_000),
+      dayBar(12, 105.0, 105.9, 103.8, 105.2, 125_000),
+    ];
+
+    const strongFundamentals: FundamentalMetricsSnapshot = {
+      trailingPE: 24.5,
+      forwardPE: 21.0,
+      peRatio: 24.5,
+      epsTrailingTwelveMonths: 42.1,
+      earningsGrowthPct: 18.4,
+      revenueGrowthPct: 14.2,
+      returnOnEquityPct: 19.6,
+      debtToEquity: 22.0,
+      retrievedAtIso: "2026-12-15T06:00:00.000Z",
+    };
+
+    const weakFundamentals: FundamentalMetricsSnapshot = {
+      ...strongFundamentals,
+      trailingPE: 78.0,
+      peRatio: 78.0,
+      earningsGrowthPct: -8.5,
+      revenueGrowthPct: -2.0,
+    };
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "FUNDBOX",
+      companyName: "Strong Fund Box Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 105.2,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: boxCandles,
+      fundamentals: strongFundamentals,
+    });
+
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "WEAKBOX",
+      companyName: "Weak Fund Box Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 105.2,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: boxCandles,
+      fundamentals: weakFundamentals,
+    });
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+
+    const cards = selectFundamentalRangeBoxSetups({ scannerSnapshot: snap });
+    expect(cards.map((c) => c.symbol)).toEqual(["FUNDBOX"]);
+    expect(cards[0].peRatio).toBe(24.5);
+    expect(cards[0].earningsGrowthPct).toBe(18.4);
+    expect(cards[0].supportPrice).toBeGreaterThanOrEqual(99);
+    expect(cards[0].resistancePrice).toBeGreaterThanOrEqual(105.5);
+  });
+
+  it("2. 1–2M Trendline Breakout qualifies 20–45D descending trendline (>= 3 touches) + volume surge breakout", async () => {
+    // 26 trading days: peak 140 at day 0, descending trendline slope -1/day:
+    // day 0 high 140, day 10 high 130, day 20 high 120, tight base days 21-24 around 112-116,
+    // breakout day 25 closes at 121 (above trendline 115) with 2.0x volume.
+    const candles: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d <= 25; d++) {
+      const line = 140 - d;
+      if (d === 0) {
+        candles.push(dayBar(d, 136, 140, 134, 138, 100_000));
+      } else if (d === 10) {
+        candles.push(dayBar(d, 126, 130, 124, 127, 95_000));
+      } else if (d === 20) {
+        candles.push(dayBar(d, 116, 120, 114, 117, 90_000));
+      } else if (d >= 21 && d <= 24) {
+        candles.push(dayBar(d, 113, 115, 111.5, 113.5, 70_000));
+      } else if (d === 25) {
+        candles.push(dayBar(d, 114, 122, 113.5, 121, 210_000));
+      } else {
+        const mid = Math.max(113, line - 6);
+        candles.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+      }
+    }
+
+    const lifecycleMgr = new BreakoutRetestLifecycleManager();
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      lifecycleManager: lifecycleMgr,
+      autoPaperTradeEnabled: false,
+    });
+
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "TLBREAK",
+        companyName: "Trendline Breakout Ltd",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 121,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles,
+      },
+      candles[candles.length - 1].timestampIso
+    );
+
+    expect(res.record.longTrendlineBreakout?.qualified).toBe(true);
+    expect(res.record.longTrendlineBreakout?.trendlineSpanDays).toBeGreaterThanOrEqual(20);
+    expect(res.record.longTrendlineBreakout?.touchpoints).toBeGreaterThanOrEqual(3);
+    expect(res.record.longTrendlineBreakout?.volumeRatio).toBeGreaterThanOrEqual(1.3);
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const tlCards = selectLongTrendlineBreakouts({ scannerSnapshot: snap });
+    expect(tlCards.map((c) => c.symbol)).toEqual(["TLBREAK"]);
+    expect(lifecycleMgr.hasActivePendingSymbol("TLBREAK")).toBe(true);
+  });
+
+  it("3. 4H Impulse Trendline detects 4–5 bar pullback watching 15m, then triggers on 15m breakout close", async () => {
+    // 4 quiet pre-impulse bars -> 2 strong full-body green bars (>= 1.8x vol) -> 4 descending pullback bars (<= 50% retrace)
+    const candles4h: Phase20OhlcvCandle[] = [
+      h4Bar(0, 100, 101, 99, 100.2, 40_000),
+      h4Bar(1, 100.2, 101.2, 99.5, 100.5, 38_000),
+      h4Bar(2, 100.5, 101.3, 99.8, 100.6, 36_000),
+      h4Bar(3, 100.6, 101.5, 100, 100.8, 35_000),
+      // 2 full-body green impulse bars: 101 -> 112 (+10.9%, ~4x volume)
+      h4Bar(4, 101.0, 106.5, 100.8, 106.0, 160_000),
+      h4Bar(5, 106.0, 112.5, 105.8, 112.0, 180_000),
+      // 4 tight descending pullback bars (low 108.0 = 39% retracement <= 50%)
+      h4Bar(6, 112.0, 112.2, 109.5, 110.5, 45_000),
+      h4Bar(7, 110.5, 111.4, 108.8, 109.8, 40_000),
+      h4Bar(8, 109.8, 110.6, 108.2, 109.2, 35_000),
+      h4Bar(9, 109.2, 110.0, 108.0, 109.0, 32_000),
+    ];
+
+    const lifecycleMgr = new BreakoutRetestLifecycleManager();
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      lifecycleManager: lifecycleMgr,
+      autoPaperTradeEnabled: false,
+    });
+
+    // Phase A: No 15m breakout yet -> Watching 15m Breakout
+    const watchRes = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "IMP4H",
+      companyName: "Impulse 4H Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 109.2,
+      priceStatus: "LIVE",
+      dataFreshness: "FRESH",
+      candles: candles4h,
+      candles15m: [],
+    });
+
+    expect(watchRes.record.impulse4hTrendline15m?.qualified).toBe(true);
+    expect(watchRes.record.impulse4hTrendline15m?.status).toBe("Watching 15m Breakout");
+    expect(watchRes.record.impulse4hTrendline15m?.pullbackCandles).toBe(4);
+
+    // Phase B: 15m candles show baseline + completed 15m close strictly above trendlineTriggerPrice with >= 1.2x RVOL
+    const triggerPrice = watchRes.record.impulse4hTrendline15m!.trendlineTriggerPrice!;
+    const pbStartMs = Date.parse(candles4h[6].timestampIso);
+    const candles15m: Phase20OhlcvCandle[] = [
+      m15Bar(new Date(pbStartMs + 15 * 60_000).toISOString(), 109, 109.5, 108.5, 109.0, 10_000),
+      m15Bar(new Date(pbStartMs + 30 * 60_000).toISOString(), 109, 109.4, 108.6, 108.9, 10_000),
+      m15Bar(new Date(pbStartMs + 45 * 60_000).toISOString(), 108.9, 109.3, 108.5, 109.1, 10_000),
+      m15Bar(new Date(pbStartMs + 60 * 60_000).toISOString(), 109.1, 109.6, 108.8, 109.3, 10_000),
+      m15Bar(
+        new Date(pbStartMs + 75 * 60_000).toISOString(),
+        triggerPrice - 0.5,
+        triggerPrice + 1.4,
+        triggerPrice - 0.6,
+        triggerPrice + 1.1,
+        22_000
+      ),
+    ];
+
+    const trigRes = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "IMP4H",
+        companyName: "Impulse 4H Ltd",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: triggerPrice + 1.1,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: candles4h,
+        candles15m,
+      },
+      candles15m[candles15m.length - 1].timestampIso
+    );
+
+    expect(trigRes.record.impulse4hTrendline15m?.status).toBe("15m Breakout Triggered");
+    expect(trigRes.record.impulse4hTrendline15m?.trigger15mVolumeRatio).toBeGreaterThanOrEqual(1.2);
+    expect(["RETEST_PENDING", "RETEST_CONFIRMED"]).toContain(
+      trigRes.record.retestLifecycle?.state
+    );
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const tab3Cards = selectImpulse4hTrendlineSetups({ scannerSnapshot: snap });
+    expect(tab3Cards.map((c) => c.symbol)).toEqual(["IMP4H"]);
+    expect(tab3Cards[0].status).toBe("15m Breakout Triggered");
+  });
+});

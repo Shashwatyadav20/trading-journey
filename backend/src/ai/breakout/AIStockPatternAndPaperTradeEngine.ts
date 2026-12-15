@@ -72,8 +72,14 @@ import {
   type BreakoutRetestLifecycleRecord,
   type EntryRejectionCode,
   type EntryRejectionDiagnostic,
+  type FundamentalMetricsSnapshot,
   type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
+import {
+  detectFundamentalRangeBox,
+  detectImpulse4hTrendline15m,
+  detectLongTrendlineBreakout,
+} from "./AdvancedScannerSetupsDetector";
 import {
   getAdminSupabaseClient,
   isSupabaseConfigured,
@@ -93,6 +99,7 @@ import {
   AIUniverseProductionService,
   aiUniverseProductionService,
   fetchYahoo5mCandlesForSymbol,
+  fetchYahooFundamentalsWithFallback,
   fetchYahoo15mCandlesForSymbol,
   fetchYahooLiveQuoteWithFallback,
   type PersistedUniverseStockRow,
@@ -2562,6 +2569,7 @@ export interface Phase20StockEvaluationInput {
   candles: Phase20OhlcvCandle[];
   candles15m?: Phase20OhlcvCandle[];
   candles15mFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+  fundamentals?: FundamentalMetricsSnapshot | null;
 }
 
 export class AIStockPatternAndPaperTradeEngine {
@@ -2614,6 +2622,10 @@ export class AIStockPatternAndPaperTradeEngine {
   private readonly candles15mCacheTtlMs: number;
   private readonly candles15mSpacingMs: number;
   private readonly reevaluatingFailedSymbols = new Set<string>();
+  private readonly fundamentalsBySymbol = new Map<
+    string,
+    FundamentalMetricsSnapshot | null
+  >();
   private last15mRequestAtMs = 0;
   private readyPriorityCursor = 0;
   private readonly resolveApprovedUserIdsFn: () => Promise<string[]>;
@@ -3353,6 +3365,7 @@ export class AIStockPatternAndPaperTradeEngine {
     });
     if (res.executed && res.updatedRows.length > 0) {
       await this.evaluatePersistedUniverseRowsAsync(res.updatedRows, res.telemetry);
+      await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 15 });
     } else if (res.executed) {
       this.universeTelemetry = res.telemetry;
       this.invalidateSnapshotCache();
@@ -3364,6 +3377,57 @@ export class AIStockPatternAndPaperTradeEngine {
       failedSymbols: res.failedSymbols,
       telemetry: this.buildCurrentUniverseTelemetry(),
     };
+  }
+
+  public async hydrateFundamentalsForRangeBoxesAsync(options?: {
+    maxSymbols?: number;
+    fetchImpl?: typeof fetch;
+    nowMs?: number;
+  }): Promise<number> {
+    const candidates = Array.from(this.evaluatedBySymbol.values())
+      .filter(
+        (rec) =>
+          rec.fundamentalRangeBox?.detected &&
+          !this.fundamentalsBySymbol.has(rec.symbol)
+      )
+      .slice(0, options?.maxSymbols ?? 20);
+    if (candidates.length === 0) return 0;
+
+    let hydrated = 0;
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const nowMs = options?.nowMs ?? Date.now();
+    for (let i = 0; i < candidates.length; i += 4) {
+      const chunk = candidates.slice(i, i + 4);
+      await Promise.all(
+        chunk.map(async (rec) => {
+          const metrics = await fetchYahooFundamentalsWithFallback(
+            rec.symbol,
+            fetchImpl,
+            5_000,
+            nowMs
+          );
+          this.fundamentalsBySymbol.set(rec.symbol, metrics);
+          const row = this.persistedRowsBySymbol.get(rec.symbol);
+          if (row && rec.fundamentalRangeBox) {
+            const updatedBox = detectFundamentalRangeBox({
+              candles: row.candles,
+              currentPrice: rec.currentPrice,
+              fundamentals: metrics,
+            });
+            this.evaluatedBySymbol.set(rec.symbol, {
+              ...rec,
+              fundamentals: metrics,
+              fundamentalRangeBox: updatedBox,
+            });
+            hydrated++;
+          }
+        })
+      );
+    }
+    if (hydrated > 0) {
+      this.invalidateSnapshotCache();
+    }
+    return hydrated;
   }
 
   private lastSetupQuotesRefreshMs = 0;
@@ -3404,7 +3468,10 @@ export class AIStockPatternAndPaperTradeEngine {
         rec.consolidation?.detected ||
         rec.bullishImpulse?.detected ||
         rec.breakoutConfirmation?.qualified ||
-        rec.previousDayBreakout?.detected
+        rec.previousDayBreakout?.detected ||
+        rec.fundamentalRangeBox?.qualified ||
+        rec.longTrendlineBreakout?.qualified ||
+        rec.impulse4hTrendline15m?.qualified
       ) {
         setupSymbols.add(sym);
       }
@@ -4842,18 +4909,104 @@ export class AIStockPatternAndPaperTradeEngine {
         consolidationLifecycleState === "BREAKOUT_READY" ||
         breakoutConfirmation.lifecycleState === "BREAKOUT_READY" ||
         consolidation.detected);
+    const resolvedFundamentals =
+      input.fundamentals !== undefined
+        ? input.fundamentals
+        : this.fundamentalsBySymbol.get(symbol) ?? null;
+    if (input.fundamentals !== undefined) {
+      this.fundamentalsBySymbol.set(symbol, input.fundamentals);
+    }
+
+    const fundamentalRangeBox = detectFundamentalRangeBox({
+      candles,
+      currentPrice,
+      fundamentals: resolvedFundamentals,
+    });
+    const longTrendlineBreakout = detectLongTrendlineBreakout({
+      candles,
+      currentPrice,
+    });
+    const impulse4hTrendline15m = detectImpulse4hTrendline15m({
+      candles4h: candles,
+      candles15m: input.candles15m ?? null,
+      currentPrice,
+    });
+
+    const tab2BreakoutConfirmed =
+      longTrendlineBreakout.qualified &&
+      longTrendlineBreakout.trendlineBreakoutLevel !== null &&
+      longTrendlineBreakout.trendlineBreakoutLevel > 0;
+    const tab3BreakoutConfirmed =
+      impulse4hTrendline15m.qualified &&
+      impulse4hTrendline15m.status === "15m Breakout Triggered" &&
+      impulse4hTrendline15m.trendlineTriggerPrice !== null &&
+      impulse4hTrendline15m.trendlineTriggerPrice > 0;
+
     const lifecycleCandles =
       Array.isArray(input.candles15m) && input.candles15m.length > 0
         ? input.candles15m
         : candles;
     const lifecycleEvalInput: EvaluateBreakoutRetestInput | null =
-      shouldTrackLifecycle
+      shouldTrackLifecycle && isBreakoutConfirmedForLifecycle
         ? {
             userId: input.userId ?? null,
             symbol,
             direction: lifecycleDirection,
             breakoutLevel: breakoutLevelForLifecycle,
-            isBreakoutConfirmed: isBreakoutConfirmedForLifecycle,
+            isBreakoutConfirmed: true,
+            breakoutConfirmedAtIso:
+              breakoutConfirmation.confirmationTimestampIso ??
+              breakoutConfirmation.breakoutCandle?.timestampIso ??
+              input.dataTimestampIso ??
+              referenceNowIso,
+            confirmationReason:
+              aiExplanation.breakoutConfirmationPriceSummary ?? null,
+            breakoutVolumeRatio:
+              breakoutConfirmation.breakoutVolumeRatio ?? null,
+            breakoutVolumeConfirmed: breakoutConfirmation.volumeConfirmed,
+            candles: lifecycleCandles,
+            currentLtp: currentPrice,
+            priceStatus,
+            quoteTimestampIso:
+              input.quoteTimestampIso ?? input.dataTimestampIso ?? null,
+            nowIso: referenceNowIso,
+          }
+        : tab2BreakoutConfirmed || tab3BreakoutConfirmed
+        ? {
+            userId: input.userId ?? null,
+            symbol,
+            direction: "BULLISH",
+            breakoutLevel: tab3BreakoutConfirmed
+              ? impulse4hTrendline15m.trendlineTriggerPrice!
+              : longTrendlineBreakout.trendlineBreakoutLevel!,
+            isBreakoutConfirmed: true,
+            breakoutConfirmedAtIso:
+              (tab3BreakoutConfirmed
+                ? impulse4hTrendline15m.trigger15mTimestampIso
+                : longTrendlineBreakout.breakoutTimestampIso) ??
+              input.dataTimestampIso ??
+              referenceNowIso,
+            confirmationReason: tab3BreakoutConfirmed
+              ? `4H_IMPULSE_15M_TRENDLINE_BREAKOUT (${impulse4hTrendline15m.trigger15mVolumeRatio ?? "n/a"}x)`
+              : `1_2M_TRENDLINE_BREAKOUT (${longTrendlineBreakout.volumeRatio ?? "n/a"}x)`,
+            breakoutVolumeRatio: tab3BreakoutConfirmed
+              ? impulse4hTrendline15m.trigger15mVolumeRatio ?? null
+              : longTrendlineBreakout.volumeRatio ?? null,
+            breakoutVolumeConfirmed: true,
+            candles: lifecycleCandles,
+            currentLtp: currentPrice,
+            priceStatus,
+            quoteTimestampIso:
+              input.quoteTimestampIso ?? input.dataTimestampIso ?? null,
+            nowIso: referenceNowIso,
+          }
+        : shouldTrackLifecycle
+        ? {
+            userId: input.userId ?? null,
+            symbol,
+            direction: lifecycleDirection,
+            breakoutLevel: breakoutLevelForLifecycle,
+            isBreakoutConfirmed: false,
             breakoutConfirmedAtIso:
               breakoutConfirmation.confirmationTimestampIso ??
               breakoutConfirmation.breakoutCandle?.timestampIso ??
@@ -4950,6 +5103,10 @@ export class AIStockPatternAndPaperTradeEngine {
       unrealizedPnlPct: latestOpenPos?.unrealizedPnlPct ?? null,
       realizedPnlInr: latestClosedPos?.realizedPnlInr ?? null,
       realizedPnlPct: latestClosedPos?.realizedPnlPct ?? null,
+      fundamentals: resolvedFundamentals,
+      fundamentalRangeBox,
+      longTrendlineBreakout,
+      impulse4hTrendline15m,
     };
 
     return {

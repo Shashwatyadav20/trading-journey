@@ -337,6 +337,66 @@ export interface BreakoutRetestLifecycleRecord {
   maxPostBreakoutMovePct?: number | null;
 }
 
+export interface FundamentalMetricsSnapshot {
+  trailingPE: number | null;
+  forwardPE: number | null;
+  peRatio: number | null;
+  epsTrailingTwelveMonths: number | null;
+  earningsGrowthPct: number | null;
+  revenueGrowthPct: number | null;
+  returnOnEquityPct: number | null;
+  debtToEquity: number | null;
+  retrievedAtIso: string | null;
+}
+
+export interface FundamentalRangeBoxResult {
+  detected: boolean;
+  qualified: boolean;
+  supportPrice: number | null;
+  resistancePrice: number | null;
+  boxHeightPct: number | null;
+  tradingDaysInBox: number;
+  supportTouches: number;
+  resistanceTouches: number;
+  distanceToResistancePct: number | null;
+  isBreakingOutWithVolume: boolean;
+  volumeRatio: number | null;
+  fundamentals: FundamentalMetricsSnapshot | null;
+  rejectionReason: string | null;
+}
+
+export interface LongTrendlineBreakoutResult {
+  detected: boolean;
+  qualified: boolean;
+  trendlineSpanDays: number;
+  touchpoints: number;
+  trendlineBreakoutLevel: number | null;
+  baseLowPrice: number | null;
+  breakoutClosePrice: number | null;
+  breakoutTimestampIso: string | null;
+  volumeRatio: number | null;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  rejectionReason: string | null;
+}
+
+export interface Impulse4hTrendline15mResult {
+  detected: boolean;
+  qualified: boolean;
+  status: "Watching 15m Breakout" | "15m Breakout Triggered" | "NONE";
+  impulseMovePct: number | null;
+  impulseVolumeRatio: number | null;
+  pullbackCandles: number;
+  retracementPct: number | null;
+  trendlineTriggerPrice: number | null;
+  trigger15mClosePrice: number | null;
+  trigger15mTimestampIso: string | null;
+  trigger15mVolumeRatio: number | null;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  rejectionReason: string | null;
+}
+
 export interface Phase20EvaluatedStockPatternRecord {
   symbol: string;
   companyName: string;
@@ -397,6 +457,10 @@ export interface Phase20EvaluatedStockPatternRecord {
   realizedPnlInr: number | null;
   realizedPnlPct: number | null;
   entryRejectionDiagnostic?: EntryRejectionDiagnostic | null;
+  fundamentals?: FundamentalMetricsSnapshot | null;
+  fundamentalRangeBox?: FundamentalRangeBoxResult | null;
+  longTrendlineBreakout?: LongTrendlineBreakoutResult | null;
+  impulse4hTrendline15m?: Impulse4hTrendline15mResult | null;
 }
 
 export interface Phase20TopOverviewCounts {
