@@ -596,4 +596,52 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     expect(cards.map((c) => c.symbol)).toEqual(["HOLDINGBOX"]);
     expect(cards[0].marketCapCr).toBe(18_000);
   });
+
+  it("8. Retains qualified Fundamental Range Box cards after NSE market hours (15:30 IST) and includes them in view=setups snapshot", async () => {
+    const rangeBars: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d < 20; d++) {
+      const isSup = d % 5 === 0;
+      const isRes = d % 5 === 2;
+      rangeBars.push(dayBar(d, 208, isRes ? 220 : 215, isSup ? 200 : 204, 212, 90_000));
+    }
+    const qualifyingFund: FundamentalMetricsSnapshot = {
+      trailingPE: 24.0,
+      forwardPE: 22.0,
+      peRatio: 24.0,
+      marketCapInr: 300_000_000_000,
+      marketCapCr: 30_000,
+      epsTrailingTwelveMonths: 25.0,
+      earningsGrowthPct: 22.0,
+      revenueGrowthPct: 15.0,
+      returnOnEquityPct: 18.0,
+      debtToEquity: 10.0,
+      retrievedAtIso: "2026-12-15T15:20:00.000Z",
+    };
+
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperTradeEnabled: false,
+    });
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync({
+      symbol: "ZOMATOBOX",
+      companyName: "Z-Symbol Holding Ltd",
+      exchange: "NSE",
+      userId: "user-1",
+      requireDurableLifecyclePersistence: false,
+      currentPrice: 212,
+      priceStatus: "DELAYED",
+      dataFreshness: "STALE",
+      candles: rangeBars,
+      fundamentals: qualifyingFund,
+    });
+
+    const setupsSnap = engine.getSnapshot("2026-12-15T15:20:00.000Z", {
+      view: "setups",
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const cards = selectFundamentalRangeBoxSetups({ scannerSnapshot: setupsSnap });
+    expect(cards.map((c) => c.symbol)).toEqual(["ZOMATOBOX"]);
+    expect(cards[0].currentPrice).toBe(212);
+    expect(cards[0].priceStatus).toBe("Stale");
+  });
 });

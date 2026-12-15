@@ -3209,7 +3209,10 @@ export class AIStockPatternAndPaperTradeEngine {
 
     if (this.evaluatedBySymbol.size > 0 && !options?.forceReload) {
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
+          () => undefined
+        );
       } catch {
         // Non-fatal: fundamentals hydration can retry on next refresh
       }
@@ -3247,7 +3250,10 @@ export class AIStockPatternAndPaperTradeEngine {
         });
       }
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
+          () => undefined
+        );
       } catch {
         // Non-fatal: fundamentals hydration can retry on next refresh
       }
@@ -3296,7 +3302,10 @@ export class AIStockPatternAndPaperTradeEngine {
         telemetry: localTelemetry,
       });
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
+          () => undefined
+        );
       } catch {
         // Non-fatal: fundamentals hydration can retry on next refresh
       }
@@ -3316,7 +3325,10 @@ export class AIStockPatternAndPaperTradeEngine {
           batchRes.telemetry
         );
         try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 25 });
+        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
+          () => undefined
+        );
       } catch {
         // Non-fatal: fundamentals hydration can retry on next refresh
       }
@@ -3410,14 +3422,15 @@ export class AIStockPatternAndPaperTradeEngine {
           rec.fundamentalRangeBox?.detected &&
           !this.fundamentalsBySymbol.has(rec.symbol)
       )
-      .slice(0, options?.maxSymbols ?? 20);
+      .sort((a, b) => (b.aiStockScore ?? 0) - (a.aiStockScore ?? 0))
+      .slice(0, options?.maxSymbols ?? 120);
     if (candidates.length === 0) return 0;
 
     let hydrated = 0;
     const fetchImpl = options?.fetchImpl ?? fetch;
     const nowMs = options?.nowMs ?? Date.now();
-    for (let i = 0; i < candidates.length; i += 4) {
-      const chunk = candidates.slice(i, i + 4);
+    for (let i = 0; i < candidates.length; i += 10) {
+      const chunk = candidates.slice(i, i + 10);
       await Promise.all(
         chunk.map(async (rec) => {
           const metrics = await fetchYahooFundamentalsWithFallback(
@@ -6233,6 +6246,9 @@ export class AIStockPatternAndPaperTradeEngine {
       rec.consolidation.detected ||
       rec.bullishImpulse.detected ||
       rec.breakoutConfirmation.qualified ||
+      Boolean(rec.fundamentalRangeBox?.qualified) ||
+      Boolean(rec.longTrendlineBreakout?.qualified) ||
+      Boolean(rec.impulse4hTrendline15m?.qualified) ||
       rec.retestLifecycle !== null ||
       rec.activePaperTradeId !== null ||
       rec.closedPaperTradeId !== null
