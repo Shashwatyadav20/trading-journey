@@ -2613,6 +2613,7 @@ export class AIStockPatternAndPaperTradeEngine {
   private readonly max15mCacheEntries = 500;
   private readonly candles15mCacheTtlMs: number;
   private readonly candles15mSpacingMs: number;
+  private readonly reevaluatingFailedSymbols = new Set<string>();
   private last15mRequestAtMs = 0;
   private readyPriorityCursor = 0;
   private readonly resolveApprovedUserIdsFn: () => Promise<string[]>;
@@ -3554,6 +3555,70 @@ export class AIStockPatternAndPaperTradeEngine {
       productionService: options?.productionService,
       prioritizedSymbols: cleaned,
     });
+  }
+
+  /**
+   * Immediately refreshes a single symbol's live 4H candles & quote, persists
+   * the updated row to `ai_universe_stock_snapshots`, and re-evaluates its
+   * pattern state (e.g., so a RETEST_FAILED symbol forming a fresh sideways
+   * base enters Consolidation immediately without waiting ~60m for rotation).
+   */
+  public async refreshSingleSymbolSnapshotAsync(
+    symbol: string,
+    options?: {
+      nowMs?: number;
+      productionService?: AIUniverseProductionService;
+      userId?: string | null;
+    }
+  ): Promise<Phase20EvaluatedStockPatternRecord | null> {
+    const clean = symbol.trim().toUpperCase();
+    if (!clean) return null;
+    await this.refreshSymbolsAsync([clean], {
+      nowMs: options?.nowMs,
+      productionService: options?.productionService,
+    });
+    return this.evaluatedBySymbol.get(clean) ?? null;
+  }
+
+  public async evaluateSymbolPatternAsync(
+    symbol: string,
+    options?: {
+      nowMs?: number;
+      productionService?: AIUniverseProductionService;
+      userId?: string | null;
+      candles?: Phase20OhlcvCandle[];
+      currentPrice?: number | null;
+      priceStatus?: CanonicalPriceStatus;
+      dataFreshness?: "FRESH" | "STALE" | "DATA_INVALID";
+      requireDurableLifecyclePersistence?: boolean;
+    }
+  ): Promise<Phase20EvaluatedStockPatternRecord | null> {
+    const clean = symbol.trim().toUpperCase();
+    if (!clean) return null;
+    if (options?.candles && options.candles.length > 0) {
+      const existingRow = this.persistedRowsBySymbol.get(clean);
+      const res = await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+        {
+          symbol: clean,
+          companyName: existingRow?.companyName || clean,
+          exchange: existingRow?.exchange || "NSE",
+          sector: existingRow?.sector ?? null,
+          userId: options.userId ?? null,
+          currentPrice:
+            options.currentPrice ??
+            options.candles[options.candles.length - 1]?.close ??
+            null,
+          priceStatus: options.priceStatus,
+          dataFreshness: options.dataFreshness ?? "FRESH",
+          candles: options.candles,
+          requireDurableLifecyclePersistence:
+            options.requireDurableLifecyclePersistence ?? false,
+        },
+        new Date(options.nowMs ?? Date.now()).toISOString()
+      );
+      return res.record;
+    }
+    return this.refreshSingleSymbolSnapshotAsync(clean, options);
   }
 
   private buildCurrentUniverseTelemetry(): Phase23UniverseTelemetry {
@@ -4972,6 +5037,51 @@ export class AIStockPatternAndPaperTradeEngine {
         );
       }
       retestLifecycle = persistRes.record;
+
+      // Whenever an active retest transitions to RETEST_FAILED, immediately
+      // re-evaluate its current price action for a fresh Consolidation base and
+      // persist the updated ai_universe_stock_snapshots row when Supabase is active.
+      if (
+        persistRes.transitionedToRetestFailed &&
+        !this.reevaluatingFailedSymbols.has(prep.symbol)
+      ) {
+        this.reevaluatingFailedSymbols.add(prep.symbol);
+        try {
+          if (
+            isSupabaseConfigured() &&
+            !this.isPreloadingBulk &&
+            prep.input.requireDurableLifecyclePersistence !== false
+          ) {
+            const refreshedRecord = await this.refreshSingleSymbolSnapshotAsync(
+              prep.symbol,
+              {
+                userId: prep.input.userId ?? null,
+              }
+            );
+            if (refreshedRecord) {
+              return {
+                record: refreshedRecord,
+                paperTradeTriggered: false,
+                paperTradeId: null,
+                paperRejectionReason: null,
+              };
+            }
+          } else {
+            const reeval = await this.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+              {
+                ...prep.input,
+                requireDurableLifecyclePersistence: false,
+              },
+              prep.referenceNowIso
+            );
+            return reeval;
+          }
+        } catch {
+          // Non-fatal: continue with current record if refresh fails
+        } finally {
+          this.reevaluatingFailedSymbols.delete(prep.symbol);
+        }
+      }
     }
 
     let paperTradeTriggered = base.paperTradeTriggered;

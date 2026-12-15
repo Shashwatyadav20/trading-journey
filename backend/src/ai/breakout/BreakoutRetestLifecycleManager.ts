@@ -219,12 +219,23 @@ export class BreakoutRetestLifecycleManager {
   private readonly getSupabaseClient: () => SupabaseClient | null;
   private persistenceHealthy = true;
   private persistenceError: string | null = null;
+  private onRetestFailedHandler:
+    | ((record: BreakoutRetestLifecycleRecord) => void | Promise<void>)
+    | null = null;
 
   constructor(
     getSupabaseClient: () => SupabaseClient | null = () =>
       isSupabaseConfigured() ? getAdminSupabaseClient() : null
   ) {
     this.getSupabaseClient = getSupabaseClient;
+  }
+
+  public setOnRetestFailedHandler(
+    handler:
+      | ((record: BreakoutRetestLifecycleRecord) => void | Promise<void>)
+      | null
+  ): void {
+    this.onRetestFailedHandler = handler;
   }
 
   private scopeKey(symbol: string, userId?: string | null): string {
@@ -1129,6 +1140,7 @@ export class BreakoutRetestLifecycleManager {
     record: BreakoutRetestLifecycleRecord | null;
     persisted: boolean;
     blockedByPersistence: boolean;
+    transitionedToRetestFailed: boolean;
     error: string | null;
   }> {
     const lockKey = this.scopeKey(input.symbol, input.userId);
@@ -1153,6 +1165,7 @@ export class BreakoutRetestLifecycleManager {
     record: BreakoutRetestLifecycleRecord | null;
     persisted: boolean;
     blockedByPersistence: boolean;
+    transitionedToRetestFailed: boolean;
     error: string | null;
   }> {
     const requireDurable = options?.requireDurablePersistence === true;
@@ -1167,6 +1180,7 @@ export class BreakoutRetestLifecycleManager {
         record: null,
         persisted: false,
         blockedByPersistence: true,
+        transitionedToRetestFailed: false,
         error: msg,
       };
     }
@@ -1200,14 +1214,31 @@ export class BreakoutRetestLifecycleManager {
         record: null,
         persisted: false,
         blockedByPersistence: true,
+        transitionedToRetestFailed: false,
         error: persistRes.error ?? "PERSISTENCE_WRITE_FAILED",
       };
+    }
+
+    const transitionedToRetestFailed =
+      Boolean(
+        prevActive &&
+          (prevActive.state === "RETEST_PENDING" ||
+            prevActive.state === "RETEST_CONFIRMED")
+      ) && record.state === "RETEST_FAILED";
+
+    if (transitionedToRetestFailed && this.onRetestFailedHandler) {
+      try {
+        await this.onRetestFailedHandler(record);
+      } catch {
+        // Non-fatal: failure hook must never break lifecycle persistence
+      }
     }
 
     return {
       record,
       persisted: persistRes.persisted,
       blockedByPersistence: false,
+      transitionedToRetestFailed,
       error: persistRes.error,
     };
   }

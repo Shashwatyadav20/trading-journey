@@ -321,5 +321,88 @@ describe("Phase 26.2.142 — Mutually Exclusive Stage State Machine & Missed Bre
     expect(consolidations).toHaveLength(1);
     expect(consolidations[0].symbol).toBe("RAINBOW");
   });
+
+  it("immediately re-evaluates a symbol into Consolidation when its retest lifecycle transitions to RETEST_FAILED", async () => {
+    const lifecycleMgr = new BreakoutRetestLifecycleManager();
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      lifecycleManager: lifecycleMgr,
+      autoPaperTradeEnabled: false,
+    });
+
+    // 1. Seed an active RETEST_PENDING lifecycle at breakoutLevel ₹1,366.90
+    lifecycleMgr.evaluate({
+      symbol: "RETESTFAIL",
+      userId: "user-1",
+      direction: "BULLISH",
+      breakoutLevel: 1366.9,
+      stopLossPrice: 1310,
+      targetPrice: 1480.7,
+      isBreakoutConfirmed: true,
+      breakoutConfirmedAtIso: "2026-12-10T05:00:00.000Z",
+      currentLtp: 1370.0,
+      priceStatus: "LIVE",
+      quoteTimestampIso: "2026-12-10T05:15:00.000Z",
+      breakoutVolumeRatio: 1.8,
+      breakoutVolumeConfirmed: true,
+      candles: [],
+      nowIso: "2026-12-10T05:15:00.000Z",
+    });
+    expect(lifecycleMgr.hasActivePendingSymbol("RETESTFAIL")).toBe(true);
+
+    // 2. Price drops >= 2.0% below ₹1,366.90 while forming a fresh 3-day sideways base below ₹1,345
+    const freshBaseCandles: Phase20OhlcvCandle[] = [
+      // Quiet pre-impulse base
+      bar("2026-12-10T08:00:00.000Z", 1265, 1272, 1260, 1268, 40_000),
+      bar("2026-12-11T04:00:00.000Z", 1268, 1274, 1262, 1270, 38_000),
+      bar("2026-12-11T08:00:00.000Z", 1270, 1275, 1264, 1271, 35_000),
+      // 2-candle bullish impulse (1271 -> 1326, +4.3%, high RVOL)
+      bar("2026-12-12T04:00:00.000Z", 1272, 1300, 1270, 1298, 160_000),
+      bar("2026-12-12T08:00:00.000Z", 1298, 1328, 1296, 1326, 180_000),
+      // 4-candle tight sideways consolidation across Dec 13–15 below old ₹1,366.90 breakout
+      bar("2026-12-13T04:00:00.000Z", 1326, 1335, 1316, 1322, 42_000),
+      bar("2026-12-14T04:00:00.000Z", 1322, 1334, 1318, 1328, 36_000),
+      bar("2026-12-14T08:00:00.000Z", 1328, 1336, 1319, 1325, 34_000),
+      bar("2026-12-15T04:00:00.000Z", 1325, 1333, 1317, 1327, 32_000),
+    ];
+
+    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "RETESTFAIL",
+        companyName: "Retest Fail Ltd",
+        exchange: "NSE",
+        expectedSymbol: "RETESTFAIL",
+        expectedExchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 1327,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: freshBaseCandles,
+      },
+      "2026-12-15T06:00:00.000Z"
+    );
+
+    expect(lifecycleMgr.hasActivePendingSymbol("RETESTFAIL")).toBe(false);
+    expect(["CONSOLIDATION_VALID", "BREAKOUT_READY"]).toContain(
+      res.record.consolidationLifecycleState
+    );
+
+    const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
+      includeAllUniverseStocks: true,
+      userId: "user-1",
+    });
+    const pendingRetest = selectPendingRetestRecords({
+      retestCategoryRecords: snap.retestCategoryRecords,
+      evaluatedStocks: snap.evaluatedStocks,
+      userId: "user-1",
+    });
+    expect(pendingRetest.map((r) => r.symbol)).not.toContain("RETESTFAIL");
+
+    const consolidations = selectQualifiedConsolidations({
+      scannerSnapshot: snap,
+      userId: "user-1",
+    });
+    expect(consolidations.map((c) => c.symbol)).toContain("RETESTFAIL");
+  });
 });
 
