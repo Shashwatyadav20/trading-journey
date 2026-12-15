@@ -180,15 +180,15 @@ describe("Phase 26.2.92 — OLA Breakout/Retest Validation & Simple UI", () => {
     {
       timestampIso: "2026-12-08T04:30:00.000Z",
       open: 32.9,
-      high: 34.2,
+      high: 33.9,
       low: 32.85,
-      close: 34.1, // Completed 15m breakout above ₹33.00
+      close: 33.8, // Completed 15m breakout above ₹33.00 (< 3% runaway)
       volume: 25_000,
       isComplete: true,
     },
   ];
 
-  it("1 & 2. OLA breakout at ₹33.00 with LTP ₹34.10 stays Waiting for Retest (not Retest Confirmed) and creates no entry", async () => {
+  it("1 & 2. OLA breakout at ₹33.00 with LTP ₹33.80 stays Waiting for Retest (not Retest Confirmed) and creates no entry", async () => {
     const { engine, createPaperTradeAtomic } = createOlaEngines();
     const res1 = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
@@ -199,13 +199,13 @@ describe("Phase 26.2.92 — OLA Breakout/Retest Validation & Simple UI", () => {
         expectedExchange: "NSE",
         userId: USER_ID,
         requireRetestConfirmation: true,
-        currentPrice: 34.1,
+        currentPrice: 33.8,
         priceStatus: "DELAYED",
         dataFreshness: "FRESH",
         candles: makeOla4hSetupCandles(),
         candles15m: base15m,
         candles15mFreshness: "FRESH",
-        candles15mCurrentPrice: 34.1,
+        candles15mCurrentPrice: 33.8,
       },
       "2026-12-08T04:32:00.000Z"
     );
@@ -216,7 +216,7 @@ describe("Phase 26.2.92 — OLA Breakout/Retest Validation & Simple UI", () => {
     expect(res1.paperTradeTriggered).toBe(false);
     expect(createPaperTradeAtomic).not.toHaveBeenCalled();
 
-    // Subsequent 15m candle still at ₹34.10 (above retest zone) -> remains RETEST_PENDING
+    // Subsequent 15m candle still at ₹33.80 (above retest zone, < 3% runaway) -> remains RETEST_PENDING
     const res2 = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
         symbol: "OLA",
@@ -226,7 +226,7 @@ describe("Phase 26.2.92 — OLA Breakout/Retest Validation & Simple UI", () => {
         expectedExchange: "NSE",
         userId: USER_ID,
         requireRetestConfirmation: true,
-        currentPrice: 34.1,
+        currentPrice: 33.8,
         priceStatus: "DELAYED",
         dataFreshness: "FRESH",
         candles: makeOla4hSetupCandles(),
@@ -234,16 +234,16 @@ describe("Phase 26.2.92 — OLA Breakout/Retest Validation & Simple UI", () => {
           ...base15m,
           {
             timestampIso: "2026-12-08T04:45:00.000Z",
-            open: 34.0,
-            high: 34.3,
-            low: 33.9,
-            close: 34.1,
+            open: 33.75,
+            high: 33.95,
+            low: 33.65,
+            close: 33.8,
             volume: 12_000,
             isComplete: true,
           },
         ],
         candles15mFreshness: "FRESH",
-        candles15mCurrentPrice: 34.1,
+        candles15mCurrentPrice: 33.8,
       },
       "2026-12-08T04:47:00.000Z"
     );

@@ -539,12 +539,28 @@ export function selectQualifiedConsolidations(params: {
   userId?: string | null;
 }): ConsolidatingStockCardItem[] {
   const { pendingSymbols } = getPendingSet(params);
+  const openPaperSymbols = new Set<string>(
+    (params.scannerSnapshot?.automatedPaperPositions?.openPositions ?? []).map(
+      (p) => p.symbol.trim().toUpperCase()
+    )
+  );
   const seenKeys = new Set<string>();
   const results: ConsolidatingStockCardItem[] = [];
 
   for (const s of params.scannerSnapshot?.evaluatedStocks ?? []) {
     const sym = s.symbol.trim().toUpperCase();
-    if (!sym || pendingSymbols.has(sym)) continue;
+    if (
+      !sym ||
+      pendingSymbols.has(sym) ||
+      openPaperSymbols.has(sym) ||
+      s.activePaperTradeId ||
+      s.paperTradeStatusLabel === "OPEN"
+    ) {
+      continue;
+    }
+    if (s.dataFreshness !== "FRESH" || s.priceStatus === "UNAVAILABLE") {
+      continue;
+    }
     if (
       params.userId &&
       s.retestLifecycle?.userId &&
@@ -688,12 +704,26 @@ export function selectQualifiedImpulseMoves(params: {
   userId?: string | null;
 }): ImpulseMoveStockCardItem[] {
   const { pendingSymbols } = getPendingSet(params);
+  const openPaperSymbols = new Set<string>(
+    (params.scannerSnapshot?.automatedPaperPositions?.openPositions ?? []).map(
+      (p) => p.symbol.trim().toUpperCase()
+    )
+  );
   const seenSymbols = new Set<string>();
   const results: ImpulseMoveStockCardItem[] = [];
 
   for (const s of params.scannerSnapshot?.evaluatedStocks ?? []) {
     const sym = s.symbol.trim().toUpperCase();
-    if (!sym || pendingSymbols.has(sym) || seenSymbols.has(sym)) continue;
+    if (
+      !sym ||
+      pendingSymbols.has(sym) ||
+      openPaperSymbols.has(sym) ||
+      s.activePaperTradeId ||
+      s.paperTradeStatusLabel === "OPEN" ||
+      seenSymbols.has(sym)
+    ) {
+      continue;
+    }
     if (
       params.userId &&
       s.retestLifecycle?.userId &&

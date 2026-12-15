@@ -161,7 +161,7 @@ export function buildWaitingForRetestCards(params: {
     stockBySymbol.set(s.symbol.trim().toUpperCase(), s);
   }
 
-  return params.pendingRecords.map((rec) => {
+  const cards: WaitingForRetestCardView[] = params.pendingRecords.map((rec) => {
     const stock = stockBySymbol.get(rec.symbol.trim().toUpperCase()) ?? null;
     const currentPrice =
       stock?.ltp ?? stock?.currentPrice ?? rec.currentLtp ?? null;
@@ -259,5 +259,12 @@ export function buildWaitingForRetestCards(params: {
       maxSessions: rec.maxSessions,
     };
   });
+  return cards.filter(
+    (card) =>
+      card.currentPrice !== null &&
+      Number.isFinite(card.currentPrice) &&
+      card.currentPrice > 0 &&
+      card.priceStatus !== "Unavailable"
+  );
 }
 

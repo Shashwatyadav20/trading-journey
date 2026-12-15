@@ -4754,10 +4754,23 @@ export class AIStockPatternAndPaperTradeEngine {
           previousDayBreakout.previousDayHigh ??
           currentPrice ??
           0;
+    const missedOrGapUpBreakoutAboveLevel =
+      !activePaperTradeId &&
+      consolidation.detected &&
+      breakoutLevelForLifecycle > 0 &&
+      currentPrice !== null &&
+      Number.isFinite(currentPrice) &&
+      dataFreshness === "FRESH" &&
+      (lifecycleDirection === "BULLISH"
+        ? currentPrice > breakoutLevelForLifecycle * 1.001 &&
+          currentPrice < breakoutLevelForLifecycle * 1.03
+        : currentPrice < breakoutLevelForLifecycle * 0.999 &&
+          currentPrice > breakoutLevelForLifecycle * 0.97);
     const isBreakoutConfirmedForLifecycle =
       breakoutConfirmation.qualified ||
       breakoutConfirmation.lifecycleState === "CONFIRMED" ||
-      consolidationLifecycleState === "BREAKOUT_CONFIRMED";
+      consolidationLifecycleState === "BREAKOUT_CONFIRMED" ||
+      missedOrGapUpBreakoutAboveLevel;
     const shouldTrackLifecycle =
       breakoutLevelForLifecycle > 0 &&
       (isBreakoutConfirmedForLifecycle ||
