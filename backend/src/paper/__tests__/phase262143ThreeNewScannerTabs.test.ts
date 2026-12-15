@@ -157,28 +157,31 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
     expect(cards[0].resistancePrice).toBeGreaterThanOrEqual(105.5);
   });
 
-  it("2. 1–2M Trendline Breakout qualifies 20–45D descending trendline (>= 3 touches) + volume surge breakout", async () => {
+  it("2. 1–2M Trendline Breakout qualifies fresh <= +2.0% breakout, near-trendline (<= 2.5% below), and excludes > +2.0% extended stocks", async () => {
     // 26 trading days: peak 140 at day 0, descending trendline slope -1/day:
-    // day 0 high 140, day 10 high 130, day 20 high 120, tight base days 21-24 around 112-116,
-    // breakout day 25 closes at 121 (above trendline 115) with 2.0x volume.
-    const candles: Phase20OhlcvCandle[] = [];
-    for (let d = 0; d <= 25; d++) {
-      const line = 140 - d;
-      if (d === 0) {
-        candles.push(dayBar(d, 136, 140, 134, 138, 100_000));
-      } else if (d === 10) {
-        candles.push(dayBar(d, 126, 130, 124, 127, 95_000));
-      } else if (d === 20) {
-        candles.push(dayBar(d, 116, 120, 114, 117, 90_000));
-      } else if (d >= 21 && d <= 24) {
-        candles.push(dayBar(d, 113, 115, 111.5, 113.5, 70_000));
-      } else if (d === 25) {
-        candles.push(dayBar(d, 114, 122, 113.5, 121, 210_000));
-      } else {
-        const mid = Math.max(113, line - 6);
-        candles.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+    // day 0 high 140, day 10 high 130, day 20 high 120, tight base days 21-24 around 112-115,
+    // day 25 trendlineLevel = 115.
+    const makeTrendlineCandles = (day25Close: number, day25Vol: number): Phase20OhlcvCandle[] => {
+      const arr: Phase20OhlcvCandle[] = [];
+      for (let d = 0; d <= 25; d++) {
+        const line = 140 - d;
+        if (d === 0) {
+          arr.push(dayBar(d, 136, 140, 134, 138, 100_000));
+        } else if (d === 10) {
+          arr.push(dayBar(d, 126, 130, 124, 127, 95_000));
+        } else if (d === 20) {
+          arr.push(dayBar(d, 116, 120, 114, 117, 90_000));
+        } else if (d >= 21 && d <= 24) {
+          arr.push(dayBar(d, 112, 114.5, 111.5, 113.0, 70_000));
+        } else if (d === 25) {
+          arr.push(dayBar(d, 113, Math.max(114.5, day25Close + 0.5), 112.5, day25Close, day25Vol));
+        } else {
+          const mid = Math.max(113, line - 6);
+          arr.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+        }
       }
-    }
+      return arr;
+    };
 
     const lifecycleMgr = new BreakoutRetestLifecycleManager();
     const engine = new AIStockPatternAndPaperTradeEngine({
@@ -186,33 +189,76 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       autoPaperTradeEnabled: false,
     });
 
-    const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+    // A. Fresh breakout <= +2.0% above 115 (116.5 = +1.30%)
+    const freshCandles = makeTrendlineCandles(116.5, 210_000);
+    const resFresh = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
         symbol: "TLBREAK",
         companyName: "Trendline Breakout Ltd",
         exchange: "NSE",
         userId: "user-1",
         requireDurableLifecyclePersistence: false,
-        currentPrice: 121,
+        currentPrice: 116.5,
         priceStatus: "LIVE",
         dataFreshness: "FRESH",
-        candles,
+        candles: freshCandles,
       },
-      candles[candles.length - 1].timestampIso
+      freshCandles[freshCandles.length - 1].timestampIso
     );
+    expect(resFresh.record.longTrendlineBreakout?.qualified).toBe(true);
+    expect(resFresh.record.longTrendlineBreakout?.status).toBe("Trendline Breakout Triggered");
+    expect(resFresh.record.longTrendlineBreakout?.trendlineSpanDays).toBeGreaterThanOrEqual(20);
+    expect(resFresh.record.longTrendlineBreakout?.touchpoints).toBeGreaterThanOrEqual(3);
+    expect(resFresh.record.longTrendlineBreakout?.volumeRatio).toBeGreaterThanOrEqual(1.2);
+    expect(lifecycleMgr.hasActivePendingSymbol("TLBREAK")).toBe(true);
 
-    expect(res.record.longTrendlineBreakout?.qualified).toBe(true);
-    expect(res.record.longTrendlineBreakout?.trendlineSpanDays).toBeGreaterThanOrEqual(20);
-    expect(res.record.longTrendlineBreakout?.touchpoints).toBeGreaterThanOrEqual(3);
-    expect(res.record.longTrendlineBreakout?.volumeRatio).toBeGreaterThanOrEqual(1.3);
+    // B. Inside trendline within 2.5% below 115 (113.5 = 1.30% below) -> Watchlist readiness
+    const insideCandles = makeTrendlineCandles(113.5, 80_000);
+    const resInside = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "TLINSIDE",
+        companyName: "Inside Trendline Ltd",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 113.5,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: insideCandles,
+      },
+      insideCandles[insideCandles.length - 1].timestampIso
+    );
+    expect(resInside.record.longTrendlineBreakout?.qualified).toBe(true);
+    expect(resInside.record.longTrendlineBreakout?.status).toBe("Watching Trendline Breakout");
+    expect(resInside.record.longTrendlineBreakout?.distanceToTrendlinePct).toBeCloseTo(1.3, 1);
+    expect(lifecycleMgr.hasActivePendingSymbol("TLINSIDE")).toBe(false);
+
+    // C. Extended > +2.0% post-breakout (121.0 = +5.22% above 115) -> Excluded
+    const extCandles = makeTrendlineCandles(121.0, 210_000);
+    const resExt = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "TLEXTENDED",
+        companyName: "Extended Trendline Ltd",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 121.0,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: extCandles,
+      },
+      extCandles[extCandles.length - 1].timestampIso
+    );
+    expect(resExt.record.longTrendlineBreakout?.detected).toBe(false);
 
     const snap = engine.getSnapshot("2026-12-15T06:00:00.000Z", {
       includeAllUniverseStocks: true,
       userId: "user-1",
     });
     const tlCards = selectLongTrendlineBreakouts({ scannerSnapshot: snap });
-    expect(tlCards.map((c) => c.symbol)).toEqual(["TLBREAK"]);
-    expect(lifecycleMgr.hasActivePendingSymbol("TLBREAK")).toBe(true);
+    expect(tlCards.map((c) => c.symbol)).toEqual(["TLBREAK", "TLINSIDE"]);
+    expect(tlCards[0].status).toBe("Fresh Trendline Breakout");
+    expect(tlCards[1].status).toBe("Inside Trendline • Near Breakout");
   });
 
   it("3. 4H Impulse Trendline detects 4–5 bar pullback watching 15m, then triggers on 15m breakout close", async () => {

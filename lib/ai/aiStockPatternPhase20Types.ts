@@ -368,9 +368,15 @@ export interface FundamentalRangeBoxResult {
 export interface LongTrendlineBreakoutResult {
   detected: boolean;
   qualified: boolean;
+  status:
+    | "Watching Trendline Breakout"
+    | "Trendline Breakout Triggered"
+    | "NONE";
   trendlineSpanDays: number;
   touchpoints: number;
   trendlineBreakoutLevel: number | null;
+  distanceToTrendlineInr: number | null;
+  distanceToTrendlinePct: number | null;
   baseLowPrice: number | null;
   breakoutClosePrice: number | null;
   breakoutTimestampIso: string | null;

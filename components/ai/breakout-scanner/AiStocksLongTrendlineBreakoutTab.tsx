@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
-import { GitCommitHorizontal, Eye } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { GitCommitHorizontal, Eye, BellRing, Check } from "lucide-react";
 import type { LongTrendlineBreakoutCardItem } from "../../../lib/ai/aiStocksPageHelpers";
 
 const PAGE_SIZE = 20;
+const WATCHLIST_STORAGE_KEY = "ai_stocks_trendline_watchlist_v1";
 
 function fmtPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return "—";
@@ -12,6 +13,31 @@ function fmtPrice(val: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+function fmtDistance(
+  inr: number | null | undefined,
+  pct: number | null | undefined
+): string {
+  if (
+    inr === null ||
+    inr === undefined ||
+    !Number.isFinite(inr) ||
+    pct === null ||
+    pct === undefined ||
+    !Number.isFinite(pct)
+  ) {
+    return "—";
+  }
+  const sign = pct >= 0 ? "" : "+";
+  const absPct = Math.abs(pct).toFixed(2);
+  const absInr = Math.abs(inr).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return pct >= 0
+    ? `₹${absInr} (${absPct}% below)`
+    : `${sign}${absPct}% (+₹${absInr} above)`;
 }
 
 export function AiStocksLongTrendlineBreakoutTab({
@@ -22,6 +48,33 @@ export function AiStocksLongTrendlineBreakoutTab({
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const [page, setPage] = useState(1);
+  const [watchlist, setWatchlist] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(WATCHLIST_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, boolean>;
+        if (parsed && typeof parsed === "object") setWatchlist(parsed);
+      }
+    } catch {
+      // ignore localStorage read errors
+    }
+  }, []);
+
+  const toggleWatchlist = (symbol: string) => {
+    setWatchlist((prev) => {
+      const next = { ...prev, [symbol]: !prev[symbol] };
+      if (!next[symbol]) delete next[symbol];
+      try {
+        window.localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore localStorage write errors
+      }
+      return next;
+    });
+  };
+
   const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const displayed = items.slice(
@@ -39,10 +92,10 @@ export function AiStocksLongTrendlineBreakoutTab({
           <GitCommitHorizontal className="w-5 h-5 text-teal-300" />
         </div>
         <h3 className="text-sm font-semibold text-slate-100">
-          No 1–2M Trendline Breakouts
+          No 1–2M Trendline Setups
         </h3>
         <p className="text-xs text-slate-400 max-w-md mx-auto">
-          Stocks breaking and closing above a 20–45 trading-day descending resistance trendline (&ge; 3 lower-high touchpoints) with &ge; 1.3x volume surge appear here.
+          Stocks coiling within 2.5% under a 20–45 trading-day descending trendline (&ge; 3 lower-high touchpoints) or freshly breaking out (&le; +2.0%) appear here.
         </p>
       </section>
     );
@@ -60,7 +113,7 @@ export function AiStocksLongTrendlineBreakoutTab({
             <span>1–2M Trendline Breakout ({items.length})</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Showing {displayed.length} of {items.length} confirmed 20–45D descending trendline breakouts with base &amp; volume confirmation.
+            Showing {displayed.length} of {items.length} inside-trendline watchlist setups (within 2.5%) &amp; fresh breakouts (&le; +2.0%).
           </p>
         </div>
 
@@ -90,88 +143,119 @@ export function AiStocksLongTrendlineBreakoutTab({
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-        {displayed.map((item) => (
-          <article
-            key={item.symbol}
-            data-testid={`long-trendline-card-${item.symbol}`}
-            className="p-4 rounded-xl bg-[#0d1322] border border-slate-800 hover:border-teal-500/40 transition space-y-3"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-sm font-bold text-white">
-                    {item.symbol}
-                  </span>
-                  <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                    Trendline Confirmed
-                  </span>
+        {displayed.map((item) => {
+          const isFresh = item.status === "Fresh Trendline Breakout";
+          const isArmed = Boolean(watchlist[item.symbol]);
+          return (
+            <article
+              key={item.symbol}
+              data-testid={`long-trendline-card-${item.symbol}`}
+              className="p-4 rounded-xl bg-[#0d1322] border border-slate-800 hover:border-teal-500/40 transition space-y-3"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-bold text-white">
+                      {item.symbol}
+                    </span>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
+                        isFresh
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                          : "bg-teal-500/15 text-teal-300 border-teal-500/30"
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                    {item.companyName}
+                  </p>
                 </div>
-                <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
-                  {item.companyName}
-                </p>
+
+                <div className="text-right">
+                  <div className="text-sm font-mono font-bold text-slate-100">
+                    {fmtPrice(item.currentPrice)}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {item.priceStatus}
+                  </div>
+                </div>
               </div>
 
-              <div className="text-right">
-                <div className="text-sm font-mono font-bold text-slate-100">
-                  {fmtPrice(item.currentPrice)}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">
+                    Trendline Trigger
+                  </div>
+                  <div className="font-mono font-semibold text-cyan-300">
+                    {fmtPrice(item.trendlineBreakoutLevel)}
+                  </div>
                 </div>
-                <div className="text-[10px] text-slate-400">
-                  {item.priceStatus}
+                <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">
+                    Distance to Trendline
+                  </div>
+                  <div className="font-mono font-semibold text-teal-300 text-[11px]">
+                    {fmtDistance(
+                      item.distanceToTrendlineInr,
+                      item.distanceToTrendlinePct
+                    )}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">
+                    Trendline Span
+                  </div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {item.trendlineSpanDays} Days
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Touchpoints</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {item.touchpoints} Lower Highs
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
-                <div className="text-[10px] text-slate-400">
-                  Trendline Span
-                </div>
-                <div className="font-mono font-semibold text-slate-200">
-                  {item.trendlineSpanDays} Days
-                </div>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
-                <div className="text-[10px] text-slate-400">Touchpoints</div>
-                <div className="font-mono font-semibold text-teal-300">
-                  {item.touchpoints} Lower Highs
-                </div>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
-                <div className="text-[10px] text-slate-400">
-                  Trendline Breakout
-                </div>
-                <div className="font-mono font-semibold text-cyan-300">
-                  {fmtPrice(item.trendlineBreakoutLevel)}
-                </div>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800">
-                <div className="text-[10px] text-slate-400">Volume Surge</div>
-                <div className="font-mono font-semibold text-emerald-300">
-                  {item.volumeRatio !== null
-                    ? `${item.volumeRatio.toFixed(2)}x`
-                    : "—"}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>
-                SL: {fmtPrice(item.stopLossPrice)} · TP:{" "}
-                {fmtPrice(item.targetPrice)}
-              </span>
-              {onSelectSymbol && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
                 <button
                   type="button"
-                  onClick={() => onSelectSymbol(item.symbol)}
-                  className="text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1 cursor-pointer font-semibold"
+                  data-testid={`trendline-watchlist-btn-${item.symbol}`}
+                  onClick={() => toggleWatchlist(item.symbol)}
+                  className={`px-2.5 py-1 rounded-lg border inline-flex items-center gap-1 cursor-pointer font-semibold transition ${
+                    isArmed
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                      : "bg-slate-900 text-slate-200 border-slate-700 hover:border-teal-500/50 hover:text-teal-200"
+                  }`}
                 >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>Inspect</span>
+                  {isArmed ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      <span>Alert Armed</span>
+                    </>
+                  ) : (
+                    <>
+                      <BellRing className="w-3 h-3 text-teal-300" />
+                      <span>Add to Watchlist / Alert</span>
+                    </>
+                  )}
                 </button>
-              )}
-            </div>
-          </article>
-        ))}
+                {onSelectSymbol && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSymbol(item.symbol)}
+                    className="text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1 cursor-pointer font-semibold"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Inspect</span>
+                  </button>
+                )}
+              </div>
+            </article>
+          );
+        })}
       </div>
     </section>
   );

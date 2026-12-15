@@ -269,9 +269,12 @@ export function detectLongTrendlineBreakout(params: {
   const empty = (reason: string): LongTrendlineBreakoutResult => ({
     detected: false,
     qualified: false,
+    status: "NONE",
     trendlineSpanDays: 0,
     touchpoints: 0,
     trendlineBreakoutLevel: null,
+    distanceToTrendlineInr: null,
+    distanceToTrendlinePct: null,
     baseLowPrice: null,
     breakoutClosePrice: null,
     breakoutTimestampIso: null,
@@ -288,6 +291,12 @@ export function detectLongTrendlineBreakout(params: {
 
   const breakoutIdx = daily.length - 1;
   const breakoutBar = daily[breakoutIdx];
+  const refPrice =
+    typeof params.currentPrice === "number" &&
+    Number.isFinite(params.currentPrice) &&
+    params.currentPrice > 0
+      ? params.currentPrice
+      : breakoutBar.close;
   const avgVolBars = daily.slice(Math.max(0, breakoutIdx - 20), breakoutIdx);
   const avgVol =
     avgVolBars.length > 0
@@ -304,6 +313,9 @@ export function detectLongTrendlineBreakout(params: {
     touchpoints: number;
     trendlineLevel: number;
     baseLow: number;
+    status: "Watching Trendline Breakout" | "Trendline Breakout Triggered";
+    distInr: number;
+    distPct: number;
   } | null = null;
 
   for (let i1 = minAnchorIdx; i1 <= maxAnchorIdx; i1++) {
@@ -312,9 +324,11 @@ export function detectLongTrendlineBreakout(params: {
     if (i1 > 0 && daily[i1 - 1].high > p1.high) continue;
     if (i1 + 1 < breakoutIdx && daily[i1 + 1].high > p1.high) continue;
 
-    for (let i2 = i1 + 6; i2 <= breakoutIdx - 3; i2++) {
+    for (let i2 = i1 + 6; i2 <= breakoutIdx - 2; i2++) {
       const p2 = daily[i2];
       if (p2.high >= p1.high) continue;
+      // p2 must be a local swing high
+      if (daily[i2 - 1].high > p2.high || daily[i2 + 1].high > p2.high) continue;
 
       const slope = (p2.high - p1.high) / (i2 - i1);
       if (slope >= 0) continue;
@@ -323,14 +337,14 @@ export function detectLongTrendlineBreakout(params: {
       const levelAtBreakout = lineAt(breakoutIdx);
       if (!Number.isFinite(levelAtBreakout) || levelAtBreakout <= 0) continue;
 
-      // Ensure no prior bar in (i1..breakoutIdx-1) closed decisively above the trendline
-      let invalidatedPrior = false;
+      // Exclude stale breakouts: no bar older than the last 2 sessions may close above the trendline
+      let staleBreakout = false;
       let touches = 0;
       let lastTouch = -3;
       for (let k = i1; k < breakoutIdx; k++) {
         const expected = lineAt(k);
-        if (daily[k].close > expected * 1.015) {
-          invalidatedPrior = true;
+        if (k < breakoutIdx - 1 && daily[k].close > expected * 1.005) {
+          staleBreakout = true;
           break;
         }
         if (
@@ -341,57 +355,81 @@ export function detectLongTrendlineBreakout(params: {
           lastTouch = k;
         }
       }
-      if (invalidatedPrior || touches < 3) continue;
+      if (staleBreakout || touches < 3) continue;
 
-      // Check sideways consolidation base in the 3–8 bars immediately preceding breakout
+      // Check sideways consolidation base in the 3–8 bars immediately preceding current bar
       const baseSlice = daily.slice(Math.max(i1 + 2, breakoutIdx - 6), breakoutIdx);
       if (baseSlice.length < 3) continue;
       const baseHigh = Math.max(...baseSlice.map((b) => b.high));
       const baseLow = Math.min(...baseSlice.map((b) => b.low));
       if (baseLow <= 0 || ((baseHigh - baseLow) / baseLow) * 100 > 9.0) continue;
 
-      // Require close strictly above descending trendline
-      if (breakoutBar.close <= levelAtBreakout) continue;
+      // Exclude extended post-breakout stocks (> +2.0% above trendlineLevel)
+      const abovePct = ((refPrice - levelAtBreakout) / levelAtBreakout) * 100;
+      if (abovePct > 2.0) continue;
+
+      const distInr = round2(levelAtBreakout - refPrice);
+      const distPct = round2(((levelAtBreakout - refPrice) / levelAtBreakout) * 100);
+
+      let status: "Watching Trendline Breakout" | "Trendline Breakout Triggered" | null =
+        null;
+      if (refPrice <= levelAtBreakout && distPct >= 0 && distPct <= 2.5) {
+        status = "Watching Trendline Breakout";
+      } else if (refPrice > levelAtBreakout && abovePct <= 2.0) {
+        status = "Trendline Breakout Triggered";
+      }
+      if (!status) continue;
 
       const spanDays = breakoutIdx - i1;
       if (spanDays < 20 || spanDays > 45) continue;
 
-      if (!best || touches > best.touchpoints || spanDays > best.spanDays) {
+      if (
+        !best ||
+        touches > best.touchpoints ||
+        (touches === best.touchpoints && spanDays > best.spanDays)
+      ) {
         best = {
           spanDays,
           touchpoints: touches,
           trendlineLevel: round2(levelAtBreakout),
           baseLow: round2(baseLow),
+          status,
+          distInr,
+          distPct,
         };
       }
     }
   }
 
   if (!best) {
-    return empty("NO_1_2M_TRENDLINE_BREAKOUT");
+    return empty("NO_1_2M_TRENDLINE_SETUP");
   }
 
-  const volOk = volumeRatio !== null && volumeRatio >= 1.3;
+  const isTriggered = best.status === "Trendline Breakout Triggered";
+  const volOk = !isTriggered || (volumeRatio !== null && volumeRatio >= 1.2);
   const sl = best.baseLow;
-  const entry = round2(params.currentPrice ?? breakoutBar.close);
+  const entry = round2(refPrice);
   const risk = Math.max(0.01, entry - sl);
   const tp = round2(entry + risk * 2);
 
   return {
     detected: true,
     qualified: volOk,
+    status: best.status,
     trendlineSpanDays: best.spanDays,
     touchpoints: best.touchpoints,
     trendlineBreakoutLevel: best.trendlineLevel,
+    distanceToTrendlineInr: best.distInr,
+    distanceToTrendlinePct: best.distPct,
     baseLowPrice: best.baseLow,
-    breakoutClosePrice: round2(breakoutBar.close),
+    breakoutClosePrice: isTriggered ? round2(breakoutBar.close) : null,
     breakoutTimestampIso: breakoutBar.timestampIso,
     volumeRatio,
     stopLossPrice: sl,
     targetPrice: tp,
     rejectionReason: volOk
       ? null
-      : `VOLUME_BELOW_1_3X (${volumeRatio ?? "null"}x)`,
+      : `VOLUME_BELOW_1_2X (${volumeRatio ?? "null"}x)`,
   };
 }
 

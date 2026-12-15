@@ -46,6 +46,9 @@ export interface LongTrendlineBreakoutCardItem {
   symbol: string;
   companyName: string;
   currentPrice: number | null;
+  status: "Inside Trendline • Near Breakout" | "Fresh Trendline Breakout";
+  distanceToTrendlineInr: number | null;
+  distanceToTrendlinePct: number | null;
   trendlineSpanDays: number;
   touchpoints: number;
   trendlineBreakoutLevel: number | null;
@@ -959,15 +962,36 @@ export function selectLongTrendlineBreakouts(params: {
       continue;
     }
     const tl = s.longTrendlineBreakout;
-    if (!tl || !tl.detected || !tl.qualified) continue;
+    if (!tl || !tl.detected || !tl.qualified || tl.status === "NONE") continue;
     const price = s.ltp ?? s.currentPrice ?? null;
     if (price === null || !Number.isFinite(price) || price <= 0) continue;
+
+    const lvl = tl.trendlineBreakoutLevel;
+    if (lvl !== null && lvl > 0 && price > lvl * 1.02) {
+      continue; // exclude extended > +2.0% post-breakout stocks
+    }
+    const distInr =
+      lvl !== null && lvl > 0
+        ? Math.round((lvl - price) * 100) / 100
+        : tl.distanceToTrendlineInr ?? null;
+    const distPct =
+      lvl !== null && lvl > 0
+        ? Math.round(((lvl - price) / lvl) * 10_000) / 100
+        : tl.distanceToTrendlinePct ?? null;
+    const isFreshBreakout =
+      tl.status === "Trendline Breakout Triggered" ||
+      (lvl !== null && lvl > 0 && price > lvl);
 
     seen.add(sym);
     results.push({
       symbol: sym,
       companyName: s.companyName || sym,
       currentPrice: price,
+      status: isFreshBreakout
+        ? "Fresh Trendline Breakout"
+        : "Inside Trendline • Near Breakout",
+      distanceToTrendlineInr: distInr,
+      distanceToTrendlinePct: distPct,
       trendlineSpanDays: tl.trendlineSpanDays,
       touchpoints: tl.touchpoints,
       trendlineBreakoutLevel: tl.trendlineBreakoutLevel,
@@ -979,7 +1003,15 @@ export function selectLongTrendlineBreakouts(params: {
     });
   }
 
-  return results.sort((a, b) => (b.volumeRatio ?? 0) - (a.volumeRatio ?? 0));
+  return results.sort((a, b) => {
+    if (a.status !== b.status) {
+      return a.status === "Fresh Trendline Breakout" ? -1 : 1;
+    }
+    return (
+      Math.abs(a.distanceToTrendlinePct ?? 999) -
+      Math.abs(b.distanceToTrendlinePct ?? 999)
+    );
+  });
 }
 
 export function selectImpulse4hTrendlineSetups(params: {

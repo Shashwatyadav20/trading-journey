@@ -3562,6 +3562,14 @@ export class AIStockPatternAndPaperTradeEngine {
                     })
                   : existingEval.fundamentalRangeBox;
 
+              const updatedLongTrendline =
+                existingEval.longTrendlineBreakout?.detected && existingRow?.candles
+                  ? detectLongTrendlineBreakout({
+                      candles: existingRow.candles,
+                      currentPrice: livePrice,
+                    })
+                  : existingEval.longTrendlineBreakout;
+
               this.evaluatedBySymbol.set(sym, {
                 ...existingEval,
                 currentPrice: livePrice,
@@ -3579,6 +3587,7 @@ export class AIStockPatternAndPaperTradeEngine {
                   : existingEval.bullishImpulse,
                 impulse4hTrendline15m: updatedImpulse4hTrendline,
                 fundamentalRangeBox: updatedRangeBox,
+                longTrendlineBreakout: updatedLongTrendline,
               });
             }
 
@@ -4968,6 +4977,7 @@ export class AIStockPatternAndPaperTradeEngine {
 
     const tab2BreakoutConfirmed =
       longTrendlineBreakout.qualified &&
+      longTrendlineBreakout.status === "Trendline Breakout Triggered" &&
       longTrendlineBreakout.trendlineBreakoutLevel !== null &&
       longTrendlineBreakout.trendlineBreakoutLevel > 0;
     const tab3BreakoutConfirmed =
