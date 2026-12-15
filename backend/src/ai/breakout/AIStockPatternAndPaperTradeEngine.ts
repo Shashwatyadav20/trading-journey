@@ -94,8 +94,10 @@ import {
   aiUniverseProductionService,
   fetchYahoo5mCandlesForSymbol,
   fetchYahoo15mCandlesForSymbol,
+  fetchYahooLiveQuoteWithFallback,
   type PersistedUniverseStockRow,
 } from "./AIUniverseProductionService";
+import { evaluateNseMarketSession } from "./AIUniverseScannerEngine";
 
 export function classifyEntryRejectionCode(
   reason: string | null | undefined,
@@ -3001,9 +3003,9 @@ export class AIStockPatternAndPaperTradeEngine {
     }
 
     const cap = Math.max(1, Math.min(40, options?.maxSymbolsPerCycle ?? 15));
-    const priorityPendingRows = allEligibleRows.filter((r) =>
-      this.lifecycleManager.hasActivePendingSymbol(r.symbol)
-    );
+    const priorityPendingRows = allEligibleRows
+      .filter((r) => this.lifecycleManager.hasActivePendingSymbol(r.symbol))
+      .slice(0, cap);
     const priorityPendingSet = new Set(
       priorityPendingRows.map((r) => r.symbol.trim().toUpperCase())
     );
@@ -3012,19 +3014,19 @@ export class AIStockPatternAndPaperTradeEngine {
     );
 
     const selected: PersistedUniverseStockRow[] = [...priorityPendingRows];
-    if (rotatingPool.length > 0) {
+    const remainingCap = Math.max(0, cap - selected.length);
+    if (rotatingPool.length > 0 && remainingCap > 0) {
       if (this.readyPriorityCursor >= rotatingPool.length) {
         this.readyPriorityCursor = 0;
       }
-      const remainingCap = Math.max(0, cap - selected.length);
-      const takeCount = Math.min(remainingCap > 0 ? remainingCap : cap, rotatingPool.length);
+      const takeCount = Math.min(remainingCap, rotatingPool.length);
       for (let i = 0; i < takeCount; i++) {
         const idx = (this.readyPriorityCursor + i) % rotatingPool.length;
         selected.push(rotatingPool[idx]);
       }
       this.readyPriorityCursor =
         (this.readyPriorityCursor + takeCount) % rotatingPool.length;
-    } else {
+    } else if (rotatingPool.length === 0) {
       this.readyPriorityCursor = 0;
     }
 
@@ -3351,6 +3353,179 @@ export class AIStockPatternAndPaperTradeEngine {
       failedSymbols: res.failedSymbols,
       telemetry: this.buildCurrentUniverseTelemetry(),
     };
+  }
+
+  private lastSetupQuotesRefreshMs = 0;
+
+  /**
+   * Single canonical live-quote overlay for all 5 AI Stocks Scanner tabs
+   * (Impulse Move, Consolidation, Near Breakout, Breakout Confirmed, Waiting for Retest).
+   */
+  public async refreshLiveQuotesForScannerSetupsAsync(options?: {
+    userId?: string | null;
+    maxSymbols?: number;
+    force?: boolean;
+    fetchImpl?: typeof fetch;
+    nowMs?: number;
+  }): Promise<{ updatedCount: number; failedSymbols: string[] }> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const isMarketOpen = evaluateNseMarketSession(new Date(nowMs)).isMarketOpen;
+    if (!isMarketOpen && !options?.force && !options?.fetchImpl) {
+      return { updatedCount: 0, failedSymbols: [] };
+    }
+    if (
+      !options?.force &&
+      !options?.fetchImpl &&
+      this.lastSetupQuotesRefreshMs > 0 &&
+      nowMs - this.lastSetupQuotesRefreshMs < 10_000
+    ) {
+      return { updatedCount: 0, failedSymbols: [] };
+    }
+
+    const setupSymbols = new Set<string>();
+    const lifecycleViews = this.lifecycleManager.getCategoryViews(options?.userId);
+    for (const r of lifecycleViews.retestCategory) {
+      if (r.symbol) setupSymbols.add(r.symbol.trim().toUpperCase());
+    }
+    for (const [sym, rec] of this.evaluatedBySymbol.entries()) {
+      if (
+        rec.consolidationLifecycleState !== "NO_PATTERN" ||
+        rec.consolidation?.detected ||
+        rec.bullishImpulse?.detected ||
+        rec.breakoutConfirmation?.qualified ||
+        rec.previousDayBreakout?.detected
+      ) {
+        setupSymbols.add(sym);
+      }
+    }
+
+    const targets = Array.from(setupSymbols).slice(0, options?.maxSymbols ?? 40);
+    if (targets.length === 0) {
+      return { updatedCount: 0, failedSymbols: [] };
+    }
+
+    this.lastSetupQuotesRefreshMs = nowMs;
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const failedSymbols: string[] = [];
+    const dbUpdates: Array<{
+      symbol: string;
+      current_price: number;
+      data_freshness: "FRESH" | "STALE" | "DATA_INVALID";
+      data_timestamp_iso: string;
+      updated_at: string;
+    }> = [];
+    const nowIso = new Date(nowMs).toISOString();
+
+    for (let i = 0; i < targets.length; i += 5) {
+      const chunk = targets.slice(i, i + 5);
+      await Promise.all(
+        chunk.map(async (sym) => {
+          try {
+            const q = await fetchYahooLiveQuoteWithFallback(
+              sym,
+              fetchImpl,
+              5_000,
+              nowMs
+            );
+            if (q.ltp === null || !Number.isFinite(q.ltp) || q.ltp <= 0) {
+              failedSymbols.push(sym);
+              return;
+            }
+            const livePrice = round2(q.ltp);
+            const quoteTs = q.canonicalQuote.quoteTimestampIso ?? nowIso;
+            const priceStatus = q.canonicalQuote.status;
+            const freshness: "FRESH" | "STALE" | "DATA_INVALID" =
+              priceStatus === "UNAVAILABLE"
+                ? "DATA_INVALID"
+                : priceStatus === "STALE"
+                  ? "STALE"
+                  : "FRESH";
+
+            const existingEval = this.evaluatedBySymbol.get(sym);
+            if (existingEval) {
+              const originLow = existingEval.bullishImpulse?.impulseOriginLow;
+              const updatedImpMovePct =
+                existingEval.bullishImpulse?.detected &&
+                originLow !== null &&
+                originLow !== undefined &&
+                originLow > 0
+                  ? round2(((livePrice - originLow) / originLow) * 100)
+                  : existingEval.bullishImpulse?.impulseMovePct ?? 0;
+              this.evaluatedBySymbol.set(sym, {
+                ...existingEval,
+                currentPrice: livePrice,
+                ltp: livePrice,
+                priceStatus,
+                dataFreshness: freshness,
+                quoteTimestampIso: quoteTs,
+                dataTimestampIso: quoteTs,
+                dailyChangePct: q.dailyChangePct ?? existingEval.dailyChangePct,
+                bullishImpulse: existingEval.bullishImpulse
+                  ? {
+                      ...existingEval.bullishImpulse,
+                      impulseMovePct: updatedImpMovePct,
+                    }
+                  : existingEval.bullishImpulse,
+              });
+            }
+
+            const existingRow = this.persistedRowsBySymbol.get(sym);
+            if (existingRow) {
+              this.persistedRowsBySymbol.set(sym, {
+                ...existingRow,
+                currentPrice: livePrice,
+                dataFreshness: freshness,
+                dataTimestampIso: quoteTs,
+              });
+            }
+
+            this.lifecycleManager.updateLiveQuoteForSymbol({
+              symbol: sym,
+              userId: options?.userId,
+              ltp: livePrice,
+              priceStatus,
+              quoteTimestampIso: quoteTs,
+            });
+
+            dbUpdates.push({
+              symbol: sym,
+              current_price: livePrice,
+              data_freshness: freshness,
+              data_timestamp_iso: quoteTs,
+              updated_at: nowIso,
+            });
+          } catch {
+            failedSymbols.push(sym);
+          }
+        })
+      );
+    }
+
+    if (dbUpdates.length > 0) {
+      this.invalidateSnapshotCache();
+      if (isSupabaseConfigured()) {
+        try {
+          const sb = getAdminSupabaseClient();
+          await Promise.all(
+            dbUpdates.map((u) =>
+              sb
+                .from("ai_universe_stock_snapshots")
+                .update({
+                  current_price: u.current_price,
+                  data_freshness: u.data_freshness,
+                  data_timestamp_iso: u.data_timestamp_iso,
+                  updated_at: u.updated_at,
+                } as never)
+                .eq("symbol", u.symbol)
+            )
+          );
+        } catch {
+          // Non-fatal: in-memory snapshot already reflects live prices
+        }
+      }
+    }
+
+    return { updatedCount: dbUpdates.length, failedSymbols };
   }
 
   public async refreshSymbolsAsync(

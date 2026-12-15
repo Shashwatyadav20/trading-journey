@@ -712,19 +712,22 @@ export class BreakoutRetestLifecycleManager {
       }
     }
 
-    // Also check live currentLtp against maxPostBreakoutMovePct before leaving RETEST_PENDING
-    const liveExt = updateExtreme(input.currentLtp);
-    const liveMovePct = computeMovePct(liveExt);
-    if (liveMovePct !== null) {
-      next.maxPostBreakoutPrice = round2(liveExt!);
-      next.maxPostBreakoutMovePct = round2(liveMovePct);
-      if (liveMovePct >= maxMovePct) {
-        return {
-          ...next,
-          state: "RETEST_EXPIRED",
-          expiredAtIso: nowIso,
-          expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(liveMovePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
-        };
+    // Also check live currentLtp against maxPostBreakoutMovePct once at least one
+    // completed post-breakout candle exists (never expire on the breakout bar itself).
+    if (postBreakoutCompleted.length > 0) {
+      const liveExt = updateExtreme(input.currentLtp);
+      const liveMovePct = computeMovePct(liveExt);
+      if (liveMovePct !== null) {
+        next.maxPostBreakoutPrice = round2(liveExt!);
+        next.maxPostBreakoutMovePct = round2(liveMovePct);
+        if (liveMovePct >= maxMovePct) {
+          return {
+            ...next,
+            state: "RETEST_EXPIRED",
+            expiredAtIso: nowIso,
+            expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(liveMovePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
+          };
+        }
       }
     }
 
@@ -743,15 +746,37 @@ export class BreakoutRetestLifecycleManager {
     }
   }
 
+  public updateLiveQuoteForSymbol(params: {
+    symbol: string;
+    userId?: string | null;
+    ltp: number;
+    priceStatus: CanonicalPriceStatus;
+    quoteTimestampIso: string | null;
+  }): void {
+    if (!Number.isFinite(params.ltp) || params.ltp <= 0) return;
+    const clean = normalizeNseSymbol(params.symbol);
+    for (const [k, rec] of this.activeBySymbol.entries()) {
+      if (
+        normalizeNseSymbol(rec.symbol) === clean &&
+        (!params.userId || rec.userId === params.userId)
+      ) {
+        this.activeBySymbol.set(k, {
+          ...rec,
+          currentLtp: round2(params.ltp),
+          priceStatus: params.priceStatus,
+          quoteTimestampIso: params.quoteTimestampIso ?? rec.quoteTimestampIso,
+        });
+      }
+    }
+  }
+
   public hasActivePendingSymbol(symbol: string): boolean {
     const clean = symbol.trim().toUpperCase().replace(/\.NS$/i, "").replace(/\.BO$/i, "");
     if (!clean) return false;
     for (const r of this.activeBySymbol.values()) {
       if (
         r.symbol.trim().toUpperCase().replace(/\.NS$/i, "").replace(/\.BO$/i, "") === clean &&
-        (r.state === "RETEST_PENDING" ||
-          r.state === "RETEST_CONFIRMED" ||
-          r.state === "BREAKOUT_WATCH")
+        (r.state === "RETEST_PENDING" || r.state === "RETEST_CONFIRMED")
       ) {
         return true;
       }

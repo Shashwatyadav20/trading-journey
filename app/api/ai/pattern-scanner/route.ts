@@ -72,6 +72,11 @@ export async function handlePatternScannerGet(
       entriesPaused: paperSnap.entriesPaused,
     });
 
+    await engine.refreshLiveQuotesForScannerSetupsAsync({
+      userId: authUser.userId,
+      force: forceReload,
+    });
+
     const snapshot = engine.getSnapshot(new Date().toISOString(), {
       includeAllUniverseStocks: includeAll || viewMode === "setups",
       limit: includeAll || viewMode === "setups" ? undefined : limit,

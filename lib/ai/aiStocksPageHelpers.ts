@@ -727,6 +727,19 @@ export function selectQualifiedImpulseMoves(params: {
     const currentPrice = s.ltp ?? s.currentPrice ?? null;
     const breakoutLevel =
       s.consolidation?.consolidationHigh ?? s.breakoutPrice ?? null;
+    const liveImpulseMovePct =
+      s.ltp !== null &&
+      s.ltp !== undefined &&
+      Number.isFinite(s.ltp) &&
+      s.ltp > 0 &&
+      s.ltp !== s.currentPrice &&
+      imp.impulseOriginLow !== null &&
+      Number.isFinite(imp.impulseOriginLow) &&
+      imp.impulseOriginLow > 0
+        ? Math.round(
+            ((s.ltp - imp.impulseOriginLow) / imp.impulseOriginLow) * 10_000
+          ) / 100
+        : imp.impulseMovePct;
 
     results.push({
       symbol: sym,
@@ -734,7 +747,7 @@ export function selectQualifiedImpulseMoves(params: {
       direction: "BULLISH",
       currentPrice,
       startingPrice: imp.impulseOriginLow ?? null,
-      impulseMovePct: imp.impulseMovePct,
+      impulseMovePct: liveImpulseMovePct,
       impulseDurationCandles: imp.consecutiveBullishCandles,
       impulseDurationLabel: formatDurationLabel({
         startIso: imp.impulseStartTimestampIso,

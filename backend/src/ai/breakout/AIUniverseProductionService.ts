@@ -312,6 +312,74 @@ async function fetchYahooChartWithExchangeFallback(params: {
   );
 }
 
+export async function fetchYahooLiveQuoteWithFallback(
+  symbol: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 5_000,
+  nowMs = Date.now()
+): Promise<{
+  symbol: string;
+  ltp: number | null;
+  previousClose: number | null;
+  dailyChangePct: number | null;
+  canonicalQuote: CanonicalNsePriceQuote;
+  provider: "YAHOO_FINANCE_NSE" | "YAHOO_FINANCE_BSE";
+}> {
+  const clean = normalizeNseSymbol(symbol);
+  const { result, timestamps, quote, provider } =
+    await fetchYahooChartWithExchangeFallback({
+      symbol: clean,
+      range: "1d",
+      interval: "5m",
+      fetchImpl,
+      timeoutMs,
+    });
+
+  let lastClose: number | null = null;
+  let lastTsIso: string | null = null;
+  for (let i = timestamps.length - 1; i >= 0; i--) {
+    const c = quote.close?.[i];
+    const t = timestamps[i];
+    if (typeof c === "number" && Number.isFinite(c) && c > 0 && typeof t === "number") {
+      lastClose = Math.round(c * 100) / 100;
+      lastTsIso = new Date(t * 1000).toISOString();
+      break;
+    }
+  }
+
+  const canonicalQuote = buildCanonicalNseQuoteFromYahooMeta({
+    requestedSymbol: clean,
+    meta: result.meta,
+    candleClose: lastClose,
+    candleTimestampIso: lastTsIso,
+    nowMs,
+    provider,
+  });
+
+  const metaExtras = result.meta as
+    | { chartPreviousClose?: number | null; previousClose?: number | null }
+    | undefined;
+  const prevCloseRaw = metaExtras?.chartPreviousClose ?? metaExtras?.previousClose;
+  const previousClose =
+    typeof prevCloseRaw === "number" && Number.isFinite(prevCloseRaw) && prevCloseRaw > 0
+      ? Math.round(prevCloseRaw * 100) / 100
+      : null;
+  const ltp = canonicalQuote.ltp;
+  const dailyChangePct =
+    ltp !== null && previousClose !== null && previousClose > 0
+      ? Math.round(((ltp - previousClose) / previousClose) * 10_000) / 100
+      : null;
+
+  return {
+    symbol: clean,
+    ltp,
+    previousClose,
+    dailyChangePct,
+    canonicalQuote,
+    provider,
+  };
+}
+
 export async function fetchYahoo4hCandlesForSymbol(
   symbol: string,
   fetchImpl: typeof fetch = fetch,
