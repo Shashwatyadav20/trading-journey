@@ -79,6 +79,21 @@ function isEligiblePendingRetestRecord(
   ) {
     return false;
   }
+  if (
+    typeof r.currentLtp === "number" &&
+    Number.isFinite(r.currentLtp) &&
+    r.currentLtp > 0 &&
+    typeof r.breakoutLevel === "number" &&
+    Number.isFinite(r.breakoutLevel) &&
+    r.breakoutLevel > 0
+  ) {
+    if (r.direction === "BULLISH" && r.currentLtp <= r.breakoutLevel * 0.98) {
+      return false;
+    }
+    if (r.direction === "BEARISH" && r.currentLtp >= r.breakoutLevel * 1.02) {
+      return false;
+    }
+  }
   return true;
 }
 

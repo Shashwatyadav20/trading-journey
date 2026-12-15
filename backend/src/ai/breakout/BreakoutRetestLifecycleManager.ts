@@ -572,6 +572,39 @@ export class BreakoutRetestLifecycleManager {
           };
         }
       }
+      if (lvlConfirmed > 0) {
+        const failedPostConfirmed = input.candles.find(
+          (c) =>
+            c.isComplete !== false &&
+            Number.isFinite(Date.parse(c.timestampIso)) &&
+            Date.parse(c.timestampIso) > confMsForConfirmed &&
+            (record.direction === "BULLISH"
+              ? c.close <= lvlConfirmed * 0.98 || c.low <= lvlConfirmed * 0.98
+              : c.close >= lvlConfirmed * 1.02 || c.high >= lvlConfirmed * 1.02)
+        );
+        const liveFailedConfirmed =
+          typeof input.currentLtp === "number" &&
+          Number.isFinite(input.currentLtp) &&
+          input.currentLtp > 0 &&
+          (record.direction === "BULLISH"
+            ? input.currentLtp <= lvlConfirmed * 0.98
+            : input.currentLtp >= lvlConfirmed * 1.02);
+        if (failedPostConfirmed || liveFailedConfirmed) {
+          const triggerPrice = failedPostConfirmed
+            ? round2(
+                record.direction === "BULLISH"
+                  ? Math.min(failedPostConfirmed.close, failedPostConfirmed.low)
+                  : Math.max(failedPostConfirmed.close, failedPostConfirmed.high)
+              )
+            : round2(input.currentLtp!);
+          return {
+            ...next,
+            state: "RETEST_FAILED",
+            failedAtIso: failedPostConfirmed?.timestampIso ?? nowIso,
+            failureReason: `FAILED_BREAKOUT_BELOW_ZONE: Price ₹${triggerPrice} broke >= 2.0% past breakout level ₹${round2(lvlConfirmed)} without open trade.`,
+          };
+        }
+      }
       return next;
     }
 
@@ -642,6 +675,16 @@ export class BreakoutRetestLifecycleManager {
             };
           }
         }
+        // Deep drop >= 2.0% below breakout level -> FAILED_BREAKOUT_BELOW_ZONE
+        if (lvl > 0 && (c.close <= lvl * 0.98 || c.low <= lvl * 0.98)) {
+          const breachPrice = round2(Math.min(c.close, c.low));
+          return {
+            ...next,
+            state: "RETEST_FAILED",
+            failedAtIso: c.timestampIso,
+            failureReason: `FAILED_BREAKOUT_BELOW_ZONE: Bullish breakout failed at ₹${breachPrice} (>= 2.0% below breakout level ₹${round2(lvl)}).`,
+          };
+        }
         // Decisive close below support/breakout zone -> RETEST_FAILED
         if (c.close < lvl - tol) {
           return {
@@ -684,6 +727,16 @@ export class BreakoutRetestLifecycleManager {
             };
           }
         }
+        // Deep move >= 2.0% above bearish breakdown level -> FAILED_BREAKOUT_BELOW_ZONE
+        if (lvl > 0 && (c.close >= lvl * 1.02 || c.high >= lvl * 1.02)) {
+          const breachPrice = round2(Math.max(c.close, c.high));
+          return {
+            ...next,
+            state: "RETEST_FAILED",
+            failedAtIso: c.timestampIso,
+            failureReason: `FAILED_BREAKOUT_BELOW_ZONE: Bearish breakdown failed at ₹${breachPrice} (>= 2.0% above breakdown level ₹${round2(lvl)}).`,
+          };
+        }
         // BEARISH: decisive close back above resistance/breakout zone -> RETEST_FAILED
         if (c.close > lvl + tol) {
           return {
@@ -712,9 +765,9 @@ export class BreakoutRetestLifecycleManager {
       }
     }
 
-    // Also check live currentLtp against maxPostBreakoutMovePct once at least one
-    // completed post-breakout candle exists (never expire on the breakout bar itself).
-    if (postBreakoutCompleted.length > 0) {
+    // Also check live currentLtp against maxPostBreakoutMovePct and deep failed-breakout
+    // once at least one completed post-breakout candle exists (or lifecycle has aged past confirmation).
+    if (postBreakoutCompleted.length > 0 || (confMs > 0 && Date.parse(nowIso) > confMs)) {
       const liveExt = updateExtreme(input.currentLtp);
       const liveMovePct = computeMovePct(liveExt);
       if (liveMovePct !== null) {
@@ -728,6 +781,22 @@ export class BreakoutRetestLifecycleManager {
             expiryReason: `POST_BREAKOUT_RUNAWAY_3PCT: Moved ${round2(liveMovePct)}% (>= ${maxMovePct}%) past breakout level ₹${lvl} before retest confirmation.`,
           };
         }
+      }
+      if (
+        lvl > 0 &&
+        typeof input.currentLtp === "number" &&
+        Number.isFinite(input.currentLtp) &&
+        input.currentLtp > 0 &&
+        (record.direction === "BULLISH"
+          ? input.currentLtp <= lvl * 0.98
+          : input.currentLtp >= lvl * 1.02)
+      ) {
+        return {
+          ...next,
+          state: "RETEST_FAILED",
+          failedAtIso: nowIso,
+          failureReason: `FAILED_BREAKOUT_BELOW_ZONE: Live price ₹${round2(input.currentLtp)} moved >= 2.0% past breakout level ₹${round2(lvl)}.`,
+        };
       }
     }
 

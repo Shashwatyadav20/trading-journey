@@ -148,5 +148,178 @@ describe("Phase 26.2.142 — Mutually Exclusive Stage State Machine & Missed Bre
       })
     ).toHaveLength(0);
   });
+
+  it("expires retest lifecycle on historical post-breakout spike >= 3.0% even after pulling back", async () => {
+    const mgr = new BreakoutRetestLifecycleManager();
+    const record = mgr.evaluate({
+      symbol: "OPTIEMUS",
+      userId: "user-1",
+      direction: "BULLISH",
+      breakoutLevel: 787.5,
+      stopLossPrice: 740,
+      targetPrice: 882.5,
+      isBreakoutConfirmed: true,
+      breakoutConfirmedAtIso: "2026-12-09T04:00:00.000Z",
+      currentLtp: 792.0,
+      priceStatus: "LIVE",
+      quoteTimestampIso: "2026-12-09T04:15:00.000Z",
+      breakoutVolumeRatio: 2.1,
+      breakoutVolumeConfirmed: true,
+      candles: [],
+      nowIso: "2026-12-09T04:15:00.000Z",
+    });
+    expect(record.state).toBe("RETEST_PENDING");
+
+    // Subsequent historical candle spiked to ₹908.95 (+15.42%), then pulled back to ₹738.85
+    const updated = mgr.evaluate({
+      symbol: "OPTIEMUS",
+      userId: "user-1",
+      direction: "BULLISH",
+      breakoutLevel: 787.5,
+      stopLossPrice: 740,
+      targetPrice: 882.5,
+      isBreakoutConfirmed: false,
+      currentLtp: 738.85,
+      priceStatus: "LIVE",
+      quoteTimestampIso: "2026-12-15T06:00:00.000Z",
+      candles: [
+        {
+          timestampIso: "2026-12-10T05:00:00.000Z",
+          timestampIst: "2026-12-10T10:30:00+05:30",
+          open: 795,
+          high: 908.95,
+          low: 790,
+          close: 885,
+          volume: 100000,
+          isComplete: true,
+        },
+        {
+          timestampIso: "2026-12-15T05:45:00.000Z",
+          timestampIst: "2026-12-15T11:15:00+05:30",
+          open: 750,
+          high: 752,
+          low: 736,
+          close: 738.85,
+          volume: 40000,
+          isComplete: true,
+        },
+      ],
+      nowIso: "2026-12-15T06:00:00.000Z",
+    });
+
+    expect(updated.state).toBe("RETEST_EXPIRED");
+    expect(updated.expiryReason).toContain("POST_BREAKOUT_RUNAWAY_3PCT");
+    expect(mgr.hasActivePendingSymbol("OPTIEMUS")).toBe(false);
+    expect(
+      selectPendingRetestRecords({ retestCategoryRecords: [updated] })
+    ).toHaveLength(0);
+  });
+
+  it("invalidates Waiting for Retest on >= 2.0% drop below breakoutLevel and allows Consolidation re-evaluation", async () => {
+    const mgr = new BreakoutRetestLifecycleManager();
+    const initial = mgr.evaluate({
+      symbol: "RAINBOW",
+      userId: "user-1",
+      direction: "BULLISH",
+      breakoutLevel: 1366.9,
+      stopLossPrice: 1310,
+      targetPrice: 1480.7,
+      isBreakoutConfirmed: true,
+      breakoutConfirmedAtIso: "2026-12-10T05:00:00.000Z",
+      currentLtp: 1370.0,
+      priceStatus: "LIVE",
+      quoteTimestampIso: "2026-12-10T05:15:00.000Z",
+      breakoutVolumeRatio: 1.8,
+      breakoutVolumeConfirmed: true,
+      candles: [],
+      nowIso: "2026-12-10T05:15:00.000Z",
+    });
+    expect(initial.state).toBe("RETEST_PENDING");
+
+    // Price drops -2.80% below breakout level (₹1,328.70 <= ₹1,366.90 * 0.98)
+    const failed = mgr.evaluate({
+      symbol: "RAINBOW",
+      userId: "user-1",
+      direction: "BULLISH",
+      breakoutLevel: 1366.9,
+      stopLossPrice: 1310,
+      targetPrice: 1480.7,
+      isBreakoutConfirmed: false,
+      currentLtp: 1328.7,
+      priceStatus: "LIVE",
+      quoteTimestampIso: "2026-12-15T06:00:00.000Z",
+      candles: [
+        {
+          timestampIso: "2026-12-15T05:45:00.000Z",
+          timestampIst: "2026-12-15T11:15:00+05:30",
+          open: 1345,
+          high: 1348,
+          low: 1326,
+          close: 1328.7,
+          volume: 55000,
+          isComplete: true,
+        },
+      ],
+      nowIso: "2026-12-15T06:00:00.000Z",
+    });
+
+    expect(failed.state).toBe("RETEST_FAILED");
+    expect(failed.failureReason).toContain("FAILED_BREAKOUT_BELOW_ZONE");
+    expect(mgr.hasActivePendingSymbol("RAINBOW")).toBe(false);
+
+    // Also verify UI helper immediately filters out any stale RETEST_PENDING record if LTP <= breakoutLevel * 0.98
+    expect(
+      selectPendingRetestRecords({
+        retestCategoryRecords: [
+          {
+            ...failed,
+            state: "RETEST_PENDING",
+            failedAtIso: null,
+            currentLtp: 1328.7,
+          },
+        ],
+      })
+    ).toHaveLength(0);
+
+    // Once invalidated from Waiting for Retest, a valid sideways base below ₹1,366.90 qualifies for Consolidation
+    const snap = {
+      evaluatedStocks: [
+        {
+          symbol: "RAINBOW",
+          companyName: "Rainbow Childrens",
+          exchange: "NSE",
+          currentPrice: 1328.7,
+          ltp: 1328.7,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "CONSOLIDATION_VALID",
+          consolidation: {
+            detected: true,
+            state: "VALID",
+            consolidationHigh: 1345,
+            consolidationLow: 1312,
+            consolidationStartTimestampIso: "2026-12-11T04:00:00.000Z",
+            consolidationEndTimestampIso: "2026-12-15T06:00:00.000Z",
+            candleCount: 5,
+            rangePct: 2.5,
+          },
+          bullishImpulse: {
+            detected: false,
+            consecutiveBullishCandles: 0,
+            impulseMovePct: 0,
+            avgBodyToRangeRatio: 0,
+            volumeExpansionRatio: 0,
+          },
+          retestLifecycle: null,
+        },
+      ],
+      retestCategoryRecords: [failed],
+      automatedPaperPositions: { openPositions: [], closedPositions: [] },
+    } as never;
+
+    const consolidations = selectQualifiedConsolidations({ scannerSnapshot: snap });
+    expect(consolidations).toHaveLength(1);
+    expect(consolidations[0].symbol).toBe("RAINBOW");
+  });
 });
 
