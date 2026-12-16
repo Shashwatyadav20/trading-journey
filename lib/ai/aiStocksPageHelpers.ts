@@ -626,7 +626,7 @@ export function selectQualifiedConsolidations(params: {
     ) {
       continue;
     }
-    if (s.dataFreshness !== "FRESH" || s.priceStatus === "UNAVAILABLE") {
+    if (s.dataFreshness === "DATA_INVALID" || s.priceStatus === "UNAVAILABLE") {
       continue;
     }
     if (
@@ -1005,6 +1005,23 @@ export function selectLongTrendlineBreakouts(params: {
       (lvl !== null && lvl > 0 && price > lvl);
 
     const tlFund = tl.fundamentals ?? s.fundamentals ?? null;
+    const tlMcapCr = tlFund?.marketCapCr ?? null;
+    const tlPe = tlFund?.peRatio ?? tlFund?.trailingPE ?? tlFund?.forwardPE ?? null;
+    const tlGrowth = tlFund?.earningsGrowthPct ?? null;
+    if (
+      tlMcapCr === null ||
+      !Number.isFinite(tlMcapCr) ||
+      tlMcapCr < 10000 ||
+      tlPe === null ||
+      !Number.isFinite(tlPe) ||
+      tlPe <= 0 ||
+      tlPe >= 30 ||
+      tlGrowth === null ||
+      !Number.isFinite(tlGrowth) ||
+      tlGrowth < 8
+    ) {
+      continue;
+    }
     seen.add(sym);
     results.push({
       symbol: sym,
@@ -1022,9 +1039,9 @@ export function selectLongTrendlineBreakouts(params: {
       baseLowPrice: tl.baseLowPrice,
       stopLossPrice: tl.stopLossPrice,
       targetPrice: tl.targetPrice,
-      marketCapCr: tlFund?.marketCapCr ?? null,
-      peRatio: tlFund?.peRatio ?? tlFund?.trailingPE ?? tlFund?.forwardPE ?? null,
-      earningsGrowthPct: tlFund?.earningsGrowthPct ?? null,
+      marketCapCr: tlMcapCr,
+      peRatio: tlPe,
+      earningsGrowthPct: tlGrowth,
       priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
     });
   }

@@ -3439,12 +3439,23 @@ export class AIStockPatternAndPaperTradeEngine {
     const candidates = Array.from(this.evaluatedBySymbol.values())
       .filter(
         (rec) =>
-          (rec.fundamentalRangeBox?.detected ||
-            rec.longTrendlineBreakout?.detected ||
-            rec.impulse4hTrendline15m?.detected) &&
+          (rec.longTrendlineBreakout?.detected ||
+            rec.impulse4hTrendline15m?.detected ||
+            rec.fundamentalRangeBox?.detected) &&
           !this.fundamentalsBySymbol.has(rec.symbol)
       )
-      .sort((a, b) => (b.aiStockScore ?? 0) - (a.aiStockScore ?? 0))
+      .sort((a, b) => {
+        const aTrend =
+          a.longTrendlineBreakout?.detected || a.impulse4hTrendline15m?.detected
+            ? 1
+            : 0;
+        const bTrend =
+          b.longTrendlineBreakout?.detected || b.impulse4hTrendline15m?.detected
+            ? 1
+            : 0;
+        if (aTrend !== bTrend) return bTrend - aTrend;
+        return (b.aiStockScore ?? 0) - (a.aiStockScore ?? 0);
+      })
       .slice(0, options?.maxSymbols ?? 120);
     if (candidates.length === 0) return 0;
 
@@ -3538,16 +3549,23 @@ export class AIStockPatternAndPaperTradeEngine {
     for (const r of lifecycleViews.retestCategory) {
       if (r.symbol) setupSymbols.add(r.symbol.trim().toUpperCase());
     }
+    // Prioritize Consolidation, Impulse, and Trendline setups first for live quote sync
     for (const [sym, rec] of this.evaluatedBySymbol.entries()) {
       if (
-        rec.consolidationLifecycleState !== "NO_PATTERN" ||
         rec.consolidation?.detected ||
         rec.bullishImpulse?.detected ||
         rec.breakoutConfirmation?.qualified ||
-        rec.previousDayBreakout?.detected ||
-        rec.fundamentalRangeBox?.qualified ||
         rec.longTrendlineBreakout?.qualified ||
         rec.impulse4hTrendline15m?.qualified
+      ) {
+        setupSymbols.add(sym);
+      }
+    }
+    for (const [sym, rec] of this.evaluatedBySymbol.entries()) {
+      if (
+        rec.consolidationLifecycleState !== "NO_PATTERN" ||
+        rec.previousDayBreakout?.detected ||
+        rec.fundamentalRangeBox?.qualified
       ) {
         setupSymbols.add(sym);
       }

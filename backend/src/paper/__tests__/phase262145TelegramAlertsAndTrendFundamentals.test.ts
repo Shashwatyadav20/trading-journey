@@ -1,3 +1,7 @@
+import {
+  selectLongTrendlineBreakouts,
+  selectQualifiedConsolidations,
+} from "../../../../lib/ai/aiStocksPageHelpers";
 import { describe, expect, it } from "vitest";
 import { AIStockPatternAndPaperTradeEngine } from "../../ai/breakout/AIStockPatternAndPaperTradeEngine";
 import { BreakoutRetestLifecycleManager } from "../../ai/breakout/BreakoutRetestLifecycleManager";
@@ -345,5 +349,102 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     await new Promise((r) => setTimeout(r, 10));
     expect(alerts).toContain("CONSOLIDATION_OR_TRENDLINE_BREAKOUT");
     expect(alerts).toContain("PAPER_TRADE_ENTERED");
+  });
+
+  it("4. selectLongTrendlineBreakouts excludes < ₹10,000 Cr and selectQualifiedConsolidations retains persisted below-breakout setups during STALE/DELAYED market ticks", () => {
+    const snap = {
+      evaluatedStocks: [
+        {
+          symbol: "BIGTL",
+          companyName: "Big Cap Trendline",
+          exchange: "NSE",
+          currentPrice: 500,
+          ltp: 500,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "NO_PATTERN",
+          longTrendlineBreakout: {
+            detected: true,
+            qualified: true,
+            status: "Watching Trendline Breakout",
+            trendlineSpanDays: 28,
+            touchpoints: 4,
+            trendlineBreakoutLevel: 510,
+            distanceToTrendlineInr: 10,
+            distanceToTrendlinePct: 1.96,
+            volumeRatio: 1.4,
+            baseLowPrice: 480,
+            stopLossPrice: 480,
+            targetPrice: 540,
+            fundamentals: STRONG_TREND_FUND,
+            rejectionReason: null,
+          },
+        },
+        {
+          symbol: "SMALLTL",
+          companyName: "Small Cap Trendline",
+          exchange: "NSE",
+          currentPrice: 200,
+          ltp: 200,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "NO_PATTERN",
+          longTrendlineBreakout: {
+            detected: true,
+            qualified: true,
+            status: "Watching Trendline Breakout",
+            trendlineSpanDays: 28,
+            touchpoints: 4,
+            trendlineBreakoutLevel: 205,
+            distanceToTrendlineInr: 5,
+            distanceToTrendlinePct: 2.4,
+            volumeRatio: 1.4,
+            baseLowPrice: 190,
+            stopLossPrice: 190,
+            targetPrice: 220,
+            fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 4500 },
+            rejectionReason: null,
+          },
+        },
+        {
+          symbol: "CONS_STALE",
+          companyName: "Persisted Consolidation",
+          exchange: "NSE",
+          currentPrice: 362.5,
+          ltp: 362.5,
+          priceStatus: "DELAYED",
+          dataFreshness: "STALE",
+          consolidationLifecycleState: "CONSOLIDATION_VALID",
+          consolidation: {
+            detected: true,
+            state: "VALID",
+            consolidationHigh: 365,
+            consolidationLow: 350,
+            consolidationStartTimestampIso: "2026-12-12T04:00:00.000Z",
+            consolidationEndTimestampIso: "2026-12-15T08:00:00.000Z",
+            candleCount: 5,
+            rangePct: 4.29,
+          },
+          bullishImpulse: {
+            detected: false,
+            consecutiveBullishCandles: 0,
+            impulseMovePct: 3.5,
+            avgBodyToRangeRatio: 0,
+            volumeExpansionRatio: 0,
+          },
+          retestLifecycle: null,
+        },
+      ],
+      retestCategoryRecords: [],
+      automatedPaperPositions: { openPositions: [], closedPositions: [] },
+    } as never;
+
+    const tlCards = selectLongTrendlineBreakouts({ scannerSnapshot: snap });
+    expect(tlCards.map((c) => c.symbol)).toEqual(["BIGTL"]);
+    expect(tlCards[0].marketCapCr).toBe(18_000);
+
+    const consCards = selectQualifiedConsolidations({ scannerSnapshot: snap });
+    expect(consCards.map((c) => c.symbol)).toEqual(["CONS_STALE"]);
+    expect(consCards[0].currentPrice).toBe(362.5);
   });
 });
