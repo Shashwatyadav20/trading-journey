@@ -81,6 +81,10 @@ import {
   detectLongTrendlineBreakout,
 } from "./AdvancedScannerSetupsDetector";
 import {
+  TelegramScannerAlertService,
+  telegramScannerAlertService,
+} from "../../notifications/TelegramScannerAlertService";
+import {
   getAdminSupabaseClient,
   isSupabaseConfigured,
 } from "../../db/supabaseClient";
@@ -2629,6 +2633,7 @@ export class AIStockPatternAndPaperTradeEngine {
   private last15mRequestAtMs = 0;
   private readyPriorityCursor = 0;
   private readonly resolveApprovedUserIdsFn: () => Promise<string[]>;
+  private readonly telegramAlerts: TelegramScannerAlertService;
 
   constructor(options?: {
     autoPaperEngine?: AutomatedBreakoutPaperTradingEngine;
@@ -2645,12 +2650,15 @@ export class AIStockPatternAndPaperTradeEngine {
     candles15mCacheTtlMs?: number;
     candles15mSpacingMs?: number;
     resolveApprovedUserIds?: () => Promise<string[]>;
+    telegramAlertService?: TelegramScannerAlertService;
   }) {
     this.autoPaperEngine = options?.autoPaperEngine ?? defaultAutoPaperEngine;
     this.paperOpsEngine = options?.paperOpsEngine ?? defaultPaperOpsEngine;
     this.riskEngine = options?.riskEngine ?? defaultRiskEngine;
     this.lifecycleManager =
       options?.lifecycleManager ?? breakoutRetestLifecycleManager;
+    this.telegramAlerts =
+      options?.telegramAlertService ?? telegramScannerAlertService;
     this.fetch15mCandlesFn =
       options?.fetch15mCandles ??
       ((symbol: string, nowMs: number) =>
@@ -3419,7 +3427,9 @@ export class AIStockPatternAndPaperTradeEngine {
     const candidates = Array.from(this.evaluatedBySymbol.values())
       .filter(
         (rec) =>
-          rec.fundamentalRangeBox?.detected &&
+          (rec.fundamentalRangeBox?.detected ||
+            rec.longTrendlineBreakout?.detected ||
+            rec.impulse4hTrendline15m?.detected) &&
           !this.fundamentalsBySymbol.has(rec.symbol)
       )
       .sort((a, b) => (b.aiStockScore ?? 0) - (a.aiStockScore ?? 0))
@@ -3441,16 +3451,37 @@ export class AIStockPatternAndPaperTradeEngine {
           );
           this.fundamentalsBySymbol.set(rec.symbol, metrics);
           const row = this.persistedRowsBySymbol.get(rec.symbol);
-          if (row && rec.fundamentalRangeBox) {
-            const updatedBox = detectFundamentalRangeBox({
-              candles: row.candles,
-              currentPrice: rec.currentPrice,
-              fundamentals: metrics,
-            });
+          if (row) {
+            const updatedBox = rec.fundamentalRangeBox?.detected
+              ? detectFundamentalRangeBox({
+                  candles: row.candles,
+                  currentPrice: rec.currentPrice,
+                  fundamentals: metrics,
+                })
+              : rec.fundamentalRangeBox;
+            const updatedLongTl = rec.longTrendlineBreakout?.detected
+              ? detectLongTrendlineBreakout({
+                  candles: row.candles,
+                  currentPrice: rec.currentPrice,
+                  fundamentals: metrics,
+                })
+              : rec.longTrendlineBreakout;
+            const updatedImpTl = rec.impulse4hTrendline15m?.detected
+              ? detectImpulse4hTrendline15m({
+                  candles4h: row.candles,
+                  candles15m:
+                    this.candles15mCacheBySymbol.get(rec.symbol)?.output
+                      .candles15m ?? null,
+                  currentPrice: rec.currentPrice,
+                  fundamentals: metrics,
+                })
+              : rec.impulse4hTrendline15m;
             this.evaluatedBySymbol.set(rec.symbol, {
               ...rec,
               fundamentals: metrics,
               fundamentalRangeBox: updatedBox,
+              longTrendlineBreakout: updatedLongTl,
+              impulse4hTrendline15m: updatedImpTl,
             });
             hydrated++;
           }
@@ -3583,6 +3614,7 @@ export class AIStockPatternAndPaperTradeEngine {
                   candles4h: existingRow.candles,
                   candles15m,
                   currentPrice: livePrice,
+                  fundamentals: existingEval.fundamentals ?? null,
                 });
               }
 
@@ -3600,6 +3632,7 @@ export class AIStockPatternAndPaperTradeEngine {
                   ? detectLongTrendlineBreakout({
                       candles: existingRow.candles,
                       currentPrice: livePrice,
+                      fundamentals: existingEval.fundamentals ?? null,
                     })
                   : existingEval.longTrendlineBreakout;
 
@@ -5001,11 +5034,13 @@ export class AIStockPatternAndPaperTradeEngine {
     const longTrendlineBreakout = detectLongTrendlineBreakout({
       candles,
       currentPrice,
+      fundamentals: resolvedFundamentals,
     });
     const impulse4hTrendline15m = detectImpulse4hTrendline15m({
       candles4h: candles,
       candles15m: input.candles15m ?? null,
       currentPrice,
+      fundamentals: resolvedFundamentals,
     });
 
     const tab2BreakoutConfirmed =
@@ -5208,6 +5243,7 @@ export class AIStockPatternAndPaperTradeEngine {
     const retestLifecycle = base.lifecycleEvalInput
       ? this.lifecycleManager.evaluate(base.lifecycleEvalInput)
       : null;
+
     const entryRejectionDiagnostic = buildEntryRejectionDiagnostic({
       paperTradeTriggered: base.paperTradeTriggered,
       paperRejectionReason: base.paperRejectionReason,
@@ -5565,6 +5601,246 @@ export class AIStockPatternAndPaperTradeEngine {
           }
         }
       }
+    }
+
+    // Direct automatic paper trade execution for confirmed Range Box, 1–2M Trendline,
+    // and 4H Impulse Trendline (15m Breakout) triggers when not already entered via retest.
+    const rangeBoxBreakoutOk = Boolean(
+      recordWithoutLifecycle.fundamentalRangeBox?.qualified &&
+        recordWithoutLifecycle.fundamentalRangeBox.isBreakingOutWithVolume &&
+        recordWithoutLifecycle.fundamentalRangeBox.resistancePrice
+    );
+    const longTlBreakoutOk = Boolean(
+      recordWithoutLifecycle.longTrendlineBreakout?.qualified &&
+        recordWithoutLifecycle.longTrendlineBreakout.status ===
+          "Trendline Breakout Triggered" &&
+        recordWithoutLifecycle.longTrendlineBreakout.trendlineBreakoutLevel
+    );
+    const imp4hBreakoutOk = Boolean(
+      recordWithoutLifecycle.impulse4hTrendline15m?.qualified &&
+        recordWithoutLifecycle.impulse4hTrendline15m.status ===
+          "15m Breakout Triggered" &&
+        recordWithoutLifecycle.impulse4hTrendline15m.trendlineTriggerPrice
+    );
+
+    if (
+      !paperTradeTriggered &&
+      !activePaperTradeId &&
+      this.breakoutMonitoringEnabled &&
+      this.autoPaperTradeEnabled &&
+      !this.entriesPaused &&
+      prep.input.userId &&
+      (imp4hBreakoutOk || longTlBreakoutOk || rangeBoxBreakoutOk)
+    ) {
+      const setupTag = imp4hBreakoutOk
+        ? "4H_IMPULSE_15M_TRENDLINE"
+        : longTlBreakoutOk
+        ? "1_2M_TRENDLINE_BREAKOUT"
+        : "FUNDAMENTAL_RANGE_BOX_BREAKOUT";
+      const entryPrice =
+        recordWithoutLifecycle.ltp ??
+        recordWithoutLifecycle.currentPrice ??
+        (imp4hBreakoutOk
+          ? recordWithoutLifecycle.impulse4hTrendline15m!.trendlineTriggerPrice!
+          : longTlBreakoutOk
+          ? recordWithoutLifecycle.longTrendlineBreakout!.trendlineBreakoutLevel!
+          : recordWithoutLifecycle.fundamentalRangeBox!.resistancePrice!);
+      const triggerLevel = imp4hBreakoutOk
+        ? recordWithoutLifecycle.impulse4hTrendline15m!.trendlineTriggerPrice!
+        : longTlBreakoutOk
+        ? recordWithoutLifecycle.longTrendlineBreakout!.trendlineBreakoutLevel!
+        : recordWithoutLifecycle.fundamentalRangeBox!.resistancePrice!;
+      const sl = imp4hBreakoutOk
+        ? recordWithoutLifecycle.impulse4hTrendline15m!.stopLossPrice ??
+          round2(entryPrice * 0.98)
+        : longTlBreakoutOk
+        ? recordWithoutLifecycle.longTrendlineBreakout!.stopLossPrice ??
+          round2(entryPrice * 0.97)
+        : recordWithoutLifecycle.fundamentalRangeBox!.supportPrice ??
+          round2(entryPrice * 0.97);
+      const quickTp = round2(entryPrice * 1.035);
+      const minRrTp = round2(entryPrice + Math.max(0.01, entryPrice - sl) * 1.6);
+      const tp =
+        imp4hBreakoutOk || longTlBreakoutOk
+          ? Math.max(quickTp, minRrTp)
+          : round2(entryPrice + Math.max(0.01, entryPrice - sl) * 2);
+      const directSignalId = `P20-ADV-${prep.input.userId}-${prep.symbol}-${setupTag}-${
+        prep.input.candles[prep.input.candles.length - 1]?.timestampIso ??
+        prep.referenceNowIso
+      }`;
+      const volRatio = imp4hBreakoutOk
+        ? recordWithoutLifecycle.impulse4hTrendline15m!.trigger15mVolumeRatio ??
+          recordWithoutLifecycle.impulse4hTrendline15m!.impulseVolumeRatio ??
+          1.2
+        : longTlBreakoutOk
+        ? recordWithoutLifecycle.longTrendlineBreakout!.volumeRatio ?? 1.2
+        : recordWithoutLifecycle.fundamentalRangeBox!.volumeRatio ?? 1.2;
+
+      if (
+        !this.processedBreakoutSignals.has(directSignalId) &&
+        isTrustedPriceForPaperEntry(
+          recordWithoutLifecycle.priceStatus,
+          entryPrice
+        ) &&
+        entryPrice > sl
+      ) {
+        this.processedBreakoutSignals.add(directSignalId);
+        const directCandidate: Phase15BreakoutSignalCandidate = {
+          signalId: directSignalId,
+          ownerUserId: prep.input.userId,
+          symbol: prep.symbol,
+          companyName: prep.companyName,
+          exchange: prep.exchange,
+          sector: prep.input.sector ?? "NSE_EQ",
+          strategyName: setupTag,
+          side: "LONG",
+          breakoutTriggerPrice: triggerLevel,
+          currentMarketPrice: entryPrice,
+          executionPrice: entryPrice,
+          entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
+          confirmationTimestampIso: prep.referenceNowIso,
+          candleCompleted: true,
+          volumeConfirmed: volRatio >= 1.2,
+          volumeRatio: volRatio,
+          consolidationTier: "MEDIUM_CLEAN",
+          structuralStopLoss: sl,
+          strategyTargetPrice: tp,
+          dataFreshness:
+            recordWithoutLifecycle.dataFreshness === "FRESH"
+              ? "FRESH"
+              : recordWithoutLifecycle.dataFreshness === "STALE"
+              ? "DATA_STALE"
+              : "DATA_UNAVAILABLE",
+          dataAgeSeconds: 10,
+          strategy03Priority4hScore: recordWithoutLifecycle.aiStockScore,
+          aiConvictionScore: recordWithoutLifecycle.aiConvictionScore,
+          breakoutSetupScore: recordWithoutLifecycle.breakoutSetupScore,
+          fundamentalResearchScore:
+            recordWithoutLifecycle.fundamentalResearchScore,
+        };
+        const directRes =
+          await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+            directCandidate,
+            prep.referenceNowIso
+          );
+        if (directRes.executed && directRes.openPosition) {
+          paperTradeTriggered = true;
+          activePaperTradeId = directRes.openPosition.tradeId;
+          recordWithoutLifecycle = {
+            ...recordWithoutLifecycle,
+            activePaperTradeId: directRes.openPosition.tradeId,
+            autoTradeVisibilityStatus: "POSITION OPEN",
+            paperTradeStatusLabel: "OPEN",
+            consolidationLifecycleState: "PAPER_TRADE_OPEN",
+            entryPrice: directRes.openPosition.entryPrice,
+            stopLossPrice: directRes.openPosition.stopLossPrice,
+            takeProfitPrice: directRes.openPosition.targetPrice,
+          };
+        } else if (directRes.rejectionReason) {
+          paperRejectionReason = directRes.rejectionReason;
+        }
+      }
+    }
+
+    // Dispatch real-time deduplicated Telegram scanner alerts (graceful no-op when unconfigured)
+    const liveOrEvalPrice =
+      recordWithoutLifecycle.ltp ?? recordWithoutLifecycle.currentPrice ?? 0;
+    const refNowMs = Date.parse(prep.referenceNowIso) || Date.now();
+
+    if (
+      recordWithoutLifecycle.fundamentalRangeBox?.qualified &&
+      recordWithoutLifecycle.fundamentalRangeBox.rangeZoneStatus ===
+        "At Support Zone" &&
+      recordWithoutLifecycle.fundamentalRangeBox.supportPrice &&
+      liveOrEvalPrice > 0
+    ) {
+      void this.telegramAlerts
+        .sendScannerAlertAsync({
+          eventType: "SUPPORT_TOUCH",
+          symbol: prep.symbol,
+          strategy: "Fundamental Range Box",
+          price: liveOrEvalPrice,
+          level: recordWithoutLifecycle.fundamentalRangeBox.supportPrice,
+          resistancePrice:
+            recordWithoutLifecycle.fundamentalRangeBox.resistancePrice,
+          fundamentals:
+            recordWithoutLifecycle.fundamentalRangeBox.fundamentals ??
+            recordWithoutLifecycle.fundamentals,
+          nowMs: refNowMs,
+        })
+        .catch(() => undefined);
+    }
+
+    if (
+      recordWithoutLifecycle.breakoutConfirmation.qualified ||
+      rangeBoxBreakoutOk ||
+      longTlBreakoutOk ||
+      imp4hBreakoutOk
+    ) {
+      const brkLevel = imp4hBreakoutOk
+        ? recordWithoutLifecycle.impulse4hTrendline15m!.trendlineTriggerPrice!
+        : longTlBreakoutOk
+        ? recordWithoutLifecycle.longTrendlineBreakout!.trendlineBreakoutLevel!
+        : rangeBoxBreakoutOk
+        ? recordWithoutLifecycle.fundamentalRangeBox!.resistancePrice!
+        : recordWithoutLifecycle.breakoutPrice ?? liveOrEvalPrice;
+      const brkStrategy = imp4hBreakoutOk
+        ? "4H Impulse Trendline (15m Breakout)"
+        : longTlBreakoutOk
+        ? "1–2M Trendline Breakout"
+        : rangeBoxBreakoutOk
+        ? "Fundamental Range Box"
+        : "Consolidation Breakout";
+      if (liveOrEvalPrice > 0 && brkLevel > 0) {
+        void this.telegramAlerts
+          .sendScannerAlertAsync({
+            eventType: "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+            symbol: prep.symbol,
+            strategy: brkStrategy,
+            price: liveOrEvalPrice,
+            level: brkLevel,
+            stopLossPrice: recordWithoutLifecycle.stopLossPrice,
+            targetPrice: recordWithoutLifecycle.takeProfitPrice,
+            volumeRatio: recordWithoutLifecycle.relativeVolume,
+            fundamentals: recordWithoutLifecycle.fundamentals,
+            nowMs: refNowMs,
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    if (retestLifecycle?.state === "RETEST_CONFIRMED" && liveOrEvalPrice > 0) {
+      void this.telegramAlerts
+        .sendScannerAlertAsync({
+          eventType: "RETEST_CONFIRMED",
+          symbol: prep.symbol,
+          strategy: "Waiting for Retest Hold",
+          price: liveOrEvalPrice,
+          level: retestLifecycle.breakoutLevel,
+          stopLossPrice: recordWithoutLifecycle.stopLossPrice,
+          targetPrice: recordWithoutLifecycle.takeProfitPrice,
+          volumeRatio: retestLifecycle.retestVolumeRatio,
+          fundamentals: recordWithoutLifecycle.fundamentals,
+          nowMs: refNowMs,
+        })
+        .catch(() => undefined);
+    }
+
+    if (paperTradeTriggered && activePaperTradeId && liveOrEvalPrice > 0) {
+      void this.telegramAlerts
+        .sendScannerAlertAsync({
+          eventType: "PAPER_TRADE_ENTERED",
+          symbol: prep.symbol,
+          strategy: recordWithoutLifecycle.primaryPatternDetected,
+          price: recordWithoutLifecycle.entryPrice ?? liveOrEvalPrice,
+          level: recordWithoutLifecycle.entryPrice ?? liveOrEvalPrice,
+          stopLossPrice: recordWithoutLifecycle.stopLossPrice,
+          targetPrice: recordWithoutLifecycle.takeProfitPrice,
+          fundamentals: recordWithoutLifecycle.fundamentals,
+          persistedTradeId: activePaperTradeId,
+          nowMs: refNowMs,
+        })
+        .catch(() => undefined);
     }
 
     const entryRejectionDiagnostic = buildEntryRejectionDiagnostic({

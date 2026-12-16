@@ -112,6 +112,54 @@ export function passesFundamentalQualityGate(
 }
 
 /**
+ * Trendline Fundamental Quality Gate (1–2M Trendline & 4H Impulse Trendline):
+ * Requires Market Cap >= ₹10,000 Cr, 0 < P/E < 30, and YoY Earnings Growth >= 8%.
+ */
+export function passesTrendlineFundamentalQualityGate(
+  f: FundamentalMetricsSnapshot | null | undefined
+): { passed: boolean; reason: string | null } {
+  if (!f) {
+    return { passed: false, reason: "FUNDAMENTALS_UNAVAILABLE" };
+  }
+  const pe = f.peRatio ?? f.trailingPE ?? f.forwardPE;
+  if (pe === null || !Number.isFinite(pe) || pe <= 0 || pe >= 30) {
+    return {
+      passed: false,
+      reason: `PE_OUT_OF_RANGE (${pe === null ? "null" : round2(pe)}; require 0 < P/E < 30)`,
+    };
+  }
+  const mcapCr =
+    f.marketCapCr ??
+    (f.marketCapInr !== null && Number.isFinite(f.marketCapInr)
+      ? round2(f.marketCapInr / 1e7)
+      : null);
+  if (mcapCr === null || !Number.isFinite(mcapCr) || mcapCr < 10000) {
+    return {
+      passed: false,
+      reason: `MARKET_CAP_BELOW_10000_CR (${mcapCr === null ? "null" : round2(mcapCr)} Cr)`,
+    };
+  }
+  if (
+    f.epsTrailingTwelveMonths !== null &&
+    Number.isFinite(f.epsTrailingTwelveMonths) &&
+    f.epsTrailingTwelveMonths <= 0
+  ) {
+    return { passed: false, reason: "NEGATIVE_OR_ZERO_EPS" };
+  }
+  if (
+    f.earningsGrowthPct === null ||
+    !Number.isFinite(f.earningsGrowthPct) ||
+    f.earningsGrowthPct < 8
+  ) {
+    return {
+      passed: false,
+      reason: `EARNINGS_GROWTH_BELOW_8PCT (${f.earningsGrowthPct === null ? "null" : `${round2(f.earningsGrowthPct)}%`})`,
+    };
+  }
+  return { passed: true, reason: null };
+}
+
+/**
  * Tab 1 — Fundamental Range Box:
  * Horizontal Support/Resistance box over 10–30 trading days (>= 2 support touches,
  * >= 2 resistance touches, box height <= 8%, price within 3% of resistance or
@@ -170,20 +218,25 @@ export function detectFundamentalRangeBox(params: {
     }
 
     const heightPct = ((resistance - support) / support) * 100;
-    if (heightPct > 18.0 || heightPct < 4.0) continue;
+    if (heightPct > 12.5 || heightPct < 4.0) continue;
 
-    const supTol = support * 0.015;
-    const resTol = resistance * 0.015;
+    const supTol = support * 0.01;
+    const resTol = resistance * 0.01;
 
     let supTouches = 0;
     let resTouches = 0;
     let lastSupIdx = -3;
     let lastResIdx = -3;
     let insideCount = 0;
+    let deepBreakdown = false;
 
     for (let i = 0; i < boxRefBars.length; i++) {
       const b = boxRefBars[i];
-      if (b.close >= support * 0.985 && b.close <= resistance * 1.015) {
+      if (b.close < support * 0.985) {
+        deepBreakdown = true;
+        break;
+      }
+      if (b.close >= support && b.close <= resistance) {
         insideCount++;
       }
       if (b.low <= support + supTol && i - lastSupIdx >= 2) {
@@ -196,8 +249,8 @@ export function detectFundamentalRangeBox(params: {
       }
     }
 
-    if (supTouches < 2 || resTouches < 2) continue;
-    if (insideCount / boxRefBars.length < 0.7) continue;
+    if (deepBreakdown || supTouches < 2 || resTouches < 2) continue;
+    if (insideCount / boxRefBars.length < 0.65) continue;
 
     const latestBar = windowBars[windowBars.length - 1];
     const priorVols = boxRefBars.map((b) => b.volume).filter((v) => v > 0);
@@ -241,6 +294,15 @@ export function detectFundamentalRangeBox(params: {
   const distPct = round2(
     ((bestBox.resistance - refPrice) / bestBox.resistance) * 100
   );
+  const rangeZoneStatus:
+    | "At Support Zone"
+    | "Inside Range"
+    | "Near Resistance / Breakout" =
+    refPrice <= bestBox.support * 1.012
+      ? "At Support Zone"
+      : refPrice >= bestBox.resistance * 0.985
+      ? "Near Resistance / Breakout"
+      : "Inside Range";
   const fundGate = passesFundamentalQualityGate(params.fundamentals);
 
   return {
@@ -255,6 +317,7 @@ export function detectFundamentalRangeBox(params: {
     distanceToResistancePct: distPct,
     isBreakingOutWithVolume: bestBox.breakingOutWithVol,
     volumeRatio: bestBox.volRatio,
+    rangeZoneStatus,
     fundamentals: params.fundamentals,
     rejectionReason: fundGate.reason,
   };
@@ -269,6 +332,7 @@ export function detectFundamentalRangeBox(params: {
 export function detectLongTrendlineBreakout(params: {
   candles: Phase20OhlcvCandle[];
   currentPrice: number | null;
+  fundamentals?: FundamentalMetricsSnapshot | null;
 }): LongTrendlineBreakoutResult {
   const empty = (reason: string): LongTrendlineBreakoutResult => ({
     detected: false,
@@ -451,6 +515,10 @@ export function detectLongTrendlineBreakout(params: {
 
   const isTriggered = best.status === "Trendline Breakout Triggered";
   const volOk = !isTriggered || (volumeRatio !== null && volumeRatio >= 1.2);
+  const fundGate =
+    params.fundamentals !== undefined
+      ? passesTrendlineFundamentalQualityGate(params.fundamentals)
+      : { passed: true, reason: null };
   const sl = best.baseLow;
   const entry = round2(refPrice);
   const risk = Math.max(0.01, entry - sl);
@@ -458,7 +526,7 @@ export function detectLongTrendlineBreakout(params: {
 
   return {
     detected: true,
-    qualified: volOk,
+    qualified: volOk && fundGate.passed,
     status: best.status,
     trendlineSpanDays: best.spanDays,
     touchpoints: best.touchpoints,
@@ -471,6 +539,7 @@ export function detectLongTrendlineBreakout(params: {
     volumeRatio,
     stopLossPrice: sl,
     targetPrice: tp,
+    fundamentals: params.fundamentals ?? null,
     trendlineOverlay: {
       startTimestampIso: best.startTimestampIso,
       startPrice: best.startPrice,
@@ -478,9 +547,9 @@ export function detectLongTrendlineBreakout(params: {
       endPrice: best.trendlineLevel,
       touchpoints: best.touchpointCoords,
     },
-    rejectionReason: volOk
-      ? null
-      : `VOLUME_BELOW_1_2X (${volumeRatio ?? "null"}x)`,
+    rejectionReason: !volOk
+      ? `VOLUME_BELOW_1_2X (${volumeRatio ?? "null"}x)`
+      : fundGate.reason,
   };
 }
 
@@ -522,6 +591,7 @@ export function detectImpulse4hTrendline15m(params: {
   candles15m?: Phase20OhlcvCandle[] | null;
   currentPrice: number | null;
   quickTargetPct?: number;
+  fundamentals?: FundamentalMetricsSnapshot | null;
 }): Impulse4hTrendline15mResult {
   const empty = (reason: string): Impulse4hTrendline15mResult => ({
     detected: false,
@@ -678,9 +748,14 @@ export function detectImpulse4hTrendline15m(params: {
       : projectedTrigger;
     const tp = round2(entryRef * (1 + quickTargetPct / 100));
 
+    const fundGate =
+      params.fundamentals !== undefined
+        ? passesTrendlineFundamentalQualityGate(params.fundamentals)
+        : { passed: true, reason: null };
+
     return {
       detected: true,
-      qualified: true,
+      qualified: fundGate.passed,
       status: triggered ? "15m Breakout Triggered" : "Watching 15m Breakout",
       impulseMovePct: foundImpulse.movePct,
       impulseVolumeRatio: foundImpulse.volRatio,
@@ -696,6 +771,7 @@ export function detectImpulse4hTrendline15m(params: {
       trigger15mVolumeRatio: triggerVolRatio,
       stopLossPrice: sl,
       targetPrice: tp,
+      fundamentals: params.fundamentals ?? null,
       impulseStartTimestampIso: foundImpulse.impStartIso,
       impulseEndTimestampIso: foundImpulse.impEndIso,
       trendlineOverlay: {
@@ -714,7 +790,7 @@ export function detectImpulse4hTrendline15m(params: {
           },
         ],
       },
-      rejectionReason: null,
+      rejectionReason: fundGate.reason,
     };
   }
 

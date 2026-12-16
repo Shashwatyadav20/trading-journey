@@ -1,0 +1,349 @@
+import { describe, expect, it } from "vitest";
+import { AIStockPatternAndPaperTradeEngine } from "../../ai/breakout/AIStockPatternAndPaperTradeEngine";
+import { BreakoutRetestLifecycleManager } from "../../ai/breakout/BreakoutRetestLifecycleManager";
+import {
+  AutomatedBreakoutPaperTradingEngine,
+  InMemoryPhase15StorageAdapter,
+} from "../AutomatedBreakoutPaperTradingEngine";
+import { PaperTradingOperationsEngine } from "../PaperTradingOperationsEngine";
+import { CentralizedRiskManagementEngine } from "../../risk/CentralizedRiskManagementEngine";
+import { TelegramScannerAlertService } from "../../notifications/TelegramScannerAlertService";
+import {
+  detectFundamentalRangeBox,
+  detectImpulse4hTrendline15m,
+  detectLongTrendlineBreakout,
+} from "../../ai/breakout/AdvancedScannerSetupsDetector";
+import type {
+  FundamentalMetricsSnapshot,
+  Phase20OhlcvCandle,
+} from "../../../../lib/ai/aiStockPatternPhase20Types";
+
+function dayBar(
+  dayOffset: number,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number
+): Phase20OhlcvCandle {
+  const baseMs = Date.parse("2026-10-15T09:15:00+05:30");
+  const iso = new Date(baseMs + dayOffset * 86_400_000).toISOString();
+  return {
+    timestampIso: iso,
+    timestampIst: iso,
+    open: o,
+    high: h,
+    low: l,
+    close: c,
+    volume: v,
+    isComplete: true,
+  };
+}
+
+function h4Bar(
+  idx: number,
+  o: number,
+  h: number,
+  l: number,
+  c: number,
+  v: number
+): Phase20OhlcvCandle {
+  const baseMs = Date.parse("2026-12-01T09:15:00+05:30");
+  const iso = new Date(baseMs + idx * 4 * 3600_000).toISOString();
+  return {
+    timestampIso: iso,
+    timestampIst: iso,
+    open: o,
+    high: h,
+    low: l,
+    close: c,
+    volume: v,
+    isComplete: true,
+  };
+}
+
+const STRONG_TREND_FUND: FundamentalMetricsSnapshot = {
+  trailingPE: 22.4,
+  forwardPE: 20.1,
+  peRatio: 22.4,
+  marketCapInr: 180_000_000_000,
+  marketCapCr: 18_000,
+  epsTrailingTwelveMonths: 34.5,
+  earningsGrowthPct: 16.8,
+  revenueGrowthPct: 14.0,
+  returnOnEquityPct: 18.2,
+  debtToEquity: 15.0,
+  retrievedAtIso: "2026-12-16T04:00:00.000Z",
+};
+
+describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Paper Entry", () => {
+  it("1. Trendline setups enforce Market Cap >= ₹10,000 Cr, 0 < P/E < 30, and YoY Growth >= 8%", () => {
+    const tlCandles: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d <= 25; d++) {
+      const line = 140 - d;
+      if (d === 0) tlCandles.push(dayBar(d, 136, 140, 134, 138, 100_000));
+      else if (d === 10) tlCandles.push(dayBar(d, 126, 130, 124, 127, 95_000));
+      else if (d === 20) tlCandles.push(dayBar(d, 116, 120, 114, 117, 90_000));
+      else if (d >= 21 && d <= 24)
+        tlCandles.push(dayBar(d, 114.2, 115.0, 114.1, 114.5, 70_000));
+      else if (d === 25)
+        tlCandles.push(dayBar(d, 114.5, 117.0, 114.2, 116.5, 210_000));
+      else {
+        const mid = Math.max(113, line - 6);
+        tlCandles.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+      }
+    }
+
+    // Pass: >= 10,000 Cr, P/E < 30, Growth >= 8%
+    expect(
+      detectLongTrendlineBreakout({
+        candles: tlCandles,
+        currentPrice: 116.5,
+        fundamentals: STRONG_TREND_FUND,
+      }).qualified
+    ).toBe(true);
+
+    // Reject: Market Cap < 10,000 Cr
+    expect(
+      detectLongTrendlineBreakout({
+        candles: tlCandles,
+        currentPrice: 116.5,
+        fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 8_500 },
+      }).qualified
+    ).toBe(false);
+
+    // Reject: P/E >= 30
+    expect(
+      detectLongTrendlineBreakout({
+        candles: tlCandles,
+        currentPrice: 116.5,
+        fundamentals: { ...STRONG_TREND_FUND, peRatio: 31.2, trailingPE: 31.2 },
+      }).qualified
+    ).toBe(false);
+
+    // Reject: YoY Growth < 8%
+    expect(
+      detectLongTrendlineBreakout({
+        candles: tlCandles,
+        currentPrice: 116.5,
+        fundamentals: { ...STRONG_TREND_FUND, earningsGrowthPct: 5.5 },
+      }).qualified
+    ).toBe(false);
+
+    // Also verify 4H Impulse Trendline rejects weak growth (< 8%) and accepts strong fundamentals
+    const imp4hCandles: Phase20OhlcvCandle[] = [
+      h4Bar(0, 100, 101, 99, 100.2, 40_000),
+      h4Bar(1, 100.2, 101.2, 99.5, 100.5, 38_000),
+      h4Bar(2, 100.5, 101.3, 99.8, 100.6, 36_000),
+      h4Bar(3, 100.6, 101.5, 100, 100.8, 35_000),
+      h4Bar(4, 101.0, 106.5, 100.8, 106.0, 160_000),
+      h4Bar(5, 106.0, 112.5, 105.8, 112.0, 180_000),
+      h4Bar(6, 112.0, 112.2, 109.5, 110.5, 45_000),
+      h4Bar(7, 110.5, 111.4, 108.8, 109.8, 40_000),
+      h4Bar(8, 109.8, 110.6, 108.2, 109.2, 35_000),
+      h4Bar(9, 109.2, 110.0, 108.0, 109.0, 32_000),
+    ];
+    expect(
+      detectImpulse4hTrendline15m({
+        candles4h: imp4hCandles,
+        currentPrice: 111.5,
+        fundamentals: STRONG_TREND_FUND,
+      }).qualified
+    ).toBe(true);
+    expect(
+      detectImpulse4hTrendline15m({
+        candles4h: imp4hCandles,
+        currentPrice: 111.5,
+        fundamentals: { ...STRONG_TREND_FUND, earningsGrowthPct: 4.0 },
+      }).qualified
+    ).toBe(false);
+  });
+
+  it("2. TelegramScannerAlertService sends SUPPORT_TOUCH, BREAKOUT & RETEST_CONFIRMED once per cooldown without spam", async () => {
+    const sentMessages: Array<{ text: string; eventType?: string }> = [];
+    const tg = new TelegramScannerAlertService({
+      cooldownMs: 60 * 60 * 1000,
+      isConfiguredFn: () => true,
+      sendFn: async (text, ctx) => {
+        sentMessages.push({ text, eventType: ctx.eventType });
+        return { sent: true };
+      },
+    });
+
+    const nowMs = Date.parse("2026-12-16T05:00:00.000Z");
+    const r1 = await tg.sendScannerAlertAsync({
+      eventType: "SUPPORT_TOUCH",
+      symbol: "ICICIBANK",
+      strategy: "Fundamental Range Box",
+      price: 1612,
+      level: 1605,
+      resistancePrice: 1681,
+      fundamentals: STRONG_TREND_FUND,
+      nowMs,
+    });
+    expect(r1.sent).toBe(true);
+
+    // Duplicate SUPPORT_TOUCH within cooldown -> deduped
+    const rDup = await tg.sendScannerAlertAsync({
+      eventType: "SUPPORT_TOUCH",
+      symbol: "ICICIBANK",
+      strategy: "Fundamental Range Box",
+      price: 1614,
+      level: 1605,
+      resistancePrice: 1681,
+      fundamentals: STRONG_TREND_FUND,
+      nowMs: nowMs + 60_000,
+    });
+    expect(rDup.sent).toBe(false);
+    expect(rDup.deduped).toBe(true);
+
+    // Breakout + Retest Confirmed
+    await tg.sendScannerAlertAsync({
+      eventType: "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+      symbol: "ICICIBANK",
+      strategy: "1–2M Trendline Breakout",
+      price: 1685,
+      level: 1681,
+      stopLossPrice: 1605,
+      targetPrice: 1744,
+      volumeRatio: 1.8,
+      fundamentals: STRONG_TREND_FUND,
+      nowMs,
+    });
+    await tg.sendScannerAlertAsync({
+      eventType: "RETEST_CONFIRMED",
+      symbol: "ICICIBANK",
+      strategy: "Waiting for Retest Hold",
+      price: 1683,
+      level: 1681,
+      stopLossPrice: 1605,
+      targetPrice: 1744,
+      volumeRatio: 1.4,
+      fundamentals: STRONG_TREND_FUND,
+      nowMs,
+    });
+
+    expect(sentMessages.map((m) => m.eventType)).toEqual([
+      "SUPPORT_TOUCH",
+      "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+      "RETEST_CONFIRMED",
+    ]);
+  });
+
+  it("3. Tighter Range Box tags At Support Zone and confirmed Trendline Breakout triggers automatic paper trade (liveTrading=false)", async () => {
+    const rangeBars: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d < 20; d++) {
+      const isSup = d % 5 === 0;
+      const isRes = d % 5 === 2;
+      rangeBars.push(
+        dayBar(
+          d,
+          208,
+          isRes ? 220 : 215,
+          isSup ? 200 : 204,
+          isRes ? 218 : isSup ? 202 : 210,
+          90_000
+        )
+      );
+    }
+    const atSupBox = detectFundamentalRangeBox({
+      candles: rangeBars,
+      currentPrice: 201.5, // within +1.2% of support 200
+      fundamentals: STRONG_TREND_FUND,
+    });
+    expect(atSupBox.qualified).toBe(true);
+    expect(atSupBox.rangeZoneStatus).toBe("At Support Zone");
+
+    const tlCandles: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d <= 25; d++) {
+      const line = 140 - d;
+      if (d === 0) tlCandles.push(dayBar(d, 136, 140, 134, 138, 100_000));
+      else if (d === 10) tlCandles.push(dayBar(d, 126, 130, 124, 127, 95_000));
+      else if (d === 20) tlCandles.push(dayBar(d, 116, 120, 114, 117, 90_000));
+      else if (d >= 21 && d <= 24)
+        tlCandles.push(dayBar(d, 114.2, 115.0, 114.1, 114.5, 70_000));
+      else if (d === 25)
+        tlCandles.push(dayBar(d, 114.5, 117.0, 114.2, 116.5, 210_000));
+      else {
+        const mid = Math.max(113, line - 6);
+        tlCandles.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+      }
+    }
+
+    const alerts: string[] = [];
+    const tg = new TelegramScannerAlertService({
+      isConfiguredFn: () => true,
+      sendFn: async (_t, ctx) => {
+        alerts.push(ctx.eventType ?? "");
+        return { sent: true };
+      },
+    });
+    const paperOps = new PaperTradingOperationsEngine({
+      autoRecoverOnInit: false,
+    });
+    const riskEngine = new CentralizedRiskManagementEngine({
+      paperEngine: paperOps,
+      autoLoadOnInit: false,
+      storage: {
+        loadState: () => null,
+        saveState: () => undefined,
+      } as never,
+    });
+    const memStorage = new InMemoryPhase15StorageAdapter() as InMemoryPhase15StorageAdapter & {
+      createPaperTradeAtomic?: (p: { tradeId: string }) => Promise<{
+        ok: boolean;
+        tradeId: string;
+        duplicateSignal: boolean;
+      }>;
+      closePaperTradeAtomic?: () => Promise<{ ok: boolean }>;
+    };
+    memStorage.createPaperTradeAtomic = async (p: { tradeId: string }) => ({
+      ok: true,
+      tradeId: p.tradeId,
+      duplicateSignal: false,
+    });
+    memStorage.closePaperTradeAtomic = async () => ({ ok: true });
+    const autoPaper = new AutomatedBreakoutPaperTradingEngine({
+      paperOpsEngine: paperOps,
+      riskEngine,
+      autoPaperTradingEnabled: true,
+      entriesPaused: false,
+      storage: memStorage,
+    });
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      autoPaperEngine: autoPaper,
+      paperOpsEngine: paperOps,
+      riskEngine,
+      lifecycleManager: new BreakoutRetestLifecycleManager(),
+      telegramAlertService: tg,
+      autoPaperTradeEnabled: true,
+    });
+
+    const evalRes = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "AUTO_TL",
+        companyName: "Auto Trendline Ltd",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 116.5,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: tlCandles,
+        fundamentals: STRONG_TREND_FUND,
+      },
+      tlCandles[tlCandles.length - 1].timestampIso
+    );
+
+    expect(evalRes.paperTradeTriggered, evalRes.paperRejectionReason ?? "none").toBe(true);
+    expect(evalRes.paperTradeId).toBeTruthy();
+    expect(autoPaper.getSnapshot().safetyInvariants.liveTrading).toBe(false);
+    expect(autoPaper.getSnapshot().safetyInvariants.brokerExecution).toBe(false);
+    expect(autoPaper.getSnapshot().safetyInvariants.realBrokerOrders).toBe(0);
+
+    // Wait one microtask for fire-and-forget alert promises
+    await new Promise((r) => setTimeout(r, 10));
+    expect(alerts).toContain("CONSOLIDATION_OR_TRENDLINE_BREAKOUT");
+    expect(alerts).toContain("PAPER_TRADE_ENTERED");
+  });
+});

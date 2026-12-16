@@ -171,6 +171,17 @@ export function AiStocksLongTrendlineBreakoutTab({
                   <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
                     {item.companyName}
                   </p>
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono">
+                      MCap {item.marketCapCr !== null ? `₹${Math.round(item.marketCapCr).toLocaleString("en-IN")} Cr` : "—"}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
+                      P/E {item.peRatio !== null ? item.peRatio.toFixed(1) : "—"}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-mono">
+                      YoY {item.earningsGrowthPct !== null ? `+${item.earningsGrowthPct.toFixed(1)}%` : "—"}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="text-right">

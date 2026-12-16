@@ -40,6 +40,11 @@ export interface FundamentalRangeBoxCardItem {
   distanceToResistancePct: number | null;
   isBreakingOutWithVolume: boolean;
   volumeRatio: number | null;
+  rangeZoneStatus?:
+    | "At Support Zone"
+    | "Inside Range"
+    | "Near Resistance / Breakout"
+    | null;
   priceStatus: SimplePriceStatusLabel;
 }
 
@@ -57,6 +62,9 @@ export interface LongTrendlineBreakoutCardItem {
   baseLowPrice: number | null;
   stopLossPrice: number | null;
   targetPrice: number | null;
+  marketCapCr: number | null;
+  peRatio: number | null;
+  earningsGrowthPct: number | null;
   priceStatus: SimplePriceStatusLabel;
 }
 
@@ -74,6 +82,9 @@ export interface Impulse4hTrendline15mCardItem {
   trigger15mVolumeRatio: number | null;
   stopLossPrice: number | null;
   targetPrice: number | null;
+  marketCapCr: number | null;
+  peRatio: number | null;
+  earningsGrowthPct: number | null;
   priceStatus: SimplePriceStatusLabel;
 }
 
@@ -938,6 +949,7 @@ export function selectFundamentalRangeBoxSetups(params: {
       distanceToResistancePct: box.distanceToResistancePct,
       isBreakingOutWithVolume: box.isBreakingOutWithVolume,
       volumeRatio: box.volumeRatio,
+      rangeZoneStatus: box.rangeZoneStatus ?? null,
       priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
     });
   }
@@ -992,6 +1004,7 @@ export function selectLongTrendlineBreakouts(params: {
       tl.status === "Trendline Breakout Triggered" ||
       (lvl !== null && lvl > 0 && price > lvl);
 
+    const tlFund = tl.fundamentals ?? s.fundamentals ?? null;
     seen.add(sym);
     results.push({
       symbol: sym,
@@ -1009,6 +1022,9 @@ export function selectLongTrendlineBreakouts(params: {
       baseLowPrice: tl.baseLowPrice,
       stopLossPrice: tl.stopLossPrice,
       targetPrice: tl.targetPrice,
+      marketCapCr: tlFund?.marketCapCr ?? null,
+      peRatio: tlFund?.peRatio ?? tlFund?.trailingPE ?? tlFund?.forwardPE ?? null,
+      earningsGrowthPct: tlFund?.earningsGrowthPct ?? null,
       priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
     });
   }
@@ -1068,6 +1084,7 @@ export function selectImpulse4hTrendlineSetups(params: {
       setup.status === "15m Breakout Triggered" || liveTriggered
         ? "15m Breakout Triggered"
         : "Watching 15m Breakout";
+    const setupFund = setup.fundamentals ?? s.fundamentals ?? null;
     results.push({
       symbol: sym,
       companyName: s.companyName || sym,
@@ -1083,6 +1100,9 @@ export function selectImpulse4hTrendlineSetups(params: {
       trigger15mVolumeRatio: setup.trigger15mVolumeRatio,
       stopLossPrice: setup.stopLossPrice,
       targetPrice: setup.targetPrice,
+      marketCapCr: setupFund?.marketCapCr ?? null,
+      peRatio: setupFund?.peRatio ?? setupFund?.trailingPE ?? setupFund?.forwardPE ?? null,
+      earningsGrowthPct: setupFund?.earningsGrowthPct ?? null,
       priceStatus: toSimplePriceStatus(s.priceStatus, s.dataFreshness),
     });
   }

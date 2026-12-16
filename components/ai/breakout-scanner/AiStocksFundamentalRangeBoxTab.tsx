@@ -112,6 +112,19 @@ export function AiStocksFundamentalRangeBoxTab({
                       ? "Breakout + Vol"
                       : `${item.tradingDaysInBox}D S/R Box`}
                   </span>
+                  {item.rangeZoneStatus && (
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
+                        item.rangeZoneStatus === "At Support Zone"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                          : item.rangeZoneStatus === "Near Resistance / Breakout"
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          : "bg-slate-800 text-slate-300 border-slate-700"
+                      }`}
+                    >
+                      {item.rangeZoneStatus}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
                   {item.companyName}

@@ -204,6 +204,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
         priceStatus: "LIVE",
         dataFreshness: "FRESH",
         candles: freshCandles,
+        fundamentals: {
+          trailingPE: 22.4,
+          forwardPE: 20.1,
+          peRatio: 22.4,
+          marketCapInr: 180_000_000_000,
+          marketCapCr: 18_000,
+          epsTrailingTwelveMonths: 34.5,
+          earningsGrowthPct: 16.8,
+          revenueGrowthPct: 14.0,
+          returnOnEquityPct: 18.2,
+          debtToEquity: 15.0,
+          retrievedAtIso: "2026-12-16T04:00:00.000Z",
+        },
       },
       freshCandles[freshCandles.length - 1].timestampIso
     );
@@ -227,6 +240,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
         priceStatus: "LIVE",
         dataFreshness: "FRESH",
         candles: insideCandles,
+        fundamentals: {
+          trailingPE: 22.4,
+          forwardPE: 20.1,
+          peRatio: 22.4,
+          marketCapInr: 180_000_000_000,
+          marketCapCr: 18_000,
+          epsTrailingTwelveMonths: 34.5,
+          earningsGrowthPct: 16.8,
+          revenueGrowthPct: 14.0,
+          returnOnEquityPct: 18.2,
+          debtToEquity: 15.0,
+          retrievedAtIso: "2026-12-16T04:00:00.000Z",
+        },
       },
       insideCandles[insideCandles.length - 1].timestampIso
     );
@@ -298,6 +324,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       dataFreshness: "FRESH",
       candles: candles4h,
       candles15m: [],
+      fundamentals: {
+        trailingPE: 22.4,
+        forwardPE: 20.1,
+        peRatio: 22.4,
+        marketCapInr: 180_000_000_000,
+        marketCapCr: 18_000,
+        epsTrailingTwelveMonths: 34.5,
+        earningsGrowthPct: 16.8,
+        revenueGrowthPct: 14.0,
+        returnOnEquityPct: 18.2,
+        debtToEquity: 15.0,
+        retrievedAtIso: "2026-12-16T04:00:00.000Z",
+      },
     });
 
     expect(watchRes.record.impulse4hTrendline15m?.qualified).toBe(true);
@@ -334,6 +373,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
         dataFreshness: "FRESH",
         candles: candles4h,
         candles15m,
+        fundamentals: {
+          trailingPE: 22.4,
+          forwardPE: 20.1,
+          peRatio: 22.4,
+          marketCapInr: 180_000_000_000,
+          marketCapCr: 18_000,
+          epsTrailingTwelveMonths: 34.5,
+          earningsGrowthPct: 16.8,
+          revenueGrowthPct: 14.0,
+          returnOnEquityPct: 18.2,
+          debtToEquity: 15.0,
+          retrievedAtIso: "2026-12-16T04:00:00.000Z",
+        },
       },
       candles15m[candles15m.length - 1].timestampIso
     );
@@ -428,6 +480,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
       priceStatus: "LIVE",
       dataFreshness: "FRESH",
       candles: candles4h,
+      fundamentals: {
+        trailingPE: 22.4,
+        forwardPE: 20.1,
+        peRatio: 22.4,
+        marketCapInr: 180_000_000_000,
+        marketCapCr: 18_000,
+        epsTrailingTwelveMonths: 34.5,
+        earningsGrowthPct: 16.8,
+        revenueGrowthPct: 14.0,
+        returnOnEquityPct: 18.2,
+        debtToEquity: 15.0,
+        retrievedAtIso: "2026-12-16T04:00:00.000Z",
+      },
     });
 
     expect(res.record.impulse4hTrendline15m?.status).toBe("15m Breakout Triggered");
@@ -478,6 +543,19 @@ describe("Phase 26.2.143 — Three New AI Stocks Scanner Tabs", () => {
         priceStatus: "LIVE",
         dataFreshness: "FRESH",
         candles: bars,
+        fundamentals: {
+          trailingPE: 22.4,
+          forwardPE: 20.1,
+          peRatio: 22.4,
+          marketCapInr: 180_000_000_000,
+          marketCapCr: 18_000,
+          epsTrailingTwelveMonths: 34.5,
+          earningsGrowthPct: 16.8,
+          revenueGrowthPct: 14.0,
+          returnOnEquityPct: 18.2,
+          debtToEquity: 15.0,
+          retrievedAtIso: "2026-12-16T04:00:00.000Z",
+        },
       },
       bars[bars.length - 1].timestampIso
     );

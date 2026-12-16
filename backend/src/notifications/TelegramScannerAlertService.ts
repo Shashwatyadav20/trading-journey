@@ -1,0 +1,236 @@
+import {
+  isTelegramConfigured,
+  sendTelegramMessage,
+  type TelegramAlertContext,
+  type TelegramSendResult,
+} from "../alerts/telegram/TelegramClient";
+import type { FundamentalMetricsSnapshot } from "../../../lib/ai/aiStockPatternPhase20Types";
+
+export type ScannerTelegramEventType =
+  | "SUPPORT_TOUCH"
+  | "CONSOLIDATION_OR_TRENDLINE_BREAKOUT"
+  | "RETEST_CONFIRMED"
+  | "PAPER_TRADE_ENTERED";
+
+export interface ScannerTelegramAlertPayload {
+  eventType: ScannerTelegramEventType;
+  symbol: string;
+  strategy: string;
+  price: number;
+  level: number;
+  resistancePrice?: number | null;
+  stopLossPrice?: number | null;
+  targetPrice?: number | null;
+  volumeRatio?: number | null;
+  fundamentals?: FundamentalMetricsSnapshot | null;
+  persistedTradeId?: string | null;
+  nowMs?: number;
+}
+
+export interface ScannerTelegramDispatchResult {
+  sent: boolean;
+  deduped: boolean;
+  reason?: string;
+  error?: string;
+}
+
+const DEFAULT_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+
+function fmtInr(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return `₹${v.toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function fmtFundLine(f: FundamentalMetricsSnapshot | null | undefined): string {
+  if (!f) return "";
+  const parts: string[] = [];
+  if (f.marketCapCr !== null && Number.isFinite(f.marketCapCr)) {
+    parts.push(`MCap ₹${Math.round(f.marketCapCr).toLocaleString("en-IN")} Cr`);
+  }
+  const pe = f.peRatio ?? f.trailingPE ?? f.forwardPE;
+  if (pe !== null && Number.isFinite(pe)) {
+    parts.push(`P/E ${pe.toFixed(1)}`);
+  }
+  if (f.earningsGrowthPct !== null && Number.isFinite(f.earningsGrowthPct)) {
+    parts.push(
+      `YoY Growth ${f.earningsGrowthPct >= 0 ? "+" : ""}${f.earningsGrowthPct.toFixed(1)}%`
+    );
+  }
+  return parts.length > 0 ? `\nFundamentals: ${parts.join(" | ")}` : "";
+}
+
+export class TelegramScannerAlertService {
+  private readonly cooldownByKey = new Map<string, number>();
+  private readonly cooldownMs: number;
+  private readonly sendFn: (
+    text: string,
+    ctx: TelegramAlertContext
+  ) => Promise<TelegramSendResult>;
+  private readonly isConfiguredFn: () => boolean;
+  private sentCount = 0;
+  private skippedDuplicateCount = 0;
+  private failedCount = 0;
+  private lastSentAtIso: string | null = null;
+  private lastError: string | null = null;
+
+  constructor(options?: {
+    cooldownMs?: number;
+    sendFn?: (
+      text: string,
+      ctx: TelegramAlertContext
+    ) => Promise<TelegramSendResult>;
+    isConfiguredFn?: () => boolean;
+  }) {
+    this.cooldownMs = options?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+    this.sendFn =
+      options?.sendFn ??
+      ((text, ctx) => sendTelegramMessage(text, ctx));
+    this.isConfiguredFn =
+      options?.isConfiguredFn ?? (() => isTelegramConfigured());
+  }
+
+  public resetForTests(): void {
+    this.cooldownByKey.clear();
+    this.sentCount = 0;
+    this.skippedDuplicateCount = 0;
+    this.failedCount = 0;
+    this.lastSentAtIso = null;
+    this.lastError = null;
+  }
+
+  public getStatus() {
+    return {
+      configured: this.isConfiguredFn(),
+      sentCount: this.sentCount,
+      skippedDuplicateCount: this.skippedDuplicateCount,
+      failedCount: this.failedCount,
+      lastSentAtIso: this.lastSentAtIso,
+      lastError: this.lastError,
+    };
+  }
+
+  private buildDedupeKey(payload: ScannerTelegramAlertPayload): string {
+    const sym = payload.symbol.trim().toUpperCase();
+    const roundedLvl = Math.round(payload.level * 10) / 10;
+    return `${sym}::${payload.eventType}::${roundedLvl}`;
+  }
+
+  private formatMessage(payload: ScannerTelegramAlertPayload): string {
+    const sym = payload.symbol.trim().toUpperCase();
+    const fundLine = fmtFundLine(payload.fundamentals);
+    const volLine =
+      payload.volumeRatio !== null &&
+      payload.volumeRatio !== undefined &&
+      Number.isFinite(payload.volumeRatio)
+        ? `\nVolume: ${payload.volumeRatio.toFixed(2)}x RVOL`
+        : "";
+
+    switch (payload.eventType) {
+      case "SUPPORT_TOUCH":
+        return (
+          `[SUPPORT TOUCH] ${sym} (${payload.strategy})\n` +
+          `Live Price: ${fmtInr(payload.price)} | Support: ${fmtInr(payload.level)}` +
+          (payload.resistancePrice
+            ? ` | Resistance: ${fmtInr(payload.resistancePrice)}`
+            : "") +
+          fundLine
+        );
+      case "CONSOLIDATION_OR_TRENDLINE_BREAKOUT":
+        return (
+          `[BREAKOUT CONFIRMED] ${sym} (${payload.strategy})\n` +
+          `Price: ${fmtInr(payload.price)} | Breakout Level: ${fmtInr(payload.level)}` +
+          (payload.stopLossPrice
+            ? `\nSL: ${fmtInr(payload.stopLossPrice)} | Target: ${fmtInr(payload.targetPrice)}`
+            : "") +
+          volLine +
+          fundLine
+        );
+      case "RETEST_CONFIRMED":
+        return (
+          `[RETEST CONFIRMED] ${sym} (${payload.strategy})\n` +
+          `Price: ${fmtInr(payload.price)} | Retest Zone: ${fmtInr(payload.level)}` +
+          (payload.stopLossPrice
+            ? `\nSL: ${fmtInr(payload.stopLossPrice)} | Target: ${fmtInr(payload.targetPrice)}`
+            : "") +
+          volLine +
+          fundLine
+        );
+      case "PAPER_TRADE_ENTERED":
+        return (
+          `[PAPER TRADE ENTERED] ${sym} (${payload.strategy})\n` +
+          `Trade ID: ${payload.persistedTradeId ?? "PAPER"}\n` +
+          `Entry: ${fmtInr(payload.price)} | SL: ${fmtInr(payload.stopLossPrice)} | Target: ${fmtInr(payload.targetPrice)}` +
+          fundLine
+        );
+    }
+  }
+
+  public async sendScannerAlertAsync(
+    payload: ScannerTelegramAlertPayload
+  ): Promise<ScannerTelegramDispatchResult> {
+    const nowMs = payload.nowMs ?? Date.now();
+    const key = this.buildDedupeKey(payload);
+    const prevMs = this.cooldownByKey.get(key);
+    if (prevMs !== undefined && nowMs - prevMs < this.cooldownMs) {
+      this.skippedDuplicateCount += 1;
+      return {
+        sent: false,
+        deduped: true,
+        reason: "COOLDOWN_DEDUPED",
+      };
+    }
+
+    if (!this.isConfiguredFn()) {
+      this.lastError = "Telegram env vars not configured (graceful no-op).";
+      return {
+        sent: false,
+        deduped: false,
+        reason: "TELEGRAM_NOT_CONFIGURED",
+      };
+    }
+
+    const text = this.formatMessage(payload);
+    const ctx: TelegramAlertContext = {
+      source: "AI_STOCK_SWING_PAPER",
+      strategy: payload.strategy,
+      symbol: payload.symbol.trim().toUpperCase(),
+      persistedTradeId: payload.persistedTradeId ?? undefined,
+      eventType: payload.eventType,
+    };
+
+    const res = await this.sendFn(text, ctx);
+    if (res.sent) {
+      this.cooldownByKey.set(key, nowMs);
+      this.sentCount += 1;
+      this.lastSentAtIso = new Date(nowMs).toISOString();
+      this.lastError = null;
+      return { sent: true, deduped: false };
+    }
+
+    this.failedCount += 1;
+    this.lastError = res.error ?? res.reason ?? "TELEGRAM_SEND_FAILED";
+    return {
+      sent: false,
+      deduped: false,
+      reason: res.reason,
+      error: res.error,
+    };
+  }
+
+  public async sendTestAlertAsync(symbol = "TCS"): Promise<ScannerTelegramDispatchResult> {
+    return this.sendScannerAlertAsync({
+      eventType: "SUPPORT_TOUCH",
+      symbol,
+      strategy: "CONTROLLED_TEST",
+      price: 3950,
+      level: 3940,
+      resistancePrice: 4120,
+      nowMs: Date.now(),
+    });
+  }
+}
+
+export const telegramScannerAlertService = new TelegramScannerAlertService();
