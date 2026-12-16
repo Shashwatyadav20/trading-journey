@@ -3217,7 +3217,10 @@ export class AIStockPatternAndPaperTradeEngine {
 
     if (this.evaluatedBySymbol.size > 0 && !options?.forceReload) {
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        await Promise.race([
+          this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 30 }),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+        ]);
         void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
           () => undefined
         );
@@ -3258,7 +3261,10 @@ export class AIStockPatternAndPaperTradeEngine {
         });
       }
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        await Promise.race([
+          this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 30 }),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+        ]);
         void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
           () => undefined
         );
@@ -3310,7 +3316,10 @@ export class AIStockPatternAndPaperTradeEngine {
         telemetry: localTelemetry,
       });
       try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        await Promise.race([
+          this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 30 }),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+        ]);
         void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
           () => undefined
         );
@@ -3333,7 +3342,10 @@ export class AIStockPatternAndPaperTradeEngine {
           batchRes.telemetry
         );
         try {
-        await this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 200 });
+        await Promise.race([
+          this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 30 }),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+        ]);
         void this.hydrateFundamentalsForRangeBoxesAsync({ maxSymbols: 1600 }).catch(
           () => undefined
         );
@@ -3541,11 +3553,15 @@ export class AIStockPatternAndPaperTradeEngine {
       }
     }
 
-    const targets = Array.from(setupSymbols).slice(0, options?.maxSymbols ?? 40);
+    const targets = Array.from(setupSymbols).slice(
+      0,
+      options?.maxSymbols ?? (options?.force ? 40 : 20)
+    );
     if (targets.length === 0) {
       return { updatedCount: 0, failedSymbols: [] };
     }
 
+    const deadlineMs = nowMs + (options?.force ? 8_000 : 4_000);
     this.lastSetupQuotesRefreshMs = nowMs;
     const fetchImpl = options?.fetchImpl ?? fetch;
     const failedSymbols: string[] = [];
@@ -3559,6 +3575,9 @@ export class AIStockPatternAndPaperTradeEngine {
     const nowIso = new Date(nowMs).toISOString();
 
     for (let i = 0; i < targets.length; i += 5) {
+      if (Date.now() >= deadlineMs && !options?.fetchImpl) {
+        break;
+      }
       const chunk = targets.slice(i, i + 5);
       await Promise.all(
         chunk.map(async (sym) => {

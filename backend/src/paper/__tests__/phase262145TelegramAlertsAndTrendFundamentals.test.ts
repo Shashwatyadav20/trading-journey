@@ -321,7 +321,7 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
 
     const evalRes = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
-        symbol: "AUTO_TL",
+        symbol: `AUTO_TL_${Date.now()}`,
         companyName: "Auto Trendline Ltd",
         exchange: "NSE",
         userId: "user-1",
