@@ -3549,15 +3549,20 @@ export class AIStockPatternAndPaperTradeEngine {
     for (const r of lifecycleViews.retestCategory) {
       if (r.symbol) setupSymbols.add(r.symbol.trim().toUpperCase());
     }
-    // Prioritize Consolidation, Impulse, and Trendline setups first for live quote sync
+    // Prioritize Trendline, Impulse, and Breakout setups first for live quote sync
     for (const [sym, rec] of this.evaluatedBySymbol.entries()) {
       if (
-        rec.consolidation?.detected ||
-        rec.bullishImpulse?.detected ||
-        rec.breakoutConfirmation?.qualified ||
         rec.longTrendlineBreakout?.qualified ||
-        rec.impulse4hTrendline15m?.qualified
+        rec.impulse4hTrendline15m?.qualified ||
+        rec.bullishImpulse?.detected ||
+        rec.breakoutConfirmation?.qualified
       ) {
+        setupSymbols.add(sym);
+      }
+    }
+    // Next prioritize active Consolidation setups
+    for (const [sym, rec] of this.evaluatedBySymbol.entries()) {
+      if (rec.consolidation?.detected) {
         setupSymbols.add(sym);
       }
     }
@@ -3573,13 +3578,13 @@ export class AIStockPatternAndPaperTradeEngine {
 
     const targets = Array.from(setupSymbols).slice(
       0,
-      options?.maxSymbols ?? (options?.force ? 40 : 20)
+      options?.maxSymbols ?? (options?.force ? 80 : 60)
     );
     if (targets.length === 0) {
       return { updatedCount: 0, failedSymbols: [] };
     }
 
-    const deadlineMs = nowMs + (options?.force ? 8_000 : 4_000);
+    const deadlineMs = nowMs + (options?.force ? 10_000 : 6_000);
     this.lastSetupQuotesRefreshMs = nowMs;
     const fetchImpl = options?.fetchImpl ?? fetch;
     const failedSymbols: string[] = [];
@@ -3592,11 +3597,11 @@ export class AIStockPatternAndPaperTradeEngine {
     }> = [];
     const nowIso = new Date(nowMs).toISOString();
 
-    for (let i = 0; i < targets.length; i += 5) {
+    for (let i = 0; i < targets.length; i += 10) {
       if (Date.now() >= deadlineMs && !options?.fetchImpl) {
         break;
       }
-      const chunk = targets.slice(i, i + 5);
+      const chunk = targets.slice(i, i + 10);
       await Promise.all(
         chunk.map(async (sym) => {
           try {

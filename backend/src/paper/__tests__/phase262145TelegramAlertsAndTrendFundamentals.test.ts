@@ -488,6 +488,32 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     const snap = {
       evaluatedStocks: [
         {
+          symbol: "UTKARSHBNK",
+          companyName: "Utkarsh Small Finance Bank",
+          exchange: "NSE",
+          currentPrice: 35,
+          ltp: 35,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "NO_PATTERN",
+          longTrendlineBreakout: {
+            detected: true,
+            qualified: true,
+            status: "Watching Trendline Breakout",
+            trendlineSpanDays: 28,
+            touchpoints: 4,
+            trendlineBreakoutLevel: 36,
+            distanceToTrendlineInr: 1,
+            distanceToTrendlinePct: 2.77,
+            volumeRatio: 1.4,
+            baseLowPrice: 33,
+            stopLossPrice: 33,
+            targetPrice: 39,
+            fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 1200 },
+            rejectionReason: null,
+          },
+        },
+        {
           symbol: "TL_1000CR",
           companyName: "Small 1000 Cr Trendline",
           exchange: "NSE",
