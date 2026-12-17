@@ -1005,7 +1005,13 @@ export function selectLongTrendlineBreakouts(params: {
       (lvl !== null && lvl > 0 && price > lvl);
 
     const tlFund = tl.fundamentals ?? s.fundamentals ?? null;
-    const tlMcapCr = tlFund?.marketCapCr ?? null;
+    const tlMcapCr =
+      tlFund?.marketCapCr ??
+      (tlFund?.marketCapInr !== null &&
+      tlFund?.marketCapInr !== undefined &&
+      Number.isFinite(tlFund.marketCapInr)
+        ? Math.round((tlFund.marketCapInr / 1e7) * 100) / 100
+        : null);
     const tlPe = tlFund?.peRatio ?? tlFund?.trailingPE ?? tlFund?.forwardPE ?? null;
     const tlGrowth = tlFund?.earningsGrowthPct ?? null;
     if (

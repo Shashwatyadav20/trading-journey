@@ -6554,13 +6554,27 @@ export class AIStockPatternAndPaperTradeEngine {
   private isQualifiedSetupSnapshotRecord(
     rec: Phase20EvaluatedStockPatternRecord
   ): boolean {
+    const tlFund =
+      rec.longTrendlineBreakout?.fundamentals ?? rec.fundamentals ?? null;
+    const tlMcapCr =
+      tlFund?.marketCapCr ??
+      (tlFund?.marketCapInr !== null &&
+      tlFund?.marketCapInr !== undefined &&
+      Number.isFinite(tlFund.marketCapInr)
+        ? Math.round((tlFund.marketCapInr / 1e7) * 100) / 100
+        : null);
+    const longTlQualified =
+      Boolean(rec.longTrendlineBreakout?.qualified) &&
+      tlMcapCr !== null &&
+      Number.isFinite(tlMcapCr) &&
+      tlMcapCr >= 10000;
     return (
       rec.consolidationLifecycleState !== "NO_PATTERN" ||
       rec.consolidation.detected ||
       rec.bullishImpulse.detected ||
       rec.breakoutConfirmation.qualified ||
       Boolean(rec.fundamentalRangeBox?.qualified) ||
-      Boolean(rec.longTrendlineBreakout?.qualified) ||
+      longTlQualified ||
       Boolean(rec.impulse4hTrendline15m?.qualified) ||
       rec.retestLifecycle !== null ||
       rec.activePaperTradeId !== null ||

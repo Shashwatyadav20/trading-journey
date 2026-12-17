@@ -515,10 +515,7 @@ export function detectLongTrendlineBreakout(params: {
 
   const isTriggered = best.status === "Trendline Breakout Triggered";
   const volOk = !isTriggered || (volumeRatio !== null && volumeRatio >= 1.2);
-  const fundGate =
-    params.fundamentals !== undefined
-      ? passesTrendlineFundamentalQualityGate(params.fundamentals)
-      : { passed: true, reason: null };
+  const fundGate = passesTrendlineFundamentalQualityGate(params.fundamentals);
   const sl = best.baseLow;
   const entry = round2(refPrice);
   const risk = Math.max(0.01, entry - sl);

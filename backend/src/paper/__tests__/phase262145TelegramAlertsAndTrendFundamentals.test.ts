@@ -1,6 +1,7 @@
 import {
   selectLongTrendlineBreakouts,
   selectQualifiedConsolidations,
+  selectQualifiedImpulseMoves,
 } from "../../../../lib/ai/aiStocksPageHelpers";
 import { describe, expect, it } from "vitest";
 import { AIStockPatternAndPaperTradeEngine } from "../../ai/breakout/AIStockPatternAndPaperTradeEngine";
@@ -79,6 +80,25 @@ const STRONG_TREND_FUND: FundamentalMetricsSnapshot = {
   debtToEquity: 15.0,
   retrievedAtIso: "2026-12-16T04:00:00.000Z",
 };
+
+function buildLongTrendlineCandles(): Phase20OhlcvCandle[] {
+  const tlCandles: Phase20OhlcvCandle[] = [];
+  for (let d = 0; d <= 25; d++) {
+    const line = 140 - d;
+    if (d === 0) tlCandles.push(dayBar(d, 136, 140, 134, 138, 100_000));
+    else if (d === 10) tlCandles.push(dayBar(d, 126, 130, 124, 127, 95_000));
+    else if (d === 20) tlCandles.push(dayBar(d, 116, 120, 114, 117, 90_000));
+    else if (d >= 21 && d <= 24)
+      tlCandles.push(dayBar(d, 114.2, 115.0, 114.1, 114.5, 70_000));
+    else if (d === 25)
+      tlCandles.push(dayBar(d, 114.5, 117.0, 114.2, 116.5, 210_000));
+    else {
+      const mid = Math.max(113, line - 6);
+      tlCandles.push(dayBar(d, mid, mid + 2, mid - 2, mid + 0.5, 85_000));
+    }
+  }
+  return tlCandles;
+}
 
 describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Paper Entry", () => {
   it("1. Trendline setups enforce Market Cap >= ₹10,000 Cr, 0 < P/E < 30, and YoY Growth >= 8%", () => {
@@ -446,5 +466,149 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     const consCards = selectQualifiedConsolidations({ scannerSnapshot: snap });
     expect(consCards.map((c) => c.symbol)).toEqual(["CONS_STALE"]);
     expect(consCards[0].currentPrice).toBe(362.5);
+  });
+
+  it("5. Rejects ₹1,000 Cr trendline setups while Consolidation and Impulse Move remain pure pattern-only (no Market Cap / P/E gate)", () => {
+    const tlCandles = buildLongTrendlineCandles();
+    const res1000Cr = detectLongTrendlineBreakout({
+      candles: tlCandles,
+      currentPrice: 116.5,
+      fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 1000 },
+    });
+    expect(res1000Cr.detected).toBe(true);
+    expect(res1000Cr.qualified).toBe(false);
+    expect(res1000Cr.rejectionReason).toContain("MARKET_CAP_BELOW_10000_CR");
+
+    const resMissingFund = detectLongTrendlineBreakout({
+      candles: tlCandles,
+      currentPrice: 116.5,
+    });
+    expect(resMissingFund.qualified).toBe(false);
+
+    const snap = {
+      evaluatedStocks: [
+        {
+          symbol: "TL_1000CR",
+          companyName: "Small 1000 Cr Trendline",
+          exchange: "NSE",
+          currentPrice: 500,
+          ltp: 500,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "NO_PATTERN",
+          longTrendlineBreakout: {
+            detected: true,
+            qualified: true,
+            status: "Watching Trendline Breakout",
+            trendlineSpanDays: 28,
+            touchpoints: 4,
+            trendlineBreakoutLevel: 510,
+            distanceToTrendlineInr: 10,
+            distanceToTrendlinePct: 1.96,
+            volumeRatio: 1.4,
+            baseLowPrice: 480,
+            stopLossPrice: 480,
+            targetPrice: 540,
+            fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 1000 },
+            rejectionReason: null,
+          },
+        },
+        {
+          symbol: "TL_10000CR",
+          companyName: "Large 10000 Cr Trendline",
+          exchange: "NSE",
+          currentPrice: 500,
+          ltp: 500,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          consolidationLifecycleState: "NO_PATTERN",
+          longTrendlineBreakout: {
+            detected: true,
+            qualified: true,
+            status: "Watching Trendline Breakout",
+            trendlineSpanDays: 28,
+            touchpoints: 4,
+            trendlineBreakoutLevel: 510,
+            distanceToTrendlineInr: 10,
+            distanceToTrendlinePct: 1.96,
+            volumeRatio: 1.4,
+            baseLowPrice: 480,
+            stopLossPrice: 480,
+            targetPrice: 540,
+            fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 10500 },
+            rejectionReason: null,
+          },
+        },
+        {
+          symbol: "CONS_1000CR",
+          companyName: "Small Cap Consolidation",
+          exchange: "NSE",
+          currentPrice: 362.5,
+          ltp: 362.5,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 1000, peRatio: 95 },
+          consolidationLifecycleState: "CONSOLIDATION_VALID",
+          consolidation: {
+            detected: true,
+            state: "VALID",
+            consolidationHigh: 365,
+            consolidationLow: 350,
+            consolidationStartTimestampIso: "2026-12-12T04:00:00.000Z",
+            consolidationEndTimestampIso: "2026-12-15T08:00:00.000Z",
+            candleCount: 5,
+            rangePct: 4.29,
+          },
+          bullishImpulse: {
+            detected: false,
+            consecutiveBullishCandles: 0,
+            impulseMovePct: 3.5,
+            avgBodyToRangeRatio: 0,
+            volumeExpansionRatio: 0,
+          },
+          retestLifecycle: null,
+        },
+        {
+          symbol: "IMP_1000CR",
+          companyName: "Small Cap Impulse",
+          exchange: "NSE",
+          currentPrice: 220,
+          ltp: 220,
+          priceStatus: "LIVE",
+          dataFreshness: "FRESH",
+          fundamentals: {
+            ...STRONG_TREND_FUND,
+            marketCapCr: 1000,
+            peRatio: null,
+            trailingPE: null,
+            forwardPE: null,
+          },
+          consolidationLifecycleState: "IMPULSE_DETECTED",
+          consolidation: { detected: false },
+          bullishImpulse: {
+            detected: true,
+            consecutiveBullishCandles: 2,
+            impulseMovePct: 5.5,
+            impulseOriginLow: 208,
+            impulseStartTimestampIso: "2026-12-15T04:00:00.000Z",
+            impulseEndTimestampIso: "2026-12-15T08:00:00.000Z",
+            avgBodyToRangeRatio: 0.78,
+            volumeExpansionRatio: 2.3,
+          },
+          retestLifecycle: null,
+        },
+      ],
+      retestCategoryRecords: [],
+      automatedPaperPositions: { openPositions: [], closedPositions: [] },
+    } as never;
+
+    const tlCards = selectLongTrendlineBreakouts({ scannerSnapshot: snap });
+    expect(tlCards.map((c) => c.symbol)).toEqual(["TL_10000CR"]);
+
+    const consCards = selectQualifiedConsolidations({ scannerSnapshot: snap });
+    expect(consCards.map((c) => c.symbol)).toEqual(["CONS_1000CR"]);
+
+    const impCards = selectQualifiedImpulseMoves({ scannerSnapshot: snap });
+    expect(impCards.map((c) => c.symbol)).toEqual(["IMP_1000CR"]);
   });
 });
