@@ -405,5 +405,75 @@ describe("Phase 26.2.123 — Prevent Stale Control-State Overwrites", () => {
       paperTradingOnly: true,
     });
   });
+
+  it("11. transient VERSION_CONFLICT during concurrent ticks never leaks into WRITE_FAILED fail-safe, and hydrate clears stale conflicts", async () => {
+    const mock = createSharedMockSupabase({
+      initialAuto: true,
+      initialPaused: false,
+      initialVersion: 50,
+    });
+    const renderAdapter = new SupabasePhase15StorageAdapter({
+      client: mock.client,
+    });
+    const vercelAdapter = new SupabasePhase15StorageAdapter({
+      client: mock.client,
+    });
+
+    const renderEngine = createIsolatedEngine(renderAdapter);
+    const vercelEngine = createIsolatedEngine(vercelAdapter);
+    await renderEngine.hydrateFromDurableStorageAsync();
+    await vercelEngine.hydrateFromDurableStorageAsync();
+
+    // Render advances remote version 50 -> 51
+    const rLoad = await renderAdapter.hydrateFromSupabase();
+    await renderAdapter.saveStateAsync({
+      ...rLoad.state!,
+      lastScanTimeIso: "2026-12-17T09:30:00.000Z",
+    });
+
+    // Vercel runs two back-to-back monitor updates while stale (version 50 vs 51)
+    await vercelEngine.monitorPositionMarketUpdateAsync({
+      symbol: "POWERMECH",
+      price: 2525,
+      timestampIso: "2026-12-17T09:30:05.000Z",
+      referenceNowIso: "2026-12-17T09:30:05.000Z",
+    });
+    await vercelEngine.monitorPositionMarketUpdateAsync({
+      symbol: "RENUKA",
+      price: 41.0,
+      timestampIso: "2026-12-17T09:30:06.000Z",
+      referenceNowIso: "2026-12-17T09:30:06.000Z",
+    });
+
+    // Even before/during flush, transient VERSION_CONFLICT must NOT trip WRITE_FAILED
+    expect(vercelAdapter.getLastWriteError()).toBeNull();
+    expect(vercelEngine.getSnapshot().persistenceStatus).toBe("VALID_PERSISTED");
+
+    await vercelEngine.flushPersistenceAsync();
+    expect(vercelAdapter.getLastWriteError()).toBeNull();
+    expect(vercelEngine.getSnapshot().persistenceStatus).toBe("VALID_PERSISTED");
+    expect(vercelEngine.getSnapshot().autoPaperTradingEnabled).toBe(true);
+
+    // Also verify hydrateFromSupabase clears any stale VERSION_CONFLICT left in lastWriteError
+    const staleLockRes = await vercelAdapter.saveStateWithOptimisticLock({
+      ...rLoad.state!,
+      autoPaperTradingEnabled: true,
+    });
+    // Force an explicit version mismatch via saveStateWithOptimisticLock on stale state if version moved
+    await renderAdapter.saveStateAsync({
+      ...rLoad.state!,
+      lastScanTimeIso: "2026-12-17T09:31:00.000Z",
+    });
+    const conflictRes = await vercelAdapter.saveStateWithOptimisticLock({
+      ...rLoad.state!,
+      autoPaperTradingEnabled: true,
+    });
+    expect(conflictRes.ok || conflictRes.error?.startsWith("VERSION_CONFLICT")).toBe(true);
+    if (!staleLockRes.ok || !conflictRes.ok) {
+      expect(vercelAdapter.getLastWriteError()).toContain("VERSION_CONFLICT");
+      await vercelAdapter.hydrateFromSupabase();
+      expect(vercelAdapter.getLastWriteError()).toBeNull();
+    }
+  });
 });
 

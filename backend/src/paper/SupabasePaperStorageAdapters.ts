@@ -395,6 +395,9 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       this.cachedState = persisted;
       this.hydrated = true;
       this.lastReadError = null;
+      if (this.lastWriteError?.startsWith("VERSION_CONFLICT")) {
+        this.lastWriteError = null;
+      }
       return { status: "VALID_PERSISTED", state: structuredClone(persisted) };
     } catch (err) {
       this.hydrated = false;
@@ -433,7 +436,8 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
   }
 
   public async saveStateWithOptimisticLock(
-    state: Phase15PersistedState
+    state: Phase15PersistedState,
+    opts?: { suppressConflictLastError?: boolean }
   ): Promise<{ ok: boolean; error?: string; version?: number }> {
     const { client, error: clientErr } = resolveSupabaseClient(this.opts);
     if (!client) {
@@ -471,8 +475,11 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
         return { ok: false, error: error.message };
       }
       if (!data || data.length === 0) {
-        this.lastWriteError = `VERSION_CONFLICT: Expected version ${expectedVersion}, but state was modified concurrently.`;
-        return { ok: false, error: this.lastWriteError };
+        const conflictMsg = `VERSION_CONFLICT: Expected version ${expectedVersion}, but state was modified concurrently.`;
+        if (!opts?.suppressConflictLastError) {
+          this.lastWriteError = conflictMsg;
+        }
+        return { ok: false, error: conflictMsg };
       }
       this.stateVersion = Number(data[0].version ?? nextVersion);
       this.cachedState = structuredClone(state);
@@ -523,16 +530,22 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       baseDelayMs?: number;
       previousCachedState?: Phase15PersistedState | null;
       preserveRemoteControlFlags?: boolean;
+      initialConflictError?: string;
     }
   ): Promise<{ ok: boolean; error?: string; version?: number; attempts: number }> {
-    const maxRetries = Math.max(0, opts?.maxRetries ?? 4);
+    const maxRetries = Math.max(0, opts?.maxRetries ?? 6);
     const baseDelayMs = Math.max(1, opts?.baseDelayMs ?? 40);
     const baselineState =
       opts?.previousCachedState !== undefined
         ? opts.previousCachedState
         : this.cachedState;
 
-    const firstRes = await this.saveStateWithOptimisticLock(state);
+    const firstRes: { ok: boolean; error?: string; version?: number } =
+      opts?.initialConflictError
+        ? { ok: false, error: opts.initialConflictError }
+        : await this.saveStateWithOptimisticLock(state, {
+            suppressConflictLastError: true,
+          });
     if (firstRes.ok || !firstRes.error?.startsWith("VERSION_CONFLICT")) {
       return { ...firstRes, attempts: 1 };
     }
@@ -629,12 +642,15 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
         telegramDeliveries: Array.from(mergedDeliveriesMap.values()),
       };
 
-      lastRes = await this.saveStateWithOptimisticLock(currentCandidate);
+      lastRes = await this.saveStateWithOptimisticLock(currentCandidate, {
+        suppressConflictLastError: true,
+      });
       if (lastRes.ok || !lastRes.error?.startsWith("VERSION_CONFLICT")) {
         return { ...lastRes, attempts: attempt + 1 };
       }
     }
 
+    this.lastWriteError = lastRes.error ?? "Supabase write failed";
     return { ...lastRes, attempts: maxRetries + 1 };
   }
 
@@ -651,12 +667,18 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     this.cachedState = structuredClone(state);
     this.pendingWrite = this.pendingWrite
       .then(async () => {
-        const firstRes = await this.saveStateWithOptimisticLock(state);
+        const firstRes = await this.saveStateWithOptimisticLock(state, {
+          suppressConflictLastError: true,
+        });
         if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
-          await this.saveStateWithRetry(state, {
+          const retryRes = await this.saveStateWithRetry(state, {
             previousCachedState: previousCached,
             preserveRemoteControlFlags: opts?.preserveRemoteControlFlags,
+            initialConflictError: firstRes.error,
           });
+          if (!retryRes.ok) {
+            this.lastWriteError = retryRes.error ?? "Supabase write failed";
+          }
         }
       })
       .catch((err) => {
@@ -679,10 +701,13 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
     };
     const previousCached = this.cachedState;
     const run = this.pendingWrite.then(async () => {
-      const firstRes = await this.saveStateWithOptimisticLock(state);
+      const firstRes = await this.saveStateWithOptimisticLock(state, {
+        suppressConflictLastError: true,
+      });
       if (!firstRes.ok && firstRes.error?.startsWith("VERSION_CONFLICT")) {
         const retryRes = await this.saveStateWithRetry(state, {
           previousCachedState: previousCached,
+          initialConflictError: firstRes.error,
         });
         result = {
           ok: retryRes.ok,
