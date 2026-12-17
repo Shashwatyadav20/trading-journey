@@ -1101,7 +1101,7 @@ export class AIUniverseProductionService {
     }> => {
       try {
         const allRows: PersistedUniverseStockRow[] = [];
-        const pageSize = 1000;
+        const pageSize = 100;
         const maxConcurrentPages = Math.max(
           1,
           Math.min(3, options?.maxConcurrentPages ?? 2)
@@ -1112,7 +1112,7 @@ export class AIUniverseProductionService {
         const [firstPageRes, metaRes] = await Promise.all([
           sb
             .from("ai_universe_stock_snapshots")
-            .select(selectCols, { count: "exact" })
+            .select(selectCols)
             .order("symbol", { ascending: true })
             .range(0, pageSize - 1),
           sb
@@ -1137,10 +1137,12 @@ export class AIUniverseProductionService {
           allRows.push(this.mapSupabaseSnapshotRow(r, referenceNowMs));
         }
 
+        const metaTotal = Number(
+          (metaRes.data as Record<string, unknown> | null)
+            ?.total_universe_symbols ?? 0
+        );
         const totalCount =
-          typeof (firstPageRes as { count?: number | null }).count === "number"
-            ? (firstPageRes as { count: number }).count
-            : null;
+          Number.isFinite(metaTotal) && metaTotal > 0 ? metaTotal : null;
 
         if (firstPage.length === pageSize) {
           const upperBound = Math.min(totalCount ?? 10_000, 10_000);

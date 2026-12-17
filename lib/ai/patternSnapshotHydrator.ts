@@ -23,7 +23,7 @@ export interface FetchPatternScannerSnapshotDeps {
   view?: "setups" | "full";
 }
 
-const DEFAULT_PATTERN_SNAPSHOT_TIMEOUT_MS = 40_000;
+const DEFAULT_PATTERN_SNAPSHOT_TIMEOUT_MS = 55_000;
 
 export async function fetchPatternScannerSnapshot(
   deps?: FetchPatternScannerSnapshotDeps
