@@ -557,6 +557,11 @@ export function DedicatedPaperTradingDeskView({
   );
   const inFlightManualFetchRef = useRef<boolean>(false);
   const lastErrorRef = useRef<string | null>(null);
+  const [telegramTestLoading, setTelegramTestLoading] = useState(false);
+  const [telegramTestFeedback, setTelegramTestFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
 
   const setErrorOnce = (msg: string | null) => {
     if (lastErrorRef.current === msg) return;
@@ -1042,6 +1047,106 @@ export function DedicatedPaperTradingDeskView({
     }
   };
 
+  const handleSendTestTelegramAlert = async () => {
+    setTelegramTestLoading(true);
+    setTelegramTestFeedback(null);
+    try {
+      const res = await authenticatedFetch("/api/ai/telegram/test", {
+        method: "POST",
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        sent?: boolean;
+        error?: string | null;
+        reason?: string | null;
+        telegramStatus?: Phase15AutomatedPaperSnapshot["telegramStatus"];
+      };
+
+      let latestStatus = json.telegramStatus ?? null;
+      try {
+        const statusRes = await authenticatedFetch(
+          "/api/notifications/telegram/status"
+        );
+        if (statusRes.ok) {
+          const statusJson = (await statusRes.json().catch(() => null)) as {
+            telegramStatus?: Phase15AutomatedPaperSnapshot["telegramStatus"];
+            configured?: boolean;
+            totalSentCount?: number;
+            totalFailedCount?: number;
+            lastAlertDeliveredAtIso?: string | null;
+            lastAttemptAtIso?: string | null;
+            lastDeliveryError?: string | null;
+          } | null;
+          if (statusJson) {
+            if (statusJson.telegramStatus) {
+              latestStatus = statusJson.telegramStatus;
+            } else if (typeof statusJson.totalSentCount === "number") {
+              latestStatus = {
+                status: statusJson.configured ? "CONNECTED" : "DISCONNECTED",
+                configured: Boolean(statusJson.configured),
+                lastAlertDeliveredAtIso:
+                  statusJson.lastAlertDeliveredAtIso ?? null,
+                lastAttemptAtIso: statusJson.lastAttemptAtIso ?? null,
+                lastDeliveryError: statusJson.lastDeliveryError ?? null,
+                totalSentCount: statusJson.totalSentCount,
+                totalFailedCount: statusJson.totalFailedCount ?? 0,
+              };
+            }
+          }
+        }
+      } catch {
+        // Non-blocking: fall back to test response telegramStatus if status refresh fails
+      }
+
+      if (latestStatus) {
+        const mergedStatus = latestStatus;
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                telegramStatus: mergedStatus,
+              }
+            : prev
+        );
+      }
+
+      if (!res.ok || !json.ok || !json.sent) {
+        const errDetail =
+          latestStatus?.lastDeliveryError ??
+          json.error ??
+          json.reason ??
+          `Telegram test failed`;
+        const msg = errDetail.includes("HTTP")
+          ? errDetail
+          : `${errDetail} (HTTP ${res.status})`;
+        setTelegramTestFeedback({
+          kind: "error",
+          message: msg,
+        });
+        return;
+      }
+
+      const totalSent =
+        latestStatus?.totalSentCount ??
+        json.telegramStatus?.totalSentCount ??
+        1;
+      setTelegramTestFeedback({
+        kind: "success",
+        message: `Sent! Total sent: ${totalSent}`,
+      });
+    } catch (err: unknown) {
+      setTelegramTestFeedback({
+        kind: "error",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Failed to send test Telegram alert",
+      });
+    } finally {
+      setTelegramTestLoading(false);
+    }
+  };
+
   const allModalTrades = useMemo<PaperModalTradeSelection[]>(() => {
     if (!snapshot) return [];
     return [
@@ -1277,12 +1382,36 @@ export function DedicatedPaperTradingDeskView({
               Telegram Alerts:{" "}
               {snapshot.telegramStatus?.status ?? "DISCONNECTED"}
             </span>
+            <span className="text-[10px] text-slate-300 font-mono">
+              Sent: {snapshot.telegramStatus?.totalSentCount ?? 0}
+            </span>
             <span className="text-[10px] text-slate-400">
               Last alert delivery:{" "}
               {snapshot.telegramStatus?.lastAlertDeliveredAtIso
                 ? fmtDateTime(snapshot.telegramStatus.lastAlertDeliveredAtIso)
                 : "None"}
             </span>
+            <button
+              type="button"
+              data-testid="send-test-telegram-btn"
+              disabled={telegramTestLoading}
+              onClick={() => void handleSendTestTelegramAlert()}
+              className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-50"
+            >
+              {telegramTestLoading ? "Sending..." : "Send Test Telegram Alert"}
+            </button>
+            {telegramTestFeedback && (
+              <span
+                data-testid="send-test-telegram-feedback"
+                className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                  telegramTestFeedback.kind === "success"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                    : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                }`}
+              >
+                {telegramTestFeedback.message}
+              </span>
+            )}
             {snapshot.telegramStatus?.lastDeliveryError && (
               <>
                 <span
