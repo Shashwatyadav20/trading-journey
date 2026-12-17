@@ -15,7 +15,16 @@ export async function GET(req: NextRequest) {
       telegram: telegramScannerAlertService.getStatus(),
     });
   } catch (err) {
-    return authErrorToResponse(err);
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Telegram status check failed",
+      },
+      { status: 500 }
+    );
   }
 }
 
@@ -34,6 +43,16 @@ export async function POST(req: NextRequest) {
       telegram: telegramScannerAlertService.getStatus(),
     });
   } catch (err) {
-    return authErrorToResponse(err);
+    const authResp = authErrorToResponse(err);
+    if (authResp) return authResp;
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Telegram test alert failed",
+      },
+      { status: 500 }
+    );
   }
 }
+
