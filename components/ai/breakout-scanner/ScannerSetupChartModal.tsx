@@ -8,7 +8,12 @@ import type {
   Phase20OhlcvCandle,
 } from "../../../lib/ai/aiStockPatternPhase20Types";
 import type { AiStocksMainTabId } from "../../../lib/ai/aiStocksPageHelpers";
-import { buildScannerChartOverlays } from "../../../lib/ai/scannerChartOverlayHelpers";
+import {
+  alignTrendlineToVisibleCandles,
+  buildScannerChartOverlays,
+  computeNonOverlappingLabelPositions,
+  selectChartDisplayCandles,
+} from "../../../lib/ai/scannerChartOverlayHelpers";
 
 interface ScannerSetupChartModalProps {
   symbol: string | null;
@@ -61,6 +66,7 @@ export function ScannerSetupChartModal({
   const [showBoxesAndSr, setShowBoxesAndSr] = useState(true);
   const [showRetestZone, setShowRetestZone] = useState(true);
   const [showSlTp, setShowSlTp] = useState(true);
+  const [viewMode, setViewMode] = useState<"full" | "focused">("full");
 
   useEffect(() => {
     if (!symbol) return;
@@ -116,7 +122,17 @@ export function ScannerSetupChartModal({
 
   const effectiveEval = fetchedEval ?? evaluatedRecord ?? null;
   const effectiveRetest = fetchedRetest ?? retestRecord ?? null;
-  const displayCandles = useMemo(() => candles.slice(-90), [candles]);
+  const displayCandles = useMemo(
+    () =>
+      selectChartDisplayCandles({
+        candles,
+        viewMode,
+        evaluatedRecord: effectiveEval,
+        retestRecord: effectiveRetest,
+        activeTab,
+      }),
+    [candles, viewMode, effectiveEval, effectiveRetest, activeTab]
+  );
 
   const overlays = useMemo(
     () =>
@@ -326,6 +342,32 @@ export function ScannerSetupChartModal({
             >
               SL / Target
             </button>
+            <div className="inline-flex items-center rounded border border-slate-700/80 overflow-hidden ml-1">
+              <button
+                type="button"
+                data-testid="chart-view-mode-full"
+                onClick={() => setViewMode("full")}
+                className={`px-2 py-0.5 cursor-pointer ${
+                  viewMode === "full"
+                    ? "bg-cyan-500/20 text-cyan-200 font-semibold"
+                    : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Full History
+              </button>
+              <button
+                type="button"
+                data-testid="chart-view-mode-focused"
+                onClick={() => setViewMode("focused")}
+                className={`px-2 py-0.5 border-l border-slate-700/80 cursor-pointer ${
+                  viewMode === "focused"
+                    ? "bg-cyan-500/20 text-cyan-200 font-semibold"
+                    : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Focused Setup Window
+              </button>
+            </div>
           </div>
 
           {hoveredCandle && (
@@ -442,60 +484,102 @@ export function ScannerSetupChartModal({
               })}
 
               {/* Horizontal S/R, Breakout, SL, TP, Live lines */}
-              {overlays.horizontalLines.map((line) => {
-                if (
-                  (line.kind === "STOP_LOSS" || line.kind === "TARGET") &&
-                  !showSlTp
-                ) {
-                  return null;
-                }
-                if (
-                  (line.kind === "RESISTANCE" ||
-                    line.kind === "SUPPORT" ||
-                    line.kind === "IMPULSE_START") &&
-                  !showBoxesAndSr
-                ) {
-                  return null;
-                }
-                if (line.kind === "BREAKOUT" && !showRetestZone && !showBoxesAndSr) {
-                  return null;
-                }
-                const y = yAt(line.price);
-                const color =
-                  line.kind === "STOP_LOSS"
-                    ? "#f43f5e"
-                    : line.kind === "TARGET"
-                    ? "#10b981"
-                    : line.kind === "LIVE"
-                    ? "#22d3ee"
-                    : line.kind === "BREAKOUT"
-                    ? "#f59e0b"
-                    : line.kind === "RESISTANCE"
-                    ? "#38bdf8"
-                    : "#818cf8";
-                return (
-                  <g key={line.id}>
-                    <line
-                      x1={PAD_L}
-                      y1={y}
-                      x2={W - PAD_R}
-                      y2={y}
-                      stroke={color}
-                      strokeWidth={line.kind === "LIVE" ? 1.5 : 1.2}
-                      strokeDasharray={line.kind === "LIVE" ? "2 2" : "5 4"}
-                    />
-                    <text
-                      x={PAD_L + 4}
-                      y={y - 3}
-                      fill={color}
-                      fontSize="10"
-                      fontWeight="600"
-                    >
-                      {line.label}: {line.price.toFixed(2)}
-                    </text>
-                  </g>
+              {(() => {
+                const visibleLines = overlays.horizontalLines.filter((line) => {
+                  if (
+                    (line.kind === "STOP_LOSS" || line.kind === "TARGET") &&
+                    !showSlTp
+                  ) {
+                    return false;
+                  }
+                  if (
+                    (line.kind === "RESISTANCE" ||
+                      line.kind === "SUPPORT" ||
+                      line.kind === "IMPULSE_START") &&
+                    !showBoxesAndSr
+                  ) {
+                    return false;
+                  }
+                  if (
+                    line.kind === "BREAKOUT" &&
+                    !showRetestZone &&
+                    !showBoxesAndSr
+                  ) {
+                    return false;
+                  }
+                  return true;
+                });
+
+                const labelYById = computeNonOverlappingLabelPositions(
+                  visibleLines.map((l) => ({ id: l.id, rawY: yAt(l.price) })),
+                  PAD_T + 10,
+                  PAD_T + PRICE_H - 6,
+                  15
                 );
-              })}
+
+                return visibleLines.map((line) => {
+                  const rawY = yAt(line.price);
+                  const labelY = labelYById[line.id] ?? rawY;
+                  const color =
+                    line.kind === "STOP_LOSS"
+                      ? "#f43f5e"
+                      : line.kind === "TARGET"
+                      ? "#10b981"
+                      : line.kind === "LIVE"
+                      ? "#22d3ee"
+                      : line.kind === "BREAKOUT"
+                      ? "#f59e0b"
+                      : line.kind === "RESISTANCE"
+                      ? "#38bdf8"
+                      : "#818cf8";
+                  const labelText = `${line.label}: ${line.price.toFixed(2)}`;
+                  const pillW = Math.max(78, labelText.length * 5.8 + 12);
+                  return (
+                    <g key={line.id}>
+                      <line
+                        x1={PAD_L}
+                        y1={rawY}
+                        x2={W - PAD_R}
+                        y2={rawY}
+                        stroke={color}
+                        strokeWidth={line.kind === "LIVE" ? 1.5 : 1.2}
+                        strokeDasharray={line.kind === "LIVE" ? "2 2" : "5 4"}
+                      />
+                      {Math.abs(labelY - rawY) > 4 && (
+                        <line
+                          x1={PAD_L + 4}
+                          y1={rawY}
+                          x2={PAD_L + 8}
+                          y2={labelY}
+                          stroke={color}
+                          strokeWidth="1"
+                          strokeOpacity="0.65"
+                        />
+                      )}
+                      <rect
+                        x={PAD_L + 4}
+                        y={labelY - 7}
+                        width={pillW}
+                        height={14}
+                        rx="3"
+                        fill="rgba(9, 15, 29, 0.9)"
+                        stroke={color}
+                        strokeOpacity="0.45"
+                        strokeWidth="0.8"
+                      />
+                      <text
+                        x={PAD_L + 10}
+                        y={labelY + 3.2}
+                        fill={color}
+                        fontSize="9.5"
+                        fontWeight="600"
+                      >
+                        {labelText}
+                      </text>
+                    </g>
+                  );
+                });
+              })()}
 
               {/* Candlesticks + Volume Bars */}
               {displayCandles.map((c, idx) => {
@@ -556,10 +640,14 @@ export function ScannerSetupChartModal({
               {/* Diagonal Descending Trendlines + Touchpoints */}
               {showTrendlines &&
                 overlays.trendlines.map((tl) => {
-                  const x1 = xAt(findNearestIdx(tl.startTimestampIso));
-                  const y1 = yAt(tl.startPrice);
-                  const x2 = xAt(findNearestIdx(tl.endTimestampIso));
-                  const y2 = yAt(tl.endPrice);
+                  const aligned = alignTrendlineToVisibleCandles(
+                    displayCandles,
+                    tl
+                  );
+                  const x1 = xAt(aligned.startIdx);
+                  const y1 = yAt(aligned.startPrice);
+                  const x2 = xAt(aligned.endIdx);
+                  const y2 = yAt(aligned.endPrice);
                   return (
                     <g key={tl.id}>
                       <line
@@ -570,10 +658,10 @@ export function ScannerSetupChartModal({
                         stroke="#2dd4bf"
                         strokeWidth="2"
                       />
-                      {tl.touchpoints.map((tp, tIdx) => (
+                      {aligned.alignedTouchpoints.map((tp, tIdx) => (
                         <circle
                           key={`${tl.id}-tp-${tIdx}`}
-                          cx={xAt(findNearestIdx(tp.timestampIso))}
+                          cx={xAt(tp.idx)}
                           cy={yAt(tp.price)}
                           r="4"
                           fill="#14b8a6"
@@ -604,3 +692,4 @@ export function ScannerSetupChartModal({
     </div>
   );
 }
+

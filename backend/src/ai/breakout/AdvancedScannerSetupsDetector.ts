@@ -298,7 +298,7 @@ export function detectFundamentalRangeBox(params: {
     | "At Support Zone"
     | "Inside Range"
     | "Near Resistance / Breakout" =
-    refPrice <= bestBox.support * 1.012
+    refPrice <= bestBox.support * 1.015
       ? "At Support Zone"
       : refPrice >= bestBox.resistance * 0.985
       ? "Near Resistance / Breakout"

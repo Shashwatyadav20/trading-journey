@@ -39,6 +39,253 @@ export interface DiagonalTrendlineOverlay {
   touchpoints: Array<{ timestampIso: string; price: number }>;
 }
 
+export interface AlignedDiagonalTrendlineOverlay
+  extends DiagonalTrendlineOverlay {
+  startIdx: number;
+  endIdx: number;
+  alignedTouchpoints: Array<{ idx: number; timestampIso: string; price: number }>;
+}
+
+export function alignTrendlineToVisibleCandles(
+  candles: Phase20OhlcvCandle[],
+  tl: DiagonalTrendlineOverlay
+): AlignedDiagonalTrendlineOverlay {
+  if (candles.length === 0) {
+    return {
+      ...tl,
+      startIdx: 0,
+      endIdx: 0,
+      alignedTouchpoints: [],
+    };
+  }
+
+  const firstMs = Date.parse(candles[0].timestampIso);
+  const lastMs = Date.parse(candles[candles.length - 1].timestampIso);
+
+  const findClosestIdx = (iso: string): number => {
+    const target = Date.parse(iso);
+    if (!Number.isFinite(target)) return 0;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < candles.length; i++) {
+      const diff = Math.abs(Date.parse(candles[i].timestampIso) - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  const snapToSwingHigh = (
+    rawIdx: number,
+    expectedPrice: number
+  ): { idx: number; price: number } => {
+    let bestIdx = Math.max(0, Math.min(candles.length - 1, rawIdx));
+    let bestDiff = Math.abs(candles[bestIdx].high - expectedPrice);
+    for (const candidate of [rawIdx - 1, rawIdx, rawIdx + 1]) {
+      if (candidate < 0 || candidate >= candles.length) continue;
+      const diff = Math.abs(candles[candidate].high - expectedPrice);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = candidate;
+      }
+    }
+    const relDiff = bestDiff / Math.max(0.01, expectedPrice);
+    if (relDiff <= 0.035) {
+      return { idx: bestIdx, price: candles[bestIdx].high };
+    }
+    return { idx: rawIdx, price: expectedPrice };
+  };
+
+  const endMsRaw = Date.parse(tl.endTimestampIso);
+  const endIdx =
+    Number.isFinite(endMsRaw) && Number.isFinite(lastMs) && endMsRaw >= lastMs
+      ? candles.length - 1
+      : findClosestIdx(tl.endTimestampIso);
+
+  const startMsRaw = Date.parse(tl.startTimestampIso);
+  let startIdx = 0;
+  let startPrice = tl.startPrice;
+  let startTimestampIso = candles[0].timestampIso;
+
+  if (
+    Number.isFinite(startMsRaw) &&
+    Number.isFinite(firstMs) &&
+    Number.isFinite(endMsRaw) &&
+    startMsRaw < firstMs &&
+    endMsRaw > startMsRaw
+  ) {
+    const frac = Math.max(
+      0,
+      Math.min(1, (firstMs - startMsRaw) / (endMsRaw - startMsRaw))
+    );
+    startIdx = 0;
+    startPrice =
+      Math.round((tl.startPrice + (tl.endPrice - tl.startPrice) * frac) * 100) /
+      100;
+    startTimestampIso = candles[0].timestampIso;
+  } else {
+    const rawStartIdx = findClosestIdx(tl.startTimestampIso);
+    const snapped = snapToSwingHigh(rawStartIdx, tl.startPrice);
+    startIdx = snapped.idx;
+    startPrice = snapped.price;
+    startTimestampIso = candles[startIdx].timestampIso;
+  }
+
+  const finalEndIdx = Math.max(startIdx, endIdx);
+  const seenTpIdx = new Set<number>();
+  const alignedTouchpoints: Array<{
+    idx: number;
+    timestampIso: string;
+    price: number;
+  }> = [];
+
+  for (const tp of tl.touchpoints) {
+    const tpMs = Date.parse(tp.timestampIso);
+    if (
+      Number.isFinite(tpMs) &&
+      Number.isFinite(firstMs) &&
+      Number.isFinite(lastMs) &&
+      (tpMs < firstMs - 2 * 3600_000 || tpMs > lastMs + 2 * 3600_000)
+    ) {
+      continue;
+    }
+    const rawIdx = findClosestIdx(tp.timestampIso);
+    const snapped = snapToSwingHigh(rawIdx, tp.price);
+    if (seenTpIdx.has(snapped.idx)) continue;
+    seenTpIdx.add(snapped.idx);
+    alignedTouchpoints.push({
+      idx: snapped.idx,
+      timestampIso: candles[snapped.idx].timestampIso,
+      price: snapped.price,
+    });
+  }
+
+  return {
+    ...tl,
+    startIdx,
+    endIdx: finalEndIdx,
+    startTimestampIso,
+    startPrice,
+    endTimestampIso: candles[finalEndIdx].timestampIso,
+    touchpoints: alignedTouchpoints.map(({ timestampIso, price }) => ({
+      timestampIso,
+      price,
+    })),
+    alignedTouchpoints,
+  };
+}
+
+export function computeNonOverlappingLabelPositions(
+  items: Array<{ id: string; rawY: number }>,
+  minY: number,
+  maxY: number,
+  minGapPx = 15
+): Record<string, number> {
+  if (items.length === 0) return {};
+  const lo = Math.min(minY, maxY);
+  const hi = Math.max(minY, maxY);
+
+  const sorted = items
+    .map((item) => ({
+      id: item.id,
+      y: Math.max(lo, Math.min(hi, item.rawY)),
+    }))
+    .sort((a, b) => (a.y !== b.y ? a.y - b.y : a.id.localeCompare(b.id)));
+
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].y - sorted[i - 1].y < minGapPx) {
+      sorted[i].y = sorted[i - 1].y + minGapPx;
+    }
+  }
+
+  if (sorted[sorted.length - 1].y > hi) {
+    sorted[sorted.length - 1].y = hi;
+    for (let i = sorted.length - 2; i >= 0; i--) {
+      if (sorted[i + 1].y - sorted[i].y < minGapPx) {
+        sorted[i].y = sorted[i + 1].y - minGapPx;
+      }
+    }
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].y < lo) sorted[i].y = lo;
+    }
+  }
+
+  const out: Record<string, number> = {};
+  for (const item of sorted) {
+    out[item.id] = Math.round(item.y * 10) / 10;
+  }
+  return out;
+}
+
+export function selectChartDisplayCandles(params: {
+  candles: Phase20OhlcvCandle[];
+  viewMode: "full" | "focused";
+  evaluatedRecord?: Phase20EvaluatedStockPatternRecord | null;
+  retestRecord?: BreakoutRetestLifecycleRecord | null;
+  activeTab?: AiStocksMainTabId;
+}): Phase20OhlcvCandle[] {
+  const { candles, viewMode, evaluatedRecord, retestRecord, activeTab } = params;
+  if (candles.length === 0) return [];
+  if (viewMode === "full") {
+    return candles.slice(-140);
+  }
+
+  const tlStart = evaluatedRecord?.longTrendlineBreakout?.trendlineOverlay?.startTimestampIso;
+  const impTlStart =
+    evaluatedRecord?.impulse4hTrendline15m?.impulseStartTimestampIso ??
+    evaluatedRecord?.impulse4hTrendline15m?.trendlineOverlay?.startTimestampIso;
+  const consStart = evaluatedRecord?.consolidation?.consolidationStartTimestampIso;
+  const retestStart =
+    retestRecord?.breakoutConfirmedAtIso ??
+    evaluatedRecord?.retestLifecycle?.breakoutConfirmedAtIso;
+  const impStart = evaluatedRecord?.bullishImpulse?.impulseStartTimestampIso;
+
+  let anchorIso: string | null = null;
+  if (activeTab === "long_trendline_breakout") {
+    anchorIso = tlStart ?? null;
+  } else if (activeTab === "impulse_4h_trendline") {
+    anchorIso = impTlStart ?? null;
+  } else if (activeTab === "consolidation") {
+    anchorIso = consStart ?? impStart ?? null;
+  } else if (activeTab === "waiting_for_retest") {
+    anchorIso = retestStart ?? null;
+  } else if (activeTab === "impulse_move") {
+    anchorIso = impStart ?? null;
+  } else if (activeTab === "fundamental_range_box") {
+    const days = evaluatedRecord?.fundamentalRangeBox?.tradingDaysInBox || 20;
+    const focusedLen = Math.min(70, Math.max(35, days * 2 + 8));
+    return candles.slice(-focusedLen);
+  } else {
+    anchorIso = tlStart ?? impTlStart ?? consStart ?? retestStart ?? impStart ?? null;
+  }
+
+  if (!anchorIso) {
+    return candles.slice(-45);
+  }
+
+  const anchorMs = Date.parse(anchorIso);
+  if (!Number.isFinite(anchorMs)) {
+    return candles.slice(-45);
+  }
+
+  let anchorIdx = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < candles.length; i++) {
+    const diff = Math.abs(Date.parse(candles[i].timestampIso) - anchorMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      anchorIdx = i;
+    }
+  }
+
+  const paddedStart = Math.max(0, anchorIdx - 6);
+  const minWindowStart = Math.max(0, candles.length - 35);
+  const finalStart = Math.min(paddedStart, minWindowStart);
+  return candles.slice(finalStart);
+}
+
 export interface ScannerChartOverlayGeometry {
   horizontalLines: HorizontalLineOverlay[];
   boxes: BoxOverlay[];
@@ -209,15 +456,17 @@ export function buildScannerChartOverlays(params: {
     (activeTab === "long_trendline_breakout" || !activeTab)
   ) {
     if (tl.trendlineOverlay) {
-      trendlines.push({
-        id: "long-trendline",
-        label: `${tl.trendlineSpanDays}D Descending Trendline`,
-        startTimestampIso: tl.trendlineOverlay.startTimestampIso,
-        startPrice: tl.trendlineOverlay.startPrice,
-        endTimestampIso: tl.trendlineOverlay.endTimestampIso,
-        endPrice: tl.trendlineOverlay.endPrice,
-        touchpoints: tl.trendlineOverlay.touchpoints,
-      });
+      trendlines.push(
+        alignTrendlineToVisibleCandles(candles, {
+          id: "long-trendline",
+          label: `${tl.trendlineSpanDays}D Descending Trendline`,
+          startTimestampIso: tl.trendlineOverlay.startTimestampIso,
+          startPrice: tl.trendlineOverlay.startPrice,
+          endTimestampIso: tl.trendlineOverlay.endTimestampIso,
+          endPrice: tl.trendlineOverlay.endPrice,
+          touchpoints: tl.trendlineOverlay.touchpoints,
+        })
+      );
     }
     if (tl.trendlineBreakoutLevel !== null && tl.trendlineBreakoutLevel > 0) {
       horizontalLines.push({
@@ -252,15 +501,17 @@ export function buildScannerChartOverlays(params: {
     (activeTab === "impulse_4h_trendline" || !activeTab)
   ) {
     if (impTl.trendlineOverlay) {
-      trendlines.push({
-        id: "impulse-4h-trendline",
-        label: `${impTl.pullbackCandles}-Bar 4H Pullback Trendline`,
-        startTimestampIso: impTl.trendlineOverlay.startTimestampIso,
-        startPrice: impTl.trendlineOverlay.startPrice,
-        endTimestampIso: impTl.trendlineOverlay.endTimestampIso,
-        endPrice: impTl.trendlineOverlay.endPrice,
-        touchpoints: impTl.trendlineOverlay.touchpoints,
-      });
+      trendlines.push(
+        alignTrendlineToVisibleCandles(candles, {
+          id: "impulse-4h-trendline",
+          label: `${impTl.pullbackCandles}-Bar 4H Pullback Trendline`,
+          startTimestampIso: impTl.trendlineOverlay.startTimestampIso,
+          startPrice: impTl.trendlineOverlay.startPrice,
+          endTimestampIso: impTl.trendlineOverlay.endTimestampIso,
+          endPrice: impTl.trendlineOverlay.endPrice,
+          touchpoints: impTl.trendlineOverlay.touchpoints,
+        })
+      );
     }
     if (impTl.trendlineTriggerPrice !== null && impTl.trendlineTriggerPrice > 0) {
       horizontalLines.push({

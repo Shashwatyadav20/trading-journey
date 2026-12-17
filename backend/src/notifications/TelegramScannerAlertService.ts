@@ -47,8 +47,15 @@ function fmtInr(v: number | null | undefined): string {
 function fmtFundLine(f: FundamentalMetricsSnapshot | null | undefined): string {
   if (!f) return "";
   const parts: string[] = [];
-  if (f.marketCapCr !== null && Number.isFinite(f.marketCapCr)) {
-    parts.push(`MCap ₹${Math.round(f.marketCapCr).toLocaleString("en-IN")} Cr`);
+  const mcapCr =
+    f.marketCapCr ??
+    (f.marketCapInr !== null &&
+    f.marketCapInr !== undefined &&
+    Number.isFinite(f.marketCapInr)
+      ? Math.round((f.marketCapInr / 1e7) * 100) / 100
+      : null);
+  if (mcapCr !== null && Number.isFinite(mcapCr)) {
+    parts.push(`MCap ₹${Math.round(mcapCr).toLocaleString("en-IN")} Cr`);
   }
   const pe = f.peRatio ?? f.trailingPE ?? f.forwardPE;
   if (pe !== null && Number.isFinite(pe)) {
@@ -104,6 +111,10 @@ export class TelegramScannerAlertService {
   public getStatus() {
     return {
       configured: this.isConfiguredFn(),
+      envConfigured: {
+        botTokenSet: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+        chatIdSet: Boolean(process.env.TELEGRAM_CHAT_ID?.trim()),
+      },
       sentCount: this.sentCount,
       skippedDuplicateCount: this.skippedDuplicateCount,
       failedCount: this.failedCount,

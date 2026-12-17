@@ -637,4 +637,91 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     const impCards = selectQualifiedImpulseMoves({ scannerSnapshot: snap });
     expect(impCards.map((c) => c.symbol)).toEqual(["IMP_1000CR"]);
   });
+
+  it("6. Classifies <= 1.5% above Range Box Support as At Support Zone and dispatches deduplicated SUPPORT_TOUCH Telegram alert", async () => {
+    const rangeBars: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d < 20; d++) {
+      const isSup = d % 5 === 0;
+      const isRes = d % 5 === 2;
+      rangeBars.push(
+        dayBar(
+          d,
+          208,
+          isRes ? 220 : 215,
+          isSup ? 200 : 204,
+          isRes ? 218 : isSup ? 202 : 210,
+          90_000
+        )
+      );
+    }
+    // Verify 1.4% above support (202.8 vs 200) is classified At Support Zone
+    const detectedAt14Pct = detectFundamentalRangeBox({
+      candles: rangeBars,
+      currentPrice: 202.8,
+      fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 22_000 },
+    });
+    expect(detectedAt14Pct.qualified).toBe(true);
+    expect(detectedAt14Pct.rangeZoneStatus).toBe("At Support Zone");
+
+    const dispatched: Array<{ text: string; eventType?: string }> = [];
+    const tg = new TelegramScannerAlertService({
+      isConfiguredFn: () => true,
+      sendFn: async (text, ctx) => {
+        dispatched.push({ text, eventType: ctx.eventType });
+        return { sent: true };
+      },
+    });
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      lifecycleManager: new BreakoutRetestLifecycleManager(),
+      telegramAlertService: tg,
+      autoPaperTradeEnabled: false,
+    });
+
+    const evalIso = rangeBars[rangeBars.length - 1].timestampIso;
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "RANGE_SUP_TEST",
+        companyName: "Range Support Co",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 202.8,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: rangeBars,
+        fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 22_000 },
+      },
+      evalIso
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0].eventType).toBe("SUPPORT_TOUCH");
+    expect(dispatched[0].text).toContain("RANGE_SUP_TEST");
+    expect(dispatched[0].text).toContain("Support:");
+    expect(dispatched[0].text).toContain("Resistance:");
+    expect(dispatched[0].text).toContain("MCap");
+    expect(dispatched[0].text).toContain("P/E");
+    expect(dispatched[0].text).toContain("YoY Growth");
+
+    // Repeat evaluation at same support within cooldown -> deduped
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "RANGE_SUP_TEST",
+        companyName: "Range Support Co",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 202.5,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: rangeBars,
+        fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 22_000 },
+      },
+      new Date(Date.parse(evalIso) + 60_000).toISOString()
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(dispatched).toHaveLength(1);
+    expect(tg.getStatus().skippedDuplicateCount).toBe(1);
+  });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildScannerChartOverlays } from "../../../../lib/ai/scannerChartOverlayHelpers";
+import {
+  alignTrendlineToVisibleCandles,
+  buildScannerChartOverlays,
+  computeNonOverlappingLabelPositions,
+  selectChartDisplayCandles,
+} from "../../../../lib/ai/scannerChartOverlayHelpers";
 import {
   detectLongTrendlineBreakout,
   detectImpulse4hTrendline15m,
@@ -176,4 +181,77 @@ describe("Phase 26.2.144 — Annotated Scanner Setup Chart Overlays", () => {
       impOverlays.horizontalLines.some((l) => l.kind === "TARGET")
     ).toBe(true);
   });
+
+  it("4. Snaps trendline anchors/touchpoints to real candle highs, clips off-screen history, and supports full vs focused window", () => {
+    const bars: Phase20OhlcvCandle[] = [];
+    for (let i = 0; i < 160; i++) {
+      const high = i === 30 ? 500 : i === 95 ? 460 : i === 130 ? 430 : 410;
+      bars.push(h4Bar(i, high - 8, high, high - 12, high - 4, 80_000));
+    }
+    const visible = selectChartDisplayCandles({
+      candles: bars,
+      viewMode: "full",
+    });
+    expect(visible).toHaveLength(140); // bars 20..159
+
+    const aligned = alignTrendlineToVisibleCandles(bars.slice(-60), {
+      id: "tl-test",
+      label: "Test TL",
+      startTimestampIso: bars[30].timestampIso,
+      startPrice: 500,
+      endTimestampIso: new Date(Date.parse(bars[159].timestampIso) + 4 * 3600_000).toISOString(),
+      endPrice: 410,
+      touchpoints: [
+        { timestampIso: bars[30].timestampIso, price: 500 },
+        { timestampIso: bars[130].timestampIso, price: 428.5 },
+      ],
+    });
+    // Left-clipped start point at bar 30 interpolates smoothly to visible index 0
+    expect(aligned.startIdx).toBe(0);
+    expect(aligned.startPrice).toBeLessThan(500);
+    expect(aligned.endIdx).toBe(59);
+    // Off-screen bar 30 touchpoint is excluded, visible bar 130 snaps to exact candle high 430
+    expect(aligned.alignedTouchpoints).toHaveLength(1);
+    expect(aligned.alignedTouchpoints[0].price).toBe(430);
+    expect(aligned.alignedTouchpoints[0].idx).toBe(30);
+
+    const focused = selectChartDisplayCandles({
+      candles: bars,
+      viewMode: "focused",
+      activeTab: "long_trendline_breakout",
+      evaluatedRecord: {
+        symbol: "CREDITACC",
+        longTrendlineBreakout: {
+          trendlineOverlay: {
+            startTimestampIso: bars[110].timestampIso,
+          },
+        },
+      } as never,
+    });
+    expect(focused.length).toBeLessThan(65);
+    expect(focused.length).toBeGreaterThanOrEqual(35);
+  });
+
+  it("5. Separates overlapping horizontal price-line labels with >= 14px minimum spacing within bounds", () => {
+    const pos = computeNonOverlappingLabelPositions(
+      [
+        { id: "live", rawY: 120 },
+        { id: "trigger", rawY: 121 },
+        { id: "res", rawY: 123 },
+        { id: "tp", rawY: 125 },
+        { id: "sup", rawY: 260 },
+        { id: "sl", rawY: 262 },
+      ],
+      28,
+      277,
+      15
+    );
+    const ys = Object.values(pos).sort((a, b) => a - b);
+    for (let i = 1; i < ys.length; i++) {
+      expect(ys[i] - ys[i - 1]).toBeGreaterThanOrEqual(14);
+    }
+    expect(ys[0]).toBeGreaterThanOrEqual(28);
+    expect(ys[ys.length - 1]).toBeLessThanOrEqual(277);
+  });
 });
+

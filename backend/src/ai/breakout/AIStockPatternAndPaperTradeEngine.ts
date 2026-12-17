@@ -73,6 +73,7 @@ import {
   type EntryRejectionCode,
   type EntryRejectionDiagnostic,
   type FundamentalMetricsSnapshot,
+  type FundamentalRangeBoxResult,
   type Phase23UniverseTelemetry,
 } from "../../../../lib/ai/aiStockPatternPhase20Types";
 import {
@@ -3506,6 +3507,13 @@ export class AIStockPatternAndPaperTradeEngine {
               longTrendlineBreakout: updatedLongTl,
               impulse4hTrendline15m: updatedImpTl,
             });
+            const evalPrice = rec.ltp ?? rec.currentPrice ?? 0;
+            this.dispatchSupportTouchAlertIfEligible({
+              symbol: rec.symbol,
+              price: evalPrice,
+              rangeBox: updatedBox,
+              fundamentals: metrics,
+            });
             hydrated++;
           }
         })
@@ -3696,6 +3704,13 @@ export class AIStockPatternAndPaperTradeEngine {
                 impulse4hTrendline15m: updatedImpulse4hTrendline,
                 fundamentalRangeBox: updatedRangeBox,
                 longTrendlineBreakout: updatedLongTrendline,
+              });
+              this.dispatchSupportTouchAlertIfEligible({
+                symbol: sym,
+                price: livePrice,
+                rangeBox: updatedRangeBox,
+                fundamentals: existingEval.fundamentals ?? null,
+                nowMs,
               });
             }
 
@@ -5789,29 +5804,13 @@ export class AIStockPatternAndPaperTradeEngine {
       recordWithoutLifecycle.ltp ?? recordWithoutLifecycle.currentPrice ?? 0;
     const refNowMs = Date.parse(prep.referenceNowIso) || Date.now();
 
-    if (
-      recordWithoutLifecycle.fundamentalRangeBox?.qualified &&
-      recordWithoutLifecycle.fundamentalRangeBox.rangeZoneStatus ===
-        "At Support Zone" &&
-      recordWithoutLifecycle.fundamentalRangeBox.supportPrice &&
-      liveOrEvalPrice > 0
-    ) {
-      void this.telegramAlerts
-        .sendScannerAlertAsync({
-          eventType: "SUPPORT_TOUCH",
-          symbol: prep.symbol,
-          strategy: "Fundamental Range Box",
-          price: liveOrEvalPrice,
-          level: recordWithoutLifecycle.fundamentalRangeBox.supportPrice,
-          resistancePrice:
-            recordWithoutLifecycle.fundamentalRangeBox.resistancePrice,
-          fundamentals:
-            recordWithoutLifecycle.fundamentalRangeBox.fundamentals ??
-            recordWithoutLifecycle.fundamentals,
-          nowMs: refNowMs,
-        })
-        .catch(() => undefined);
-    }
+    this.dispatchSupportTouchAlertIfEligible({
+      symbol: prep.symbol,
+      price: liveOrEvalPrice,
+      rangeBox: recordWithoutLifecycle.fundamentalRangeBox,
+      fundamentals: recordWithoutLifecycle.fundamentals,
+      nowMs: refNowMs,
+    });
 
     if (
       recordWithoutLifecycle.breakoutConfirmation.qualified ||
@@ -6551,6 +6550,44 @@ export class AIStockPatternAndPaperTradeEngine {
   public getAllEvaluatedStocks(): Phase20EvaluatedStockPatternRecord[] {
     this.ensureLazyPreloaded();
     return Array.from(this.evaluatedBySymbol.values());
+  }
+
+  private dispatchSupportTouchAlertIfEligible(params: {
+    symbol: string;
+    price: number;
+    rangeBox: FundamentalRangeBoxResult | null | undefined;
+    fundamentals?: FundamentalMetricsSnapshot | null;
+    nowMs?: number;
+  }): void {
+    const { symbol, price, rangeBox, fundamentals, nowMs } = params;
+    if (
+      !rangeBox?.qualified ||
+      rangeBox.supportPrice === null ||
+      !Number.isFinite(rangeBox.supportPrice) ||
+      rangeBox.supportPrice <= 0 ||
+      !Number.isFinite(price) ||
+      price <= 0
+    ) {
+      return;
+    }
+    const withinSupportZone =
+      rangeBox.rangeZoneStatus === "At Support Zone" ||
+      price <= rangeBox.supportPrice * 1.015;
+    if (!withinSupportZone) {
+      return;
+    }
+    void this.telegramAlerts
+      .sendScannerAlertAsync({
+        eventType: "SUPPORT_TOUCH",
+        symbol,
+        strategy: "Fundamental Range Box",
+        price,
+        level: rangeBox.supportPrice,
+        resistancePrice: rangeBox.resistancePrice,
+        fundamentals: rangeBox.fundamentals ?? fundamentals ?? null,
+        nowMs: nowMs ?? Date.now(),
+      })
+      .catch(() => undefined);
   }
 
   /**
