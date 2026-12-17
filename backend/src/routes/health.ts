@@ -114,6 +114,40 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       safetyInvariants: snap.safetyInvariants,
     });
   });
+
+  /**
+   * Read-only Telegram notification status endpoint on Render.
+   * Never exposes bot tokens, chat IDs, or DB credentials.
+   */
+  fastify.get('/api/notifications/telegram/status', async (_request, reply) => {
+    const [
+      { automatedBreakoutPaperTradingEngine },
+      { telegramScannerAlertService },
+      { isTelegramConfigured },
+    ] = await Promise.all([
+      import('../paper/AutomatedBreakoutPaperTradingEngine'),
+      import('../notifications/TelegramScannerAlertService'),
+      import('../alerts/telegram/TelegramClient'),
+    ]);
+
+    await automatedBreakoutPaperTradingEngine.syncPersistedControlStateAsync({
+      force: true,
+    });
+    const snap = automatedBreakoutPaperTradingEngine.getSnapshot();
+
+    return reply.send({
+      ok: true,
+      telegramConfigured: isTelegramConfigured(),
+      configured: snap.telegramStatus?.configured ?? isTelegramConfigured(),
+      totalSentCount: snap.telegramStatus?.totalSentCount ?? 0,
+      totalFailedCount: snap.telegramStatus?.totalFailedCount ?? 0,
+      lastAlertDeliveredAtIso: snap.telegramStatus?.lastAlertDeliveredAtIso ?? null,
+      lastAttemptAtIso: snap.telegramStatus?.lastAttemptAtIso ?? null,
+      lastDeliveryError: snap.telegramStatus?.lastDeliveryError ?? null,
+      telegramStatus: snap.telegramStatus ?? null,
+      scannerTelegram: telegramScannerAlertService.getStatus(),
+    });
+  });
 };
 
 export default healthRoutes;

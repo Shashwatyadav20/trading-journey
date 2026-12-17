@@ -15,6 +15,7 @@ import {
   isTelegramConfigured,
   sendTelegramMessage,
 } from "../alerts/telegram/TelegramClient";
+import { automatedBreakoutPaperTradingEngine } from "../paper/AutomatedBreakoutPaperTradingEngine";
 
 export function buildAIBreakoutRoutes(
   engine: AIBreakoutLifecycleEngine = aiBreakoutLifecycleEngine,
@@ -431,6 +432,14 @@ export function buildAIBreakoutRoutes(
           persistedTradeId: "TEST-CONNECTIVITY-ONLY",
           eventType: "CONTROLLED_TEST_EVENT",
         });
+        automatedBreakoutPaperTradingEngine.recordExternalTelegramDelivery({
+          symbol: "ADOR",
+          eventType: "CONTROLLED_TEST_EVENT",
+          messageText,
+          sent: result.sent,
+          error: result.error ?? result.reason ?? null,
+          nowIso,
+        });
         return reply
           .status(result.sent ? 200 : result.blocked ? 403 : 503)
           .send({
@@ -440,6 +449,8 @@ export function buildAIBreakoutRoutes(
             blocked: Boolean(result.blocked),
             reason: result.reason ?? null,
             error: result.error ?? null,
+            telegramStatus:
+              automatedBreakoutPaperTradingEngine.getTelegramStatusSummary(),
             noTradeCreated: true,
           });
       }

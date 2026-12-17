@@ -3579,6 +3579,39 @@ export class AutomatedBreakoutPaperTradingEngine {
     };
   }
 
+  public recordExternalTelegramDelivery(params: {
+    symbol: string;
+    eventType?: Phase23TelegramAlertEventType;
+    messageText: string;
+    sent: boolean;
+    error?: string | null;
+    nowIso?: string;
+    dedupKey?: string;
+    tradeId?: string;
+    companyName?: string;
+  }): Phase23TelegramDeliveryRecord {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const cleanSym = params.symbol.trim().toUpperCase() || "ADOR";
+    const dedupKey = params.dedupKey ?? `TEST::${cleanSym}::${nowIso}`;
+    const record: Phase23TelegramDeliveryRecord = {
+      dedupKey,
+      tradeId: params.tradeId ?? "TEST-CONNECTIVITY-ONLY",
+      symbol: cleanSym,
+      companyName: params.companyName ?? cleanSym,
+      eventType: params.eventType ?? "CONTROLLED_TEST_EVENT",
+      messageText: params.messageText,
+      status: params.sent ? "SENT" : "FAILED",
+      attemptCount: 1,
+      firstAttemptAtIso: nowIso,
+      lastAttemptAtIso: nowIso,
+      deliveredAtIso: params.sent ? nowIso : null,
+      lastError: params.sent ? null : params.error ?? "Telegram delivery failed",
+    };
+    this.telegramDeliveriesByDedupKey.set(record.dedupKey, record);
+    this.persistState();
+    return record;
+  }
+
   public getTelegramStatusSummary(): Phase23TelegramStatusSummary {
     const configured = isTelegramConfigured();
     const records = Array.from(this.telegramDeliveriesByDedupKey.values());
@@ -3598,7 +3631,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     const latestError =
       latestAttempt && latestAttempt.status === "FAILED"
         ? latestAttempt.lastError
-        : failedRecords[0]?.lastError ?? null;
+        : null;
 
     return {
       status: configured ? "CONNECTED" : "DISCONNECTED",

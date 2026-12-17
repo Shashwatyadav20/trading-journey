@@ -724,4 +724,58 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     expect(dispatched).toHaveLength(1);
     expect(tg.getStatus().skippedDuplicateCount).toBe(1);
   });
+
+  it("7. recordExternalTelegramDelivery updates counts and clears stale lastDeliveryError once a newer delivery succeeds", () => {
+    const paperOps = new PaperTradingOperationsEngine({
+      autoRecoverOnInit: false,
+    });
+    const riskEngine = new CentralizedRiskManagementEngine({
+      paperEngine: paperOps,
+      autoLoadOnInit: false,
+      storage: {
+        loadState: () => null,
+        saveState: () => undefined,
+      } as never,
+    });
+    const autoPaper = new AutomatedBreakoutPaperTradingEngine({
+      paperOpsEngine: paperOps,
+      riskEngine,
+      autoPaperTradingEnabled: true,
+      entriesPaused: false,
+      storage: new InMemoryPhase15StorageAdapter(),
+    });
+
+    autoPaper.recordExternalTelegramDelivery({
+      symbol: "ADOR",
+      eventType: "CONTROLLED_TEST_EVENT",
+      messageText: "Old failed check",
+      sent: false,
+      error: "Telegram API HTTP error: 401 (Unauthorized)",
+      nowIso: "2026-12-16T08:58:44.000Z",
+    });
+
+    const failedSummary = autoPaper.getTelegramStatusSummary();
+    expect(failedSummary.totalFailedCount).toBe(1);
+    expect(failedSummary.totalSentCount).toBe(0);
+    expect(failedSummary.lastDeliveryError).toBe(
+      "Telegram API HTTP error: 401 (Unauthorized)"
+    );
+
+    autoPaper.recordExternalTelegramDelivery({
+      symbol: "ADOR",
+      eventType: "CONTROLLED_TEST_EVENT",
+      messageText: "Fresh successful test",
+      sent: true,
+      error: null,
+      nowIso: "2026-12-17T09:00:00.000Z",
+    });
+
+    const recoveredSummary = autoPaper.getTelegramStatusSummary();
+    expect(recoveredSummary.totalFailedCount).toBe(1);
+    expect(recoveredSummary.totalSentCount).toBe(1);
+    expect(recoveredSummary.lastAlertDeliveredAtIso).toBe(
+      "2026-12-17T09:00:00.000Z"
+    );
+    expect(recoveredSummary.lastDeliveryError).toBeNull();
+  });
 });

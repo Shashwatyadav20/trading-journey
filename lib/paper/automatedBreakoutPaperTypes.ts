@@ -328,7 +328,8 @@ export type Phase23TelegramAlertEventType =
   | "TAKE_PROFIT_HIT"
   | "STOP_LOSS_HIT"
   | "MANUAL_EXIT"
-  | "RISK_EXIT";
+  | "RISK_EXIT"
+  | "CONTROLLED_TEST_EVENT";
 
 export interface Phase23TelegramDeliveryRecord {
   dedupKey: string;
