@@ -103,6 +103,10 @@ export interface Phase15BreakoutSignalCandidate {
   entryPriceSource?: string | null;
   /** Completed confirmation candle timestamp */
   confirmationTimestampIso: string;
+  /** Live market quote timestamp (used for freshness checks when available; falls back to confirmationTimestampIso) */
+  quoteTimestampIso?: string | null;
+  /** Snapshot market data timestamp (fallback before confirmationTimestampIso) */
+  dataTimestampIso?: string | null;
   candleCompleted: boolean;
   volumeConfirmed: boolean;
   volumeRatio?: number | null;

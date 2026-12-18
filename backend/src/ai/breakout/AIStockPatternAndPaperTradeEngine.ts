@@ -4597,6 +4597,8 @@ export class AIStockPatternAndPaperTradeEngine {
           executionPrice: canonicalExecPrice,
           entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
           confirmationTimestampIso: confTs,
+          quoteTimestampIso: input.quoteTimestampIso ?? input.dataTimestampIso ?? null,
+          dataTimestampIso: input.dataTimestampIso ?? input.quoteTimestampIso ?? null,
           candleCompleted:
             breakoutConfirmation.breakoutCandle?.isComplete ?? true,
           volumeConfirmed: breakoutConfirmation.volumeConfirmed,
@@ -5594,6 +5596,10 @@ export class AIStockPatternAndPaperTradeEngine {
             executionPrice: retestEntryPrice,
             entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
             confirmationTimestampIso: retestTs,
+            quoteTimestampIso:
+              prep.input.quoteTimestampIso ?? prep.input.dataTimestampIso ?? null,
+            dataTimestampIso:
+              prep.input.dataTimestampIso ?? prep.input.quoteTimestampIso ?? null,
             candleCompleted: retestCandle?.isComplete ?? true,
             volumeConfirmed: eitherVolumeConfirmed,
             volumeRatio: effectiveVolumeRatio,
@@ -5770,6 +5776,10 @@ export class AIStockPatternAndPaperTradeEngine {
           executionPrice: entryPrice,
           entryPriceSource: "COMPLETED_BREAKOUT_CANDLE_CLOSE",
           confirmationTimestampIso: prep.referenceNowIso,
+          quoteTimestampIso:
+            prep.input.quoteTimestampIso ?? prep.input.dataTimestampIso ?? null,
+          dataTimestampIso:
+            prep.input.dataTimestampIso ?? prep.input.quoteTimestampIso ?? null,
           candleCompleted: true,
           volumeConfirmed: volRatio >= 1.2,
           volumeRatio: volRatio,

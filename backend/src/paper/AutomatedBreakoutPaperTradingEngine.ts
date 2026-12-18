@@ -1265,6 +1265,29 @@ export class AutomatedBreakoutPaperTradingEngine {
     return null;
   }
 
+  /**
+   * Resolves the effective market-data timestamp for risk freshness validation.
+   * Prefers live quote/snapshot timestamps so valid historical retest setups
+   * (where confirmationTimestampIso can be days old) are evaluated against fresh quotes.
+   */
+  private resolveEffectiveDataTimestampIso(
+    candidate: Phase15BreakoutSignalCandidate
+  ): string {
+    const quoteTs =
+      typeof candidate.quoteTimestampIso === "string" &&
+      candidate.quoteTimestampIso.trim().length > 0
+        ? candidate.quoteTimestampIso.trim()
+        : null;
+    if (quoteTs) return quoteTs;
+    const dataTs =
+      typeof candidate.dataTimestampIso === "string" &&
+      candidate.dataTimestampIso.trim().length > 0
+        ? candidate.dataTimestampIso.trim()
+        : null;
+    if (dataTs) return dataTs;
+    return candidate.confirmationTimestampIso;
+  }
+
   public async processBreakoutSignalAutomaticallyAsync(
     candidate: Phase15BreakoutSignalCandidate,
     nowIso?: string
@@ -1407,7 +1430,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       dataFreshness: candidate.dataFreshness,
       dataAgeSeconds: candidate.dataAgeSeconds,
       signalTimestampIso: referenceNowIso,
-      dataTimestampIso: candidate.confirmationTimestampIso,
+      dataTimestampIso: this.resolveEffectiveDataTimestampIso(candidate),
     });
     if (!riskEval.allowed) {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
@@ -1843,7 +1866,7 @@ export class AutomatedBreakoutPaperTradingEngine {
         dataFreshness: candidate.dataFreshness,
         dataAgeSeconds: candidate.dataAgeSeconds,
         signalTimestampIso: referenceNowIso,
-        dataTimestampIso: candidate.confirmationTimestampIso,
+        dataTimestampIso: this.resolveEffectiveDataTimestampIso(candidate),
       });
 
       this.recordLifecycleEvent({
@@ -1895,7 +1918,7 @@ export class AutomatedBreakoutPaperTradingEngine {
         dataFreshness: candidate.dataFreshness,
         dataAgeSeconds: candidate.dataAgeSeconds,
         signalTimestampIso: referenceNowIso,
-        dataTimestampIso: candidate.confirmationTimestampIso,
+        dataTimestampIso: this.resolveEffectiveDataTimestampIso(candidate),
       });
 
       if (!execResult.position) {
