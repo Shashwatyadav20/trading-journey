@@ -122,7 +122,7 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/api/notifications/telegram/status', async (_request, reply) => {
     const [
       { automatedBreakoutPaperTradingEngine },
-      { telegramScannerAlertService },
+      { mergeTelegramStatusSummary, telegramScannerAlertService },
       { isTelegramConfigured },
     ] = await Promise.all([
       import('../paper/AutomatedBreakoutPaperTradingEngine'),
@@ -134,18 +134,23 @@ const healthRoutes: FastifyPluginAsync = async (fastify) => {
       force: true,
     });
     const snap = automatedBreakoutPaperTradingEngine.getSnapshot();
+    const scannerStatus = telegramScannerAlertService.getStatus();
+    const mergedStatus = mergeTelegramStatusSummary(
+      snap.telegramStatus,
+      scannerStatus
+    );
 
     return reply.send({
       ok: true,
-      telegramConfigured: isTelegramConfigured(),
-      configured: snap.telegramStatus?.configured ?? isTelegramConfigured(),
-      totalSentCount: snap.telegramStatus?.totalSentCount ?? 0,
-      totalFailedCount: snap.telegramStatus?.totalFailedCount ?? 0,
-      lastAlertDeliveredAtIso: snap.telegramStatus?.lastAlertDeliveredAtIso ?? null,
-      lastAttemptAtIso: snap.telegramStatus?.lastAttemptAtIso ?? null,
-      lastDeliveryError: snap.telegramStatus?.lastDeliveryError ?? null,
-      telegramStatus: snap.telegramStatus ?? null,
-      scannerTelegram: telegramScannerAlertService.getStatus(),
+      telegramConfigured: mergedStatus.configured,
+      configured: mergedStatus.configured,
+      totalSentCount: mergedStatus.totalSentCount,
+      totalFailedCount: mergedStatus.totalFailedCount,
+      lastAlertDeliveredAtIso: mergedStatus.lastAlertDeliveredAtIso,
+      lastAttemptAtIso: mergedStatus.lastAttemptAtIso,
+      lastDeliveryError: mergedStatus.lastDeliveryError,
+      telegramStatus: mergedStatus,
+      scannerTelegram: scannerStatus,
     });
   });
 };

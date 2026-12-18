@@ -363,6 +363,7 @@ export async function handleAutoBreakoutPost(
       case "RETRY_FAILED_TELEGRAM_ALERTS": {
         const retryRes =
           await automatedBreakoutPaperTradingEngine.retryFailedTelegramAlerts();
+        await automatedBreakoutPaperTradingEngine.flushPersistenceAsync();
         return NextResponse.json({
           ok: true,
           ...retryRes,

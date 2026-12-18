@@ -12,7 +12,10 @@ import {
 } from "../AutomatedBreakoutPaperTradingEngine";
 import { PaperTradingOperationsEngine } from "../PaperTradingOperationsEngine";
 import { CentralizedRiskManagementEngine } from "../../risk/CentralizedRiskManagementEngine";
-import { TelegramScannerAlertService } from "../../notifications/TelegramScannerAlertService";
+import {
+  mergeTelegramStatusSummary,
+  TelegramScannerAlertService,
+} from "../../notifications/TelegramScannerAlertService";
 import { evaluateTelegramAlertEligibility } from "../../alerts/telegram/TelegramClient";
 import {
   detectFundamentalRangeBox,
@@ -847,5 +850,94 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
     expect(forwarded).toBe(1);
     expect(tg.getStatus().sentCount).toBe(1);
     expect(tg.getStatus().lastError).toBeNull();
+  });
+
+  it("9. Merges newer scanner deliveries cleanly and updates AutomatedBreakoutPaperTradingEngine to clear stale 401 lastDeliveryError", async () => {
+    const merged = mergeTelegramStatusSummary(
+      {
+        status: "CONNECTED",
+        configured: true,
+        lastAlertDeliveredAtIso: "2026-12-16T08:58:44.000Z",
+        lastAttemptAtIso: "2026-12-18T06:50:11.630Z",
+        lastDeliveryError: "Telegram API HTTP error: 401 (Unauthorized)",
+        totalSentCount: 2,
+        totalFailedCount: 5,
+      },
+      {
+        configured: true,
+        sentCount: 2,
+        lastSentAtIso: "2026-12-18T06:52:00.000Z",
+        lastError: null,
+      }
+    );
+    expect(merged.lastDeliveryError).toBeNull();
+    expect(merged.lastAlertDeliveredAtIso).toBe("2026-12-18T06:52:00.000Z");
+    expect(merged.totalSentCount).toBe(2);
+
+    const paperOps = new PaperTradingOperationsEngine({
+      autoRecoverOnInit: false,
+    });
+    const riskEngine = new CentralizedRiskManagementEngine({
+      paperEngine: paperOps,
+      autoLoadOnInit: false,
+      storage: {
+        loadState: () => null,
+        saveState: () => undefined,
+      } as never,
+    });
+    const autoPaper = new AutomatedBreakoutPaperTradingEngine({
+      paperOpsEngine: paperOps,
+      riskEngine,
+      autoPaperTradingEnabled: true,
+      entriesPaused: false,
+      storage: new InMemoryPhase15StorageAdapter(),
+    });
+    autoPaper.recordExternalTelegramDelivery({
+      symbol: "ADOR",
+      eventType: "CONTROLLED_TEST_EVENT",
+      messageText: "Earlier 401",
+      sent: false,
+      error: "Telegram API HTTP error: 401 (Unauthorized)",
+      nowIso: "2026-12-18T06:50:11.630Z",
+    });
+    expect(autoPaper.getTelegramStatusSummary().lastDeliveryError).toContain(
+      "401"
+    );
+
+    const tg = new TelegramScannerAlertService({
+      isConfiguredFn: () => true,
+      sendFn: async () => ({ sent: true }),
+    });
+    new AIStockPatternAndPaperTradeEngine({
+      autoPaperEngine: autoPaper,
+      paperOpsEngine: paperOps,
+      riskEngine,
+      lifecycleManager: new BreakoutRetestLifecycleManager(),
+      telegramAlertService: tg,
+      autoPaperTradeEnabled: false,
+    });
+
+    await tg.sendScannerAlertAsync({
+      eventType: "SUPPORT_TOUCH",
+      symbol: "HDFCBANK",
+      strategy: "Fundamental Range Box",
+      price: 864,
+      level: 862,
+      resistancePrice: 895,
+      fundamentals: STRONG_TREND_FUND,
+      nowMs: Date.parse("2026-12-18T06:52:00.000Z"),
+    });
+
+    const summaryAfter = autoPaper.getTelegramStatusSummary();
+    expect(summaryAfter.totalSentCount).toBe(1);
+    expect(summaryAfter.lastAlertDeliveredAtIso).toBe(
+      "2026-12-18T06:52:00.000Z"
+    );
+    expect(summaryAfter.lastDeliveryError).toBeNull();
+    expect(autoPaper.getSnapshot().safetyInvariants.liveTrading).toBe(false);
+    expect(autoPaper.getSnapshot().safetyInvariants.brokerExecution).toBe(
+      false
+    );
+    expect(autoPaper.getSnapshot().safetyInvariants.realBrokerOrders).toBe(0);
   });
 });

@@ -2660,6 +2660,20 @@ export class AIStockPatternAndPaperTradeEngine {
       options?.lifecycleManager ?? breakoutRetestLifecycleManager;
     this.telegramAlerts =
       options?.telegramAlertService ?? telegramScannerAlertService;
+    if (!this.telegramAlerts.hasOnDeliveredListener()) {
+      this.telegramAlerts.setOnDeliveredListener((info) => {
+        this.autoPaperEngine.recordExternalTelegramDelivery({
+          symbol: info.symbol,
+          eventType: "SCANNER_ALERT",
+          messageText: info.messageText,
+          sent: true,
+          error: null,
+          nowIso: info.deliveredAtIso,
+          dedupKey: `SCANNER::${info.symbol}::${info.eventType}::${info.deliveredAtIso}`,
+          tradeId: `SCANNER-${info.eventType}`,
+        });
+      });
+    }
     this.fetch15mCandlesFn =
       options?.fetch15mCandles ??
       ((symbol: string, nowMs: number) =>

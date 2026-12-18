@@ -7,6 +7,7 @@ import {
   type TelegramSendResult,
 } from "../alerts/telegram/TelegramClient";
 import type { FundamentalMetricsSnapshot } from "../../../lib/ai/aiStockPatternPhase20Types";
+import type { Phase23TelegramStatusSummary } from "../../../lib/paper/automatedBreakoutPaperTypes";
 
 export type ScannerTelegramEventType =
   | "SUPPORT_TOUCH"
@@ -71,6 +72,14 @@ function fmtFundLine(f: FundamentalMetricsSnapshot | null | undefined): string {
   return parts.length > 0 ? `\nFundamentals: ${parts.join(" | ")}` : "";
 }
 
+export interface ScannerTelegramDeliveredInfo {
+  symbol: string;
+  strategy: string;
+  eventType: ScannerTelegramEventType;
+  messageText: string;
+  deliveredAtIso: string;
+}
+
 export class TelegramScannerAlertService {
   private readonly cooldownByKey = new Map<string, number>();
   private readonly cooldownMs: number;
@@ -79,6 +88,8 @@ export class TelegramScannerAlertService {
     ctx: TelegramAlertContext
   ) => Promise<TelegramSendResult>;
   private readonly isConfiguredFn: () => boolean;
+  private onDeliveredFn: ((info: ScannerTelegramDeliveredInfo) => void) | null =
+    null;
   private sentCount = 0;
   private skippedDuplicateCount = 0;
   private failedCount = 0;
@@ -92,6 +103,7 @@ export class TelegramScannerAlertService {
       ctx: TelegramAlertContext
     ) => Promise<TelegramSendResult>;
     isConfiguredFn?: () => boolean;
+    onDelivered?: (info: ScannerTelegramDeliveredInfo) => void;
   }) {
     this.cooldownMs = options?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
     this.sendFn =
@@ -99,6 +111,17 @@ export class TelegramScannerAlertService {
       ((text, ctx) => sendTelegramMessage(text, ctx));
     this.isConfiguredFn =
       options?.isConfiguredFn ?? (() => isTelegramConfigured());
+    this.onDeliveredFn = options?.onDelivered ?? null;
+  }
+
+  public setOnDeliveredListener(
+    fn: ((info: ScannerTelegramDeliveredInfo) => void) | null
+  ): void {
+    this.onDeliveredFn = fn;
+  }
+
+  public hasOnDeliveredListener(): boolean {
+    return Boolean(this.onDeliveredFn);
   }
 
   public resetForTests(): void {
@@ -220,10 +243,22 @@ export class TelegramScannerAlertService {
 
     const res = await this.sendFn(text, ctx);
     if (res.sent) {
+      const deliveredAtIso = new Date(nowMs).toISOString();
       this.cooldownByKey.set(key, nowMs);
       this.sentCount += 1;
-      this.lastSentAtIso = new Date(nowMs).toISOString();
+      this.lastSentAtIso = deliveredAtIso;
       this.lastError = null;
+      try {
+        this.onDeliveredFn?.({
+          symbol: ctx.symbol ?? payload.symbol.trim().toUpperCase(),
+          strategy: payload.strategy,
+          eventType: payload.eventType,
+          messageText: text,
+          deliveredAtIso,
+        });
+      } catch {
+        // Non-fatal status listener error
+      }
       return { sent: true, deduped: false };
     }
 
@@ -251,3 +286,55 @@ export class TelegramScannerAlertService {
 }
 
 export const telegramScannerAlertService = new TelegramScannerAlertService();
+
+export interface ScannerTelegramStatusLike {
+  configured?: boolean;
+  sentCount?: number;
+  lastSentAtIso?: string | null;
+  lastError?: string | null;
+}
+
+export function mergeTelegramStatusSummary(
+  engineStatus: Phase23TelegramStatusSummary | null | undefined,
+  scannerStatus: ScannerTelegramStatusLike | null | undefined
+): Phase23TelegramStatusSummary {
+  const scannerSentIso = scannerStatus?.lastSentAtIso ?? null;
+  const engineAttemptIso = engineStatus?.lastAttemptAtIso ?? null;
+  const engineDeliveredIso = engineStatus?.lastAlertDeliveredAtIso ?? null;
+
+  const scannerNewer = Boolean(
+    scannerSentIso && (!engineAttemptIso || scannerSentIso > engineAttemptIso)
+  );
+
+  let lastAlertDeliveredAtIso = engineDeliveredIso;
+  if (
+    scannerSentIso &&
+    (!lastAlertDeliveredAtIso || scannerSentIso > lastAlertDeliveredAtIso)
+  ) {
+    lastAlertDeliveredAtIso = scannerSentIso;
+  }
+
+  let lastAttemptAtIso = engineAttemptIso;
+  if (scannerSentIso && (!lastAttemptAtIso || scannerSentIso > lastAttemptAtIso)) {
+    lastAttemptAtIso = scannerSentIso;
+  }
+
+  const configured = Boolean(
+    engineStatus?.configured || scannerStatus?.configured
+  );
+
+  return {
+    status: configured ? "CONNECTED" : "DISCONNECTED",
+    configured,
+    lastAlertDeliveredAtIso,
+    lastAttemptAtIso,
+    lastDeliveryError: scannerNewer
+      ? null
+      : engineStatus?.lastDeliveryError ?? null,
+    totalSentCount: Math.max(
+      engineStatus?.totalSentCount ?? 0,
+      scannerStatus?.sentCount ?? 0
+    ),
+    totalFailedCount: engineStatus?.totalFailedCount ?? 0,
+  };
+}

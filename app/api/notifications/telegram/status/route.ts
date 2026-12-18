@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isTelegramConfigured } from "../../../../../backend/src/alerts/telegram/TelegramClient";
-import { telegramScannerAlertService } from "../../../../../backend/src/notifications/TelegramScannerAlertService";
+import {
+  mergeTelegramStatusSummary,
+  telegramScannerAlertService,
+  type ScannerTelegramStatusLike,
+} from "../../../../../backend/src/notifications/TelegramScannerAlertService";
 import { automatedBreakoutPaperTradingEngine } from "../../../../../backend/src/paper/AutomatedBreakoutPaperTradingEngine";
+import type { Phase23TelegramStatusSummary } from "../../../../../lib/paper/automatedBreakoutPaperTypes";
 import {
   authErrorToResponse,
   verifyNextApiAuth,
@@ -22,6 +27,10 @@ export async function GET(req: NextRequest) {
     await verifyNextApiAuth(req);
     const backendBase = resolveBackendBaseUrl();
 
+    const localScannerStatus = telegramScannerAlertService.getStatus();
+    const localEngineSummary =
+      automatedBreakoutPaperTradingEngine.getTelegramStatusSummary();
+
     try {
       const upstreamRes = await fetch(
         `${backendBase}/api/notifications/telegram/status`,
@@ -35,30 +44,53 @@ export async function GET(req: NextRequest) {
         unknown
       > | null;
       if (upstreamRes.ok && upstreamJson) {
+        const upstreamSummary =
+          (upstreamJson.telegramStatus as Phase23TelegramStatusSummary | null) ??
+          null;
+        const upstreamScanner =
+          (upstreamJson.scannerTelegram as ScannerTelegramStatusLike | null) ??
+          null;
+        const step1 = mergeTelegramStatusSummary(
+          upstreamSummary,
+          upstreamScanner
+        );
+        const merged = mergeTelegramStatusSummary(step1, localScannerStatus);
         return NextResponse.json({
           ok: true,
           ...upstreamJson,
-          telegram:
-            upstreamJson.scannerTelegram ??
-            telegramScannerAlertService.getStatus(),
+          telegramConfigured: merged.configured,
+          configured: merged.configured,
+          totalSentCount: Math.max(
+            merged.totalSentCount,
+            localEngineSummary.totalSentCount
+          ),
+          totalFailedCount: merged.totalFailedCount,
+          lastAlertDeliveredAtIso: merged.lastAlertDeliveredAtIso,
+          lastAttemptAtIso: merged.lastAttemptAtIso,
+          lastDeliveryError: merged.lastDeliveryError,
+          telegramStatus: merged,
+          telegram: upstreamScanner ?? localScannerStatus,
         });
       }
     } catch {
       // Fall back to local state if Render backend is unreachable
     }
 
-    const summary = automatedBreakoutPaperTradingEngine.getTelegramStatusSummary();
+    const mergedLocal = mergeTelegramStatusSummary(
+      localEngineSummary,
+      localScannerStatus
+    );
     return NextResponse.json({
       ok: true,
-      telegramConfigured: isTelegramConfigured(),
-      configured: summary.configured,
-      totalSentCount: summary.totalSentCount,
-      totalFailedCount: summary.totalFailedCount,
-      lastAlertDeliveredAtIso: summary.lastAlertDeliveredAtIso,
-      lastAttemptAtIso: summary.lastAttemptAtIso,
-      lastDeliveryError: summary.lastDeliveryError,
-      telegramStatus: summary,
-      telegram: telegramScannerAlertService.getStatus(),
+      telegramConfigured: isTelegramConfigured() || mergedLocal.configured,
+      configured: mergedLocal.configured,
+      totalSentCount: mergedLocal.totalSentCount,
+      totalFailedCount: mergedLocal.totalFailedCount,
+      lastAlertDeliveredAtIso: mergedLocal.lastAlertDeliveredAtIso,
+      lastAttemptAtIso: mergedLocal.lastAttemptAtIso,
+      lastDeliveryError: mergedLocal.lastDeliveryError,
+      telegramStatus: mergedLocal,
+      telegram: localScannerStatus,
     });
   } catch (err) {
     const authResp = authErrorToResponse(err);

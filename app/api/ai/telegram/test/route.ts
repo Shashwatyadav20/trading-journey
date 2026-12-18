@@ -25,6 +25,7 @@ export async function POST(req: NextRequest) {
     const authHeader = req.headers.get("authorization") ?? "";
     const backendBase = resolveBackendBaseUrl();
 
+    let renderError: string | null = null;
     try {
       const upstreamRes = await fetch(`${backendBase}/api/ai/telegram/test`, {
         method: "POST",
@@ -41,12 +42,20 @@ export async function POST(req: NextRequest) {
         unknown
       > | null;
       if (upstreamJson) {
-        return NextResponse.json(upstreamJson, { status: upstreamRes.status });
+        const upstreamSent = Boolean(upstreamRes.ok && upstreamJson.sent);
+        if (upstreamSent || !isTelegramConfigured()) {
+          return NextResponse.json(upstreamJson, { status: upstreamRes.status });
+        }
+        renderError =
+          typeof upstreamJson.error === "string"
+            ? upstreamJson.error
+            : `Render HTTP ${upstreamRes.status}`;
       }
-    } catch {
-      // Fall back to local handler when upstream backend is unreachable (e.g. offline dev)
+    } catch (err) {
+      renderError = err instanceof Error ? err.message : "Render unreachable";
     }
 
+    await automatedBreakoutPaperTradingEngine.hydrateFromDurableStorageAsync();
     const nowIso = new Date().toISOString();
     const messageText = [
       `[TEST] AI Stock Swing Paper Trading Connectivity Check`,
@@ -70,6 +79,7 @@ export async function POST(req: NextRequest) {
       error: result.error ?? result.reason ?? null,
       nowIso,
     });
+    await automatedBreakoutPaperTradingEngine.flushPersistenceAsync();
     return NextResponse.json(
       {
         ok: result.sent,
@@ -78,6 +88,8 @@ export async function POST(req: NextRequest) {
         blocked: Boolean(result.blocked),
         reason: result.reason ?? null,
         error: result.error ?? null,
+        deliveredVia: renderError ? "vercel_fallback" : "local",
+        renderError,
         telegramStatus:
           automatedBreakoutPaperTradingEngine.getTelegramStatusSummary(),
         noTradeCreated: true,
