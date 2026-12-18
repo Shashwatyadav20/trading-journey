@@ -114,6 +114,10 @@ export interface Phase15BreakoutSignalCandidate {
   breakoutVolumeConfirmed?: boolean;
   retestVolumeRatio?: number | null;
   retestVolumeConfirmed?: boolean;
+  /** Optional entry signal classification (defaults to standard breakout/retest rules) */
+  entryKind?: "BREAKOUT" | "RETEST" | "SUPPORT_TOUCH" | null;
+  /** When true (e.g., SUPPORT_TOUCH entries), skips the >= 1.2x volume/RVOL validation gate */
+  skipVolumeValidation?: boolean;
   consolidationTier?: string | null;
   consolidationRangePct?: number | null;
   consolidationLow?: number | null;

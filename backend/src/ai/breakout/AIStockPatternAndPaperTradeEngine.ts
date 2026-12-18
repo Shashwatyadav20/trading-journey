@@ -26,7 +26,10 @@ import {
   AutomatedBreakoutPaperTradingEngine,
   automatedBreakoutPaperTradingEngine as defaultAutoPaperEngine,
 } from "../../paper/AutomatedBreakoutPaperTradingEngine";
-import type { Phase15BreakoutSignalCandidate } from "../../../../lib/paper/automatedBreakoutPaperTypes";
+import type {
+  Phase15BreakoutSignalCandidate,
+  Phase15EnrichedOpenPosition,
+} from "../../../../lib/paper/automatedBreakoutPaperTypes";
 import {
   PaperTradingOperationsEngine,
   paperTradingOperationsEngine as defaultPaperOpsEngine,
@@ -3006,6 +3009,21 @@ export class AIStockPatternAndPaperTradeEngine {
         userId,
         requireDurablePersistence: true,
       });
+      if (this.autoPaperTradeEnabled && !this.entriesPaused) {
+        const hasQualifiedRangeBoxWithoutOpenTrade = Array.from(
+          this.evaluatedBySymbol.values()
+        ).some((r) => r.fundamentalRangeBox?.qualified && !r.activePaperTradeId);
+        if (hasQualifiedRangeBoxWithoutOpenTrade) {
+          try {
+            await this.refreshLiveQuotesForScannerSetupsAsync({
+              userId,
+              nowMs: Date.parse(refIso) || Date.now(),
+            });
+          } catch {
+            // Non-blocking background quote refresh for range-box support-touch monitoring
+          }
+        }
+      }
       processedUsers += 1;
       totalPersistenceBlocked += batchRes.persistenceBlockedCount;
     }
@@ -3726,6 +3744,41 @@ export class AIStockPatternAndPaperTradeEngine {
                 fundamentals: existingEval.fundamentals ?? null,
                 nowMs,
               });
+              if (options?.userId && !existingEval.activePaperTradeId) {
+                const supExec = await this.tryExecuteSupportTouchPaperTradeAsync({
+                  symbol: sym,
+                  companyName: existingEval.companyName ?? sym,
+                  exchange: existingEval.exchange === "BSE" ? "BSE" : "NSE",
+                  sector: existingEval.sector ?? "NSE_EQ",
+                  userId: options.userId,
+                  entryPrice: livePrice,
+                  priceStatus,
+                  dataFreshness: freshness,
+                  quoteTimestampIso: quoteTs,
+                  dataTimestampIso: quoteTs,
+                  rangeBox: updatedRangeBox,
+                  aiStockScore: existingEval.aiStockScore,
+                  aiConvictionScore: existingEval.aiConvictionScore,
+                  breakoutSetupScore: existingEval.breakoutSetupScore,
+                  fundamentalResearchScore: existingEval.fundamentalResearchScore,
+                  referenceNowIso: nowIso,
+                });
+                if (supExec.executed && supExec.openPosition) {
+                  const updatedRec = this.evaluatedBySymbol.get(sym);
+                  if (updatedRec) {
+                    this.evaluatedBySymbol.set(sym, {
+                      ...updatedRec,
+                      activePaperTradeId: supExec.openPosition.tradeId,
+                      autoTradeVisibilityStatus: "POSITION OPEN",
+                      paperTradeStatusLabel: "OPEN",
+                      consolidationLifecycleState: "PAPER_TRADE_OPEN",
+                      entryPrice: supExec.openPosition.entryPrice,
+                      stopLossPrice: supExec.openPosition.stopLossPrice,
+                      takeProfitPrice: supExec.openPosition.targetPrice,
+                    });
+                  }
+                }
+              }
             }
 
             if (existingRow) {
@@ -5823,6 +5876,57 @@ export class AIStockPatternAndPaperTradeEngine {
       }
     }
 
+    // Automatic paper trade execution for qualified Fundamental Range Box SUPPORT_TOUCH
+    // (volume-free at support zone, still subject to freshness, SL/TP, and risk caps).
+    if (
+      !paperTradeTriggered &&
+      !activePaperTradeId &&
+      recordWithoutLifecycle.fundamentalRangeBox?.qualified &&
+      prep.input.userId
+    ) {
+      const supEntryPrice =
+        recordWithoutLifecycle.ltp ?? recordWithoutLifecycle.currentPrice ?? null;
+      if (supEntryPrice !== null && Number.isFinite(supEntryPrice) && supEntryPrice > 0) {
+        const supRes = await this.tryExecuteSupportTouchPaperTradeAsync({
+          symbol: prep.symbol,
+          companyName: prep.companyName,
+          exchange: prep.exchange,
+          sector: prep.input.sector ?? "NSE_EQ",
+          userId: prep.input.userId,
+          entryPrice: supEntryPrice,
+          priceStatus: recordWithoutLifecycle.priceStatus ?? "DELAYED",
+          dataFreshness: recordWithoutLifecycle.dataFreshness,
+          quoteTimestampIso:
+            prep.input.quoteTimestampIso ?? prep.input.dataTimestampIso ?? null,
+          dataTimestampIso:
+            prep.input.dataTimestampIso ?? prep.input.quoteTimestampIso ?? null,
+          rangeBox: recordWithoutLifecycle.fundamentalRangeBox,
+          aiStockScore: recordWithoutLifecycle.aiStockScore,
+          aiConvictionScore: recordWithoutLifecycle.aiConvictionScore,
+          breakoutSetupScore: recordWithoutLifecycle.breakoutSetupScore,
+          fundamentalResearchScore: recordWithoutLifecycle.fundamentalResearchScore,
+          referenceNowIso: prep.referenceNowIso,
+        });
+        if (supRes.executed && supRes.openPosition) {
+          paperTradeTriggered = true;
+          activePaperTradeId = supRes.openPosition.tradeId;
+          paperRejectionReason = null;
+          recordWithoutLifecycle = {
+            ...recordWithoutLifecycle,
+            activePaperTradeId: supRes.openPosition.tradeId,
+            autoTradeVisibilityStatus: "POSITION OPEN",
+            paperTradeStatusLabel: "OPEN",
+            consolidationLifecycleState: "PAPER_TRADE_OPEN",
+            entryPrice: supRes.openPosition.entryPrice,
+            stopLossPrice: supRes.openPosition.stopLossPrice,
+            takeProfitPrice: supRes.openPosition.targetPrice,
+          };
+        } else if (supRes.rejectionReason && !paperRejectionReason) {
+          paperRejectionReason = supRes.rejectionReason;
+        }
+      }
+    }
+
     // Dispatch real-time deduplicated Telegram scanner alerts (graceful no-op when unconfigured)
     const liveOrEvalPrice =
       recordWithoutLifecycle.ltp ?? recordWithoutLifecycle.currentPrice ?? 0;
@@ -6612,6 +6716,185 @@ export class AIStockPatternAndPaperTradeEngine {
         nowMs: nowMs ?? Date.now(),
       })
       .catch(() => undefined);
+  }
+
+  private async tryExecuteSupportTouchPaperTradeAsync(params: {
+    symbol: string;
+    companyName: string;
+    exchange: "NSE" | "BSE";
+    sector?: string | null;
+    userId?: string | null;
+    entryPrice: number;
+    priceStatus: CanonicalPriceStatus;
+    dataFreshness: "FRESH" | "STALE" | "DATA_INVALID";
+    quoteTimestampIso?: string | null;
+    dataTimestampIso?: string | null;
+    rangeBox: FundamentalRangeBoxResult | null | undefined;
+    aiStockScore?: number | null;
+    aiConvictionScore?: number | null;
+    breakoutSetupScore?: number | null;
+    fundamentalResearchScore?: number | null;
+    referenceNowIso: string;
+  }): Promise<{
+    executed: boolean;
+    openPosition: Phase15EnrichedOpenPosition | null;
+    rejectionReason: string | null;
+  }> {
+    const {
+      symbol,
+      companyName,
+      exchange,
+      sector,
+      userId,
+      entryPrice,
+      priceStatus,
+      dataFreshness,
+      quoteTimestampIso,
+      dataTimestampIso,
+      rangeBox,
+      aiStockScore,
+      aiConvictionScore,
+      breakoutSetupScore,
+      fundamentalResearchScore,
+      referenceNowIso,
+    } = params;
+
+    if (
+      !this.breakoutMonitoringEnabled ||
+      !this.autoPaperTradeEnabled ||
+      this.entriesPaused ||
+      typeof userId !== "string" ||
+      userId.trim().length === 0
+    ) {
+      return { executed: false, openPosition: null, rejectionReason: null };
+    }
+
+    if (
+      !rangeBox?.qualified ||
+      rangeBox.supportPrice === null ||
+      !Number.isFinite(rangeBox.supportPrice) ||
+      rangeBox.supportPrice <= 0 ||
+      !Number.isFinite(entryPrice) ||
+      entryPrice <= 0
+    ) {
+      return { executed: false, openPosition: null, rejectionReason: null };
+    }
+
+    const supportPrice = rangeBox.supportPrice;
+    const withinSupportZone =
+      entryPrice >= supportPrice * 0.985 && entryPrice <= supportPrice * 1.015;
+    if (!withinSupportZone) {
+      return { executed: false, openPosition: null, rejectionReason: null };
+    }
+
+    if (
+      dataFreshness !== "FRESH" ||
+      !isTrustedPriceForPaperEntry(priceStatus, entryPrice)
+    ) {
+      return {
+        executed: false,
+        openPosition: null,
+        rejectionReason:
+          "DATA_INVALID_OR_STALE: Support-touch paper entry requires fresh, trusted market data.",
+      };
+    }
+
+    const istMs = (Date.parse(referenceNowIso) || Date.now()) + 330 * 60_000;
+    const istDateKey = new Date(istMs).toISOString().slice(0, 10);
+    const signalId = `P20-SUP-${userId.trim()}-${symbol.trim().toUpperCase()}-${istDateKey}-${round2(supportPrice)}`;
+    if (this.processedBreakoutSignals.has(signalId)) {
+      return { executed: false, openPosition: null, rejectionReason: null };
+    }
+
+    const sl = round2(Math.min(entryPrice, supportPrice) * 0.98);
+    const riskDist = Math.max(0.01, entryPrice - sl);
+    const minRrTp = round2(entryPrice + riskDist * 1.6);
+    const resPrice =
+      rangeBox.resistancePrice !== null &&
+      Number.isFinite(rangeBox.resistancePrice) &&
+      rangeBox.resistancePrice > entryPrice
+        ? round2(rangeBox.resistancePrice)
+        : null;
+    const tp =
+      resPrice !== null && resPrice >= minRrTp
+        ? resPrice
+        : round2(entryPrice + riskDist * 2);
+
+    const effectiveQuoteTs = quoteTimestampIso ?? dataTimestampIso ?? null;
+    const effectiveDataTs = dataTimestampIso ?? quoteTimestampIso ?? null;
+
+    const supportCandidate: Phase15BreakoutSignalCandidate = {
+      signalId,
+      ownerUserId: userId.trim(),
+      symbol: symbol.trim().toUpperCase(),
+      companyName,
+      exchange,
+      sector: sector ?? "NSE_EQ",
+      strategyName: "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH",
+      entryKind: "SUPPORT_TOUCH",
+      skipVolumeValidation: true,
+      side: "LONG",
+      breakoutTriggerPrice: supportPrice,
+      currentMarketPrice: entryPrice,
+      executionPrice: entryPrice,
+      entryPriceSource: "SUPPORT_TOUCH_LIVE_QUOTE",
+      confirmationTimestampIso: effectiveQuoteTs ?? referenceNowIso,
+      quoteTimestampIso: effectiveQuoteTs,
+      dataTimestampIso: effectiveDataTs,
+      candleCompleted: true,
+      volumeConfirmed: false,
+      volumeRatio: rangeBox.volumeRatio ?? null,
+      consolidationTier: "MEDIUM_CLEAN",
+      consolidationLow: supportPrice,
+      consolidationHigh: rangeBox.resistancePrice,
+      supportZoneLow: supportPrice,
+      structuralStopLoss: sl,
+      strategyTargetPrice: tp,
+      dataFreshness: "FRESH",
+      dataAgeSeconds: 10,
+      strategy03Priority4hScore: aiStockScore ?? null,
+      aiConvictionScore: aiConvictionScore ?? null,
+      breakoutSetupScore: breakoutSetupScore ?? null,
+      fundamentalResearchScore: fundamentalResearchScore ?? null,
+    };
+
+    const res =
+      await this.autoPaperEngine.processBreakoutSignalAutomaticallyAsync(
+        supportCandidate,
+        referenceNowIso
+      );
+
+    if (res.executed && res.openPosition) {
+      this.processedBreakoutSignals.add(signalId);
+      this.logDecision({
+        symbol: supportCandidate.symbol,
+        stage: "PAPER_ORDER_CREATED",
+        decision: "APPROVED",
+        detail: `Opened support-touch paper trade ${res.openPosition.tradeId}: Qty ${res.openPosition.quantity} @ ₹${res.openPosition.entryPrice}, SL ₹${res.openPosition.stopLossPrice}, TP ₹${res.openPosition.targetPrice}.`,
+        nowIso: referenceNowIso,
+      });
+      return {
+        executed: true,
+        openPosition: res.openPosition,
+        rejectionReason: null,
+      };
+    }
+
+    if (res.rejectionReason) {
+      this.logDecision({
+        symbol: supportCandidate.symbol,
+        stage: res.stage,
+        decision: "REJECTED",
+        detail: res.rejectionReason,
+        nowIso: referenceNowIso,
+      });
+    }
+
+    return {
+      executed: false,
+      openPosition: null,
+      rejectionReason: res.rejectionReason ?? null,
+    };
   }
 
   /**

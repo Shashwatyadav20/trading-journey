@@ -1204,25 +1204,32 @@ export class AutomatedBreakoutPaperTradingEngine {
     if (!candidate.candleCompleted) {
       return "INCOMPLETE_CANDLE_REJECTED: Breakout candle is not yet completed.";
     }
-    const breakoutVolOk =
-      candidate.breakoutVolumeConfirmed === true ||
-      (typeof candidate.breakoutVolumeRatio === "number" &&
-        Number.isFinite(candidate.breakoutVolumeRatio) &&
-        candidate.breakoutVolumeRatio >= 1.2);
-    const retestVolOk =
-      candidate.retestVolumeConfirmed === true ||
-      (typeof candidate.retestVolumeRatio === "number" &&
-        Number.isFinite(candidate.retestVolumeRatio) &&
-        candidate.retestVolumeRatio >= 1.2);
-    const effectiveVolOk =
-      candidate.volumeConfirmed ||
-      breakoutVolOk ||
-      retestVolOk ||
-      (typeof candidate.volumeRatio === "number" &&
-        Number.isFinite(candidate.volumeRatio) &&
-        candidate.volumeRatio >= 1.2);
-    if (!effectiveVolOk) {
-      return "INSUFFICIENT_VOLUME_REJECTED: Breakout and retest volume confirmation failed (< 1.2x).";
+    const isSupportTouchEntry =
+      candidate.entryKind === "SUPPORT_TOUCH" ||
+      candidate.strategyName === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH";
+    const skipVolumeGate =
+      candidate.skipVolumeValidation === true || isSupportTouchEntry;
+    if (!skipVolumeGate) {
+      const breakoutVolOk =
+        candidate.breakoutVolumeConfirmed === true ||
+        (typeof candidate.breakoutVolumeRatio === "number" &&
+          Number.isFinite(candidate.breakoutVolumeRatio) &&
+          candidate.breakoutVolumeRatio >= 1.2);
+      const retestVolOk =
+        candidate.retestVolumeConfirmed === true ||
+        (typeof candidate.retestVolumeRatio === "number" &&
+          Number.isFinite(candidate.retestVolumeRatio) &&
+          candidate.retestVolumeRatio >= 1.2);
+      const effectiveVolOk =
+        candidate.volumeConfirmed ||
+        breakoutVolOk ||
+        retestVolOk ||
+        (typeof candidate.volumeRatio === "number" &&
+          Number.isFinite(candidate.volumeRatio) &&
+          candidate.volumeRatio >= 1.2);
+      if (!effectiveVolOk) {
+        return "INSUFFICIENT_VOLUME_REJECTED: Breakout and retest volume confirmation failed (< 1.2x).";
+      }
     }
     if (
       candidate.consolidationTier === "NONE" ||
@@ -1236,7 +1243,17 @@ export class AutomatedBreakoutPaperTradingEngine {
       !Number.isFinite(execPrice) ||
       execPrice <= 0 ||
       !Number.isFinite(candidate.breakoutTriggerPrice) ||
-      candidate.breakoutTriggerPrice <= 0 ||
+      candidate.breakoutTriggerPrice <= 0
+    ) {
+      return `BREAKOUT_PRICE_NOT_CONFIRMED: Invalid execution price ₹${execPrice} or trigger ₹${candidate.breakoutTriggerPrice}.`;
+    }
+    if (isSupportTouchEntry) {
+      const supportMin = candidate.breakoutTriggerPrice * 0.985;
+      const supportMax = candidate.breakoutTriggerPrice * 1.015;
+      if (execPrice < supportMin || execPrice > supportMax) {
+        return `SUPPORT_ZONE_PRICE_OUT_OF_BAND: Execution price ₹${execPrice} is outside support band [₹${round2(supportMin)}, ₹${round2(supportMax)}].`;
+      }
+    } else if (
       (side === "LONG" && execPrice <= candidate.breakoutTriggerPrice) ||
       (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
     ) {
