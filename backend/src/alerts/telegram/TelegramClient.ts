@@ -218,19 +218,41 @@ export function evaluateTelegramAlertEligibility(
   return { allowed: true };
 }
 
+export function sanitizeTelegramChatId(raw: string | undefined | null): string {
+  if (!raw) return "";
+  let cleaned = raw.trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export function sanitizeTelegramBotToken(raw: string | undefined | null): string {
+  const cleaned = sanitizeTelegramChatId(raw);
+  if (!cleaned) return "";
+  return cleaned.replace(/^bot(?=\d)/i, "").trim();
+}
+
 /**
  * Returns true if both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set
  * in the environment. Does NOT expose the values.
  */
 export function isTelegramConfigured(): boolean {
-  return Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID);
+  return Boolean(
+    sanitizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN) &&
+      sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID)
+  );
 }
 
 // Startup diagnostic — credentials are NEVER logged, only the boolean result.
 console.log(
   `[TelegramClient] Startup check: configured=${isTelegramConfigured()} ` +
-  `(TELEGRAM_BOT_TOKEN set=${Boolean(process.env.TELEGRAM_BOT_TOKEN)} ` +
-  `TELEGRAM_CHAT_ID set=${Boolean(process.env.TELEGRAM_CHAT_ID)})`
+  `(TELEGRAM_BOT_TOKEN set=${Boolean(sanitizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN))} ` +
+  `TELEGRAM_CHAT_ID set=${Boolean(sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID))})`
 );
 
 /**
@@ -251,8 +273,8 @@ export async function sendTelegramMessage(
     };
   }
 
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
+  const token = sanitizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN);
+  const chatId = sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID);
 
   // ── Dry-run mode: credentials not configured ──────────────────────────────
   if (!token || !chatId) {
@@ -262,10 +284,10 @@ export async function sendTelegramMessage(
 
   // Build URL in a way that keeps the token out of any logs that might
   // capture the full request URL at the application layer.
-  const url = `https://api.telegram.org/bot${token.trim()}/sendMessage`;
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
 
   const body = JSON.stringify({
-    chat_id: chatId.trim(),
+    chat_id: chatId,
     text,
   });
 

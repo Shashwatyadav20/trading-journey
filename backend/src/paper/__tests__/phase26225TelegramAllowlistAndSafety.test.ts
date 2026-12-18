@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   evaluateTelegramAlertEligibility,
+  sanitizeTelegramBotToken,
+  sanitizeTelegramChatId,
   sendTelegramMessage,
 } from "../../alerts/telegram/TelegramClient";
 
@@ -214,5 +216,44 @@ describe("Phase 26.2.25 — Central Telegram AI Stock Swing Allowlist & Exclusio
     expect(stillBlockedEntryWithoutTradeId.reason).toBe(
       "MISSING_PERSISTED_TRADE_ID"
     );
+  });
+
+  it("9. Sanitizes whitespace, surrounding quotes, and accidental leading bot prefix on TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID", async () => {
+    expect(sanitizeTelegramBotToken('  "bot123456:ABC_def-789"  ')).toBe(
+      "123456:ABC_def-789"
+    );
+    expect(sanitizeTelegramBotToken(" '123456:ABC_def-789' ")).toBe(
+      "123456:ABC_def-789"
+    );
+    expect(sanitizeTelegramChatId('  "-100987654321"  ')).toBe(
+      "-100987654321"
+    );
+
+    process.env.TELEGRAM_BOT_TOKEN = "  'bot123456:ABC_def-789'  ";
+    process.env.TELEGRAM_CHAT_ID = '  "-100987654321"  ';
+
+    let capturedUrl = "";
+    let capturedChatId = "";
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedChatId = String(JSON.parse(String(init?.body ?? "{}")).chat_id);
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 99 } }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await sendTelegramMessage("[SUPPORT TOUCH] OIL", {
+      source: "AI_STOCK_SWING_PAPER",
+      strategy: "Fundamental Range Box",
+      symbol: "OIL",
+      eventType: "SUPPORT_TOUCH",
+    });
+
+    expect(res.sent).toBe(true);
+    expect(capturedUrl).toBe(
+      "https://api.telegram.org/bot123456:ABC_def-789/sendMessage"
+    );
+    expect(capturedChatId).toBe("-100987654321");
   });
 });

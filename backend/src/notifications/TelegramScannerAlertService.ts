@@ -1,5 +1,7 @@
 import {
   isTelegramConfigured,
+  sanitizeTelegramBotToken,
+  sanitizeTelegramChatId,
   sendTelegramMessage,
   type TelegramAlertContext,
   type TelegramSendResult,
@@ -112,8 +114,12 @@ export class TelegramScannerAlertService {
     return {
       configured: this.isConfiguredFn(),
       envConfigured: {
-        botTokenSet: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
-        chatIdSet: Boolean(process.env.TELEGRAM_CHAT_ID?.trim()),
+        botTokenSet: Boolean(
+          sanitizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN)
+        ),
+        chatIdSet: Boolean(
+          sanitizeTelegramChatId(process.env.TELEGRAM_CHAT_ID)
+        ),
       },
       sentCount: this.sentCount,
       skippedDuplicateCount: this.skippedDuplicateCount,
