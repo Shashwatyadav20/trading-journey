@@ -109,17 +109,34 @@ const ALLOWED_STRATEGIES = new Set([
   "AI_BREAKOUT_5M",
   "AI STOCK BREAKOUT",
   "CONFIRMED BREAKOUT",
+  "FUNDAMENTAL RANGE BOX",
+  "1–2M TRENDLINE BREAKOUT",
+  "1-2M TRENDLINE BREAKOUT",
+  "4H IMPULSE TRENDLINE (15M BREAKOUT)",
+  "CONSOLIDATION BREAKOUT",
+  "WAITING FOR RETEST HOLD",
+  "CONTROLLED_TEST",
 ]);
 
 const ALLOWED_EVENT_TYPES = new Set([
   "PAPER_TRADE_OPENED",
+  "PAPER_TRADE_ENTERED",
   "STOP_LOSS_HIT",
   "TAKE_PROFIT_HIT",
   "TRAILING_STOP_HIT",
   "TARGET_HIT",
   "MANUAL_EXIT",
   "RISK_EXIT",
+  "SUPPORT_TOUCH",
+  "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+  "RETEST_CONFIRMED",
   "CONTROLLED_TEST_EVENT",
+]);
+
+const PRE_ENTRY_SCANNER_EVENT_TYPES = new Set([
+  "SUPPORT_TOUCH",
+  "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+  "RETEST_CONFIRMED",
 ]);
 
 const NSE_EQUITY_SYMBOL_RE = /^[A-Z0-9&-]{1,20}$/;
@@ -188,7 +205,10 @@ export function evaluateTelegramAlertEligibility(
     };
   }
 
-  if (!context.persistedTradeId || !context.persistedTradeId.trim()) {
+  if (
+    !PRE_ENTRY_SCANNER_EVENT_TYPES.has(evt) &&
+    (!context.persistedTradeId || !context.persistedTradeId.trim())
+  ) {
     return {
       allowed: false,
       reason: "MISSING_PERSISTED_TRADE_ID",

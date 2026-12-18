@@ -13,6 +13,7 @@ import {
 import { PaperTradingOperationsEngine } from "../PaperTradingOperationsEngine";
 import { CentralizedRiskManagementEngine } from "../../risk/CentralizedRiskManagementEngine";
 import { TelegramScannerAlertService } from "../../notifications/TelegramScannerAlertService";
+import { evaluateTelegramAlertEligibility } from "../../alerts/telegram/TelegramClient";
 import {
   detectFundamentalRangeBox,
   detectImpulse4hTrendline15m,
@@ -777,5 +778,74 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
       "2026-12-17T09:00:00.000Z"
     );
     expect(recoveredSummary.lastDeliveryError).toBeNull();
+  });
+
+  it("8. Handles slight dip below support (-0.11% like OIL ₹419.20 vs ₹419.65) as At Support Zone and passes Telegram policy check", async () => {
+    const rangeBars: Phase20OhlcvCandle[] = [];
+    for (let d = 0; d < 20; d++) {
+      const isSup = d % 5 === 0;
+      const isRes = d % 5 === 2;
+      rangeBars.push(
+        dayBar(
+          d,
+          208,
+          isRes ? 220 : 215,
+          isSup ? 200 : 204,
+          isRes ? 218 : isSup ? 202 : 210,
+          90_000
+        )
+      );
+    }
+
+    // -0.11% slight dip below 200.00 -> 199.78
+    const box = detectFundamentalRangeBox({
+      candles: rangeBars,
+      currentPrice: 199.78,
+      fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 69_407.36 },
+    });
+    expect(box.detected).toBe(true);
+    expect(box.qualified).toBe(true);
+    expect(box.rangeZoneStatus).toBe("At Support Zone");
+
+    let forwarded = 0;
+    let policyRejection: string | null = null;
+    const tg = new TelegramScannerAlertService({
+      isConfiguredFn: () => true,
+      sendFn: async (text, ctx) => {
+        const policy = evaluateTelegramAlertEligibility(text, ctx);
+        if (!policy.allowed) {
+          policyRejection = policy.reason ?? "POLICY_REJECTED";
+          return { sent: false, blocked: true, reason: policy.reason };
+        }
+        forwarded += 1;
+        return { sent: true };
+      },
+    });
+    const engine = new AIStockPatternAndPaperTradeEngine({
+      lifecycleManager: new BreakoutRetestLifecycleManager(),
+      telegramAlertService: tg,
+      autoPaperTradeEnabled: false,
+    });
+
+    await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
+      {
+        symbol: "OIL",
+        companyName: "Oil India Limited",
+        exchange: "NSE",
+        userId: "user-1",
+        requireDurableLifecyclePersistence: false,
+        currentPrice: 199.78,
+        priceStatus: "LIVE",
+        dataFreshness: "FRESH",
+        candles: rangeBars,
+        fundamentals: { ...STRONG_TREND_FUND, marketCapCr: 69_407.36 },
+      },
+      rangeBars[rangeBars.length - 1].timestampIso
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(policyRejection).toBeNull();
+    expect(forwarded).toBe(1);
+    expect(tg.getStatus().sentCount).toBe(1);
+    expect(tg.getStatus().lastError).toBeNull();
   });
 });

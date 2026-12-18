@@ -6571,7 +6571,7 @@ export class AIStockPatternAndPaperTradeEngine {
       return;
     }
     const withinSupportZone =
-      rangeBox.rangeZoneStatus === "At Support Zone" ||
+      price >= rangeBox.supportPrice * 0.985 &&
       price <= rangeBox.supportPrice * 1.015;
     if (!withinSupportZone) {
       return;

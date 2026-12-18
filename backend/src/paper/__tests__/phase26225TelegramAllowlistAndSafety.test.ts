@@ -158,4 +158,61 @@ describe("Phase 26.2.25 — Central Telegram AI Stock Swing Allowlist & Exclusio
     expect(res.sent).toBe(true);
     expect(capturedBody.parse_mode).toBeUndefined();
   });
+
+  it("8. Allows authorized NSE equity scanner alerts (SUPPORT_TOUCH, BREAKOUT, RETEST_CONFIRMED) while blocking excluded symbols/missing tradeId for entries", () => {
+    const oilSupport = evaluateTelegramAlertEligibility(
+      "[SUPPORT TOUCH] OIL (Fundamental Range Box)\nLive Price: ₹419.20 | Support: ₹419.65 | Resistance: ₹467.45",
+      {
+        source: "AI_STOCK_SWING_PAPER",
+        strategy: "Fundamental Range Box",
+        symbol: "OIL",
+        eventType: "SUPPORT_TOUCH",
+      }
+    );
+    expect(oilSupport.allowed).toBe(true);
+
+    const tlBreakout = evaluateTelegramAlertEligibility(
+      "[BREAKOUT CONFIRMED] COALINDIA (1–2M Trendline Breakout)",
+      {
+        source: "AI_STOCK_SWING_PAPER",
+        strategy: "1–2M Trendline Breakout",
+        symbol: "COALINDIA",
+        eventType: "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
+      }
+    );
+    expect(tlBreakout.allowed).toBe(true);
+
+    const retest = evaluateTelegramAlertEligibility(
+      "[RETEST CONFIRMED] HDFCBANK (Waiting for Retest Hold)",
+      {
+        source: "AI_STOCK_SWING_PAPER",
+        strategy: "Waiting for Retest Hold",
+        symbol: "HDFCBANK",
+        eventType: "RETEST_CONFIRMED",
+      }
+    );
+    expect(retest.allowed).toBe(true);
+
+    const stillBlockedGold = evaluateTelegramAlertEligibility("SUPPORT XAUUSD", {
+      source: "AI_STOCK_SWING_PAPER",
+      strategy: "Fundamental Range Box",
+      symbol: "XAUUSD",
+      eventType: "SUPPORT_TOUCH",
+    });
+    expect(stillBlockedGold.allowed).toBe(false);
+
+    const stillBlockedEntryWithoutTradeId = evaluateTelegramAlertEligibility(
+      "PAPER_TRADE_ENTERED OIL",
+      {
+        source: "AI_STOCK_SWING_PAPER",
+        strategy: "Fundamental Range Box",
+        symbol: "OIL",
+        eventType: "PAPER_TRADE_ENTERED",
+      }
+    );
+    expect(stillBlockedEntryWithoutTradeId.allowed).toBe(false);
+    expect(stillBlockedEntryWithoutTradeId.reason).toBe(
+      "MISSING_PERSISTED_TRADE_ID"
+    );
+  });
 });
