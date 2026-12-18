@@ -14,6 +14,7 @@ import { PaperTradingOperationsEngine } from "../PaperTradingOperationsEngine";
 import { CentralizedRiskManagementEngine } from "../../risk/CentralizedRiskManagementEngine";
 import {
   mergeTelegramStatusSummary,
+  shouldClearTelegramTestErrorFeedback,
   TelegramScannerAlertService,
 } from "../../notifications/TelegramScannerAlertService";
 import { evaluateTelegramAlertEligibility } from "../../alerts/telegram/TelegramClient";
@@ -939,5 +940,75 @@ describe("Phase 26.2.145 — Trendline Fundamentals, Telegram Alerts & Auto Pape
       false
     );
     expect(autoPaper.getSnapshot().safetyInvariants.realBrokerOrders).toBe(0);
+  });
+
+  it("10. Clears lastDeliveryError on equal-timestamp or newer SENT deliveries and clears stale UI 401 feedback badge", () => {
+    const paperOps = new PaperTradingOperationsEngine({
+      autoRecoverOnInit: false,
+    });
+    const riskEngine = new CentralizedRiskManagementEngine({
+      paperEngine: paperOps,
+      autoLoadOnInit: false,
+      storage: {
+        loadState: () => null,
+        saveState: () => undefined,
+      } as never,
+    });
+    const autoPaper = new AutomatedBreakoutPaperTradingEngine({
+      paperOpsEngine: paperOps,
+      riskEngine,
+      autoPaperTradingEnabled: true,
+      entriesPaused: false,
+      storage: new InMemoryPhase15StorageAdapter(),
+    });
+
+    const ts = "2026-12-18T06:56:14.024Z";
+    // Record FAILED first and SENT with identical timestamp second -> SENT must win and clear lastDeliveryError
+    autoPaper.recordExternalTelegramDelivery({
+      symbol: "ADOR",
+      eventType: "CONTROLLED_TEST_EVENT",
+      messageText: "Transient 401",
+      sent: false,
+      error: "Telegram API HTTP error: 401 (Unauthorized)",
+      nowIso: ts,
+      dedupKey: "TEST::FAIL_SAME_TS",
+    });
+    autoPaper.recordExternalTelegramDelivery({
+      symbol: "CONCORDBIO",
+      eventType: "SCANNER_ALERT",
+      messageText: "Recovered delivery",
+      sent: true,
+      error: null,
+      nowIso: ts,
+      dedupKey: "SCANNER::SUCCESS_SAME_TS",
+    });
+
+    const summary = autoPaper.getTelegramStatusSummary();
+    expect(summary.totalSentCount).toBe(1);
+    expect(summary.lastAlertDeliveredAtIso).toBe(ts);
+    expect(summary.lastDeliveryError).toBeNull();
+
+    // UI stale error badge check
+    expect(
+      shouldClearTelegramTestErrorFeedback(
+        {
+          kind: "error",
+          recordedAtIso: "2026-12-18T06:56:06.227Z",
+        },
+        summary
+      )
+    ).toBe(true);
+    expect(
+      shouldClearTelegramTestErrorFeedback(
+        {
+          kind: "error",
+          recordedAtIso: "2026-12-18T06:56:06.227Z",
+        },
+        {
+          ...summary,
+          lastDeliveryError: "Telegram API HTTP error: 401 (Unauthorized)",
+        }
+      )
+    ).toBe(false);
   });
 });

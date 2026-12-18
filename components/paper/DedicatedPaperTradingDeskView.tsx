@@ -561,6 +561,7 @@ export function DedicatedPaperTradingDeskView({
   const [telegramTestFeedback, setTelegramTestFeedback] = useState<{
     kind: "success" | "error";
     message: string;
+    recordedAtIso: string;
   } | null>(null);
 
   const setErrorOnce = (msg: string | null) => {
@@ -777,6 +778,11 @@ export function DedicatedPaperTradingDeskView({
       );
       setDataStatus(hasStalePos ? "STALE" : "LOADED");
       applyIncomingPayload({ ...json, snapshot: mergedSnapshot });
+      if (mergedSnapshot.telegramStatus?.lastDeliveryError === null) {
+        setTelegramTestFeedback((prev) =>
+          prev?.kind === "error" ? null : prev
+        );
+      }
     } catch (err: unknown) {
       const msg =
         err instanceof Error && err.name === "AbortError"
@@ -1035,6 +1041,19 @@ export function DedicatedPaperTradingDeskView({
       if (json.snapshot) {
         setSnapshot(json.snapshot);
       }
+      if ((json.newlySentCount ?? 0) > 0) {
+        const totalSent =
+          json.snapshot?.telegramStatus?.totalSentCount ?? json.newlySentCount;
+        setTelegramTestFeedback({
+          kind: "success",
+          message: `Sent! Total sent: ${totalSent}`,
+          recordedAtIso: new Date().toISOString(),
+        });
+      } else if (json.snapshot?.telegramStatus?.lastDeliveryError === null) {
+        setTelegramTestFeedback((prev) =>
+          prev?.kind === "error" ? null : prev
+        );
+      }
       setNotice(
         `Telegram retry: retried ${json.retriedCount ?? 0}, sent ${json.newlySentCount ?? 0}, failed ${json.stillFailedCount ?? 0}.`
       );
@@ -1122,6 +1141,7 @@ export function DedicatedPaperTradingDeskView({
         setTelegramTestFeedback({
           kind: "error",
           message: msg,
+          recordedAtIso: new Date().toISOString(),
         });
         return;
       }
@@ -1133,6 +1153,7 @@ export function DedicatedPaperTradingDeskView({
       setTelegramTestFeedback({
         kind: "success",
         message: `Sent! Total sent: ${totalSent}`,
+        recordedAtIso: new Date().toISOString(),
       });
     } catch (err: unknown) {
       setTelegramTestFeedback({
@@ -1141,6 +1162,7 @@ export function DedicatedPaperTradingDeskView({
           err instanceof Error
             ? err.message
             : "Failed to send test Telegram alert",
+        recordedAtIso: new Date().toISOString(),
       });
     } finally {
       setTelegramTestLoading(false);

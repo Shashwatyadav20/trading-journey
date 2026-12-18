@@ -338,3 +338,22 @@ export function mergeTelegramStatusSummary(
     totalFailedCount: engineStatus?.totalFailedCount ?? 0,
   };
 }
+
+export function shouldClearTelegramTestErrorFeedback(
+  feedback: { kind: "success" | "error"; recordedAtIso?: string | null } | null,
+  status: Phase23TelegramStatusSummary | null | undefined
+): boolean {
+  if (!feedback || feedback.kind !== "error" || !status) {
+    return false;
+  }
+  if (status.lastDeliveryError !== null) {
+    return false;
+  }
+  if (!status.lastAlertDeliveredAtIso) {
+    return false;
+  }
+  if (!feedback.recordedAtIso) {
+    return true;
+  }
+  return status.lastAlertDeliveredAtIso >= feedback.recordedAtIso;
+}

@@ -3628,9 +3628,11 @@ export class AutomatedBreakoutPaperTradingEngine {
     );
 
     const latestAttempt = allSortedByAttempt[0] ?? null;
+    const latestSentIso = sentRecords[0]?.deliveredAtIso ?? null;
+    const latestFailedIso = failedRecords[0]?.lastAttemptAtIso ?? null;
     const latestError =
-      latestAttempt && latestAttempt.status === "FAILED"
-        ? latestAttempt.lastError
+      latestFailedIso && (!latestSentIso || latestFailedIso > latestSentIso)
+        ? failedRecords[0].lastError
         : null;
 
     return {
