@@ -26,9 +26,11 @@ import {
   AutomatedBreakoutPaperTradingEngine,
   automatedBreakoutPaperTradingEngine as defaultAutoPaperEngine,
 } from "../../paper/AutomatedBreakoutPaperTradingEngine";
-import type {
-  Phase15BreakoutSignalCandidate,
-  Phase15EnrichedOpenPosition,
+import {
+  SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR,
+  SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR,
+  type Phase15BreakoutSignalCandidate,
+  type Phase15EnrichedOpenPosition,
 } from "../../../../lib/paper/automatedBreakoutPaperTypes";
 import {
   PaperTradingOperationsEngine,
@@ -6833,19 +6835,16 @@ export class AIStockPatternAndPaperTradeEngine {
       return { executed: false, openPosition: null, rejectionReason: null };
     }
 
+    if (
+      rangeBox.resistancePrice === null ||
+      !Number.isFinite(rangeBox.resistancePrice) ||
+      rangeBox.resistancePrice <= entryPrice
+    ) {
+      return { executed: false, openPosition: null, rejectionReason: null };
+    }
+
     const sl = round2(Math.min(entryPrice, supportPrice) * 0.98);
-    const riskDist = Math.max(0.01, entryPrice - sl);
-    const minRrTp = round2(entryPrice + riskDist * 1.6);
-    const resPrice =
-      rangeBox.resistancePrice !== null &&
-      Number.isFinite(rangeBox.resistancePrice) &&
-      rangeBox.resistancePrice > entryPrice
-        ? round2(rangeBox.resistancePrice)
-        : null;
-    const tp =
-      resPrice !== null && resPrice >= minRrTp
-        ? resPrice
-        : round2(entryPrice + riskDist * 2);
+    const tp = round2(rangeBox.resistancePrice);
 
     const effectiveQuoteTs = quoteTimestampIso ?? dataTimestampIso ?? null;
     const effectiveDataTs = dataTimestampIso ?? quoteTimestampIso ?? null;
@@ -6860,6 +6859,9 @@ export class AIStockPatternAndPaperTradeEngine {
       strategyName: "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH",
       entryKind: "SUPPORT_TOUCH",
       skipVolumeValidation: true,
+      initialCapitalAllocationInr: SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR,
+      maxTotalCapitalAllocationInr: SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR,
+      manualSlOnly: true,
       side: "LONG",
       breakoutTriggerPrice: supportPrice,
       currentMarketPrice: entryPrice,

@@ -52,6 +52,7 @@ export interface PaperSignalEntryInput {
   side?: "LONG" | "SHORT";
   entryPrice: number;
   stopLossPrice: number | null | undefined;
+  manualSlOnly?: boolean;
   targetPrice?: number | null | undefined;
   allowOptionalTarget?: boolean;
   trailingStopEnabled?: boolean;
@@ -556,6 +557,7 @@ export class PaperTradingOperationsEngine {
         allocatedCapitalInr,
         initialStopLossPrice: stopLossPrice,
         stopLossPrice,
+        manualSlOnly: Boolean(input.manualSlOnly),
         trailingStopEnabled: Boolean(input.trailingStopEnabled),
         trailingStopDistance:
           input.trailingStopEnabled && input.trailingStopDistance
@@ -800,13 +802,16 @@ export class PaperTradingOperationsEngine {
       pos.updatedAtIso = referenceNowIso;
 
       // Evaluate deterministic exits:
-      // Priority 1: Stop Loss / Trailing Stop Hit
+      // Priority 1: Stop Loss / Trailing Stop Hit (disabled for manualSlOnly / SUPPORT_TOUCH positions)
+      const autoSlDisabled =
+        pos.manualSlOnly === true ||
+        pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH";
       const isSlBreached =
         pos.side === "LONG"
           ? barLow <= pos.stopLossPrice
           : barHigh >= pos.stopLossPrice;
 
-      if (isSlBreached) {
+      if (!autoSlDisabled && isSlBreached) {
         const isTrailingHit =
           pos.trailingStopEnabled &&
           ((pos.side === "LONG" && pos.stopLossPrice > pos.initialStopLossPrice) ||
@@ -1079,9 +1084,48 @@ export class PaperTradingOperationsEngine {
     throw new Error(`CLOSED_POSITION_IMMUTABLE: Cannot reopen position ${tradeId}.`);
   }
 
+  public setPositionManualSlOnly(tradeId: string, manualSlOnly: boolean): void {
+    const pos = this.positionsById.get(tradeId);
+    if (pos && pos.status === "OPEN") {
+      pos.manualSlOnly = manualSlOnly;
+    }
+  }
+
+  public updatePositionStopLoss(params: {
+    tradeId: string;
+    stopLossPrice: number;
+    nowIso?: string;
+  }): PaperMonitoredPosition {
+    this.assertPaperSafetyInvariants();
+    const pos = this.positionsById.get(params.tradeId);
+    if (!pos) {
+      throw new Error(`POSITION_NOT_FOUND: Paper position ${params.tradeId} not found.`);
+    }
+    if (pos.status !== "OPEN") {
+      throw new Error(
+        `POSITION_NOT_OPEN: Cannot update stop loss for position ${params.tradeId} with status ${pos.status}.`
+      );
+    }
+    const nextSl = round2(params.stopLossPrice);
+    if (!Number.isFinite(nextSl) || nextSl <= 0) {
+      throw new Error(`INVALID_STOP_LOSS: Stop loss must be a positive finite number.`);
+    }
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    pos.stopLossPrice = nextSl;
+    const currentRiskPerUnit =
+      pos.side === "LONG"
+        ? Math.max(0, pos.entryPrice - pos.stopLossPrice)
+        : Math.max(0, pos.stopLossPrice - pos.entryPrice);
+    pos.riskExposureInr = round2(currentRiskPerUnit * pos.quantity);
+    pos.riskExposurePct = round2((currentRiskPerUnit / pos.entryPrice) * 100);
+    pos.updatedAtIso = nowIso;
+    this.persistState(nowIso);
+    return structuredClone(pos);
+  }
+
   /**
    * Phase 22 — Applies a risk-validated optional manual averaging addition (+₹50,000 max, up to ₹1,50,000 total cap)
-   * to an existing OPEN paper position without loosening the mandatory stop loss.
+   * or SUPPORT_TOUCH 3-tranche auto-averaging addition to an existing OPEN paper position.
    */
   public applyApprovedPositionAveraging(params: {
     tradeId: string;
@@ -1092,6 +1136,7 @@ export class PaperTradingOperationsEngine {
     newTotalInvestedInr: number;
     newRiskExposureInr: number;
     newRiskExposurePct: number;
+    allowManualSlOnly?: boolean;
     nowIso?: string;
   }): PaperMonitoredPosition {
     this.assertPaperSafetyInvariants();
@@ -1122,10 +1167,16 @@ export class PaperTradingOperationsEngine {
       throw new Error("INVALID_AVERAGING_PARAMETERS: Price and added quantity must be valid positive numbers.");
     }
 
-    // Mandatory Stop Loss must never be loosened or invalidated
+    // Mandatory Stop Loss must never be loosened or invalidated on standard breakout/retest trades;
+    // manualSlOnly / SUPPORT_TOUCH positions manage SL manually so averaging is allowed below initial SL.
+    const isManualSlAllowed =
+      pos.manualSlOnly === true ||
+      params.allowManualSlOnly === true ||
+      pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH";
     if (
-      (pos.side === "LONG" && pos.stopLossPrice >= newAvgPrice) ||
-      (pos.side === "SHORT" && pos.stopLossPrice <= newAvgPrice)
+      !isManualSlAllowed &&
+      ((pos.side === "LONG" && pos.stopLossPrice >= newAvgPrice) ||
+        (pos.side === "SHORT" && pos.stopLossPrice <= newAvgPrice))
     ) {
       throw new Error(
         `INVALID_STOP_LOSS_DIRECTION: Stop Loss ₹${pos.stopLossPrice} is invalid for new average entry ₹${newAvgPrice}.`

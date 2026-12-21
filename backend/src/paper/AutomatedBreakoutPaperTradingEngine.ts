@@ -28,6 +28,11 @@ import {
   PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
   PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR,
   PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR,
+  SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR,
+  SUPPORT_TOUCH_MAX_TRANCHES,
+  SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR,
+  SUPPORT_TOUCH_TRANCHE2_CAPITAL_INR,
+  SUPPORT_TOUCH_TRANCHE3_CAPITAL_INR,
   type Phase15ActiveSignalRecord,
   type Phase15AutomatedPaperSnapshot,
   type Phase15BreakoutSignalCandidate,
@@ -226,6 +231,13 @@ export interface Phase15TradeMetadataRecord {
   consolidationHigh?: number | null;
   breakoutTimestampIso?: string | null;
   entryPriceSource?: string | null;
+  entryKind?: "BREAKOUT" | "RETEST" | "SUPPORT_TOUCH" | null;
+  manualSlOnly?: boolean;
+  trancheCount?: number;
+  tranche1EntryPrice?: number | null;
+  tranche2EntryPrice?: number | null;
+  tranche3EntryPrice?: number | null;
+  maxTotalCapitalCapInr?: number | null;
 }
 
 export interface Phase15PersistedState {
@@ -576,6 +588,16 @@ export class AutomatedBreakoutPaperTradingEngine {
     if (saved.tradeMetaByTradeId && typeof saved.tradeMetaByTradeId === "object") {
       for (const [tid, meta] of Object.entries(saved.tradeMetaByTradeId)) {
         this.tradeMetaByTradeId.set(tid, { ...meta });
+      }
+    }
+    for (const pos of this.paperEngine.getOpenPositions()) {
+      const meta = this.tradeMetaByTradeId.get(pos.tradeId);
+      if (
+        meta?.manualSlOnly === true ||
+        meta?.entryKind === "SUPPORT_TOUCH" ||
+        pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH"
+      ) {
+        this.paperEngine.setPositionManualSlOnly(pos.tradeId, true);
       }
     }
 
@@ -937,6 +959,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     stopLossPrice: number;
     strategyTargetPrice?: number | null;
     preferredRiskRewardRatio?: 2 | 3;
+    allowDirectResistanceTarget?: boolean;
   }): {
     targetPrice: number;
     source: Phase15TargetSource;
@@ -985,7 +1008,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       const target = round2(strategyTargetPrice);
       const rewardPerShare = round2(Math.abs(target - entryPrice));
       const rr = riskPerShare > 0 ? round2(rewardPerShare / riskPerShare) : 0;
-      const adequate = rr >= 1.5;
+      const adequate = params.allowDirectResistanceTarget === true ? true : rr >= 1.5;
       return {
         targetPrice: target,
         source: "STRATEGY_DEFINED_TARGET",
@@ -1032,6 +1055,7 @@ export class AutomatedBreakoutPaperTradingEngine {
     sector?: string | null;
     entryPrice: number;
     stopLossPrice: number;
+    initialCapitalAllocationInr?: number | null;
   }): {
     quantity: number;
     limitingFactor: string;
@@ -1102,9 +1126,15 @@ export class AutomatedBreakoutPaperTradingEngine {
       ? Math.floor(remainingOpenRiskInr / riskPerShare)
       : Number.MAX_SAFE_INTEGER;
 
-    // 3. Remaining single-symbol exposure cap (Initial entry strictly capped at ₹1,00,000 per stock)
+    // 3. Remaining single-symbol exposure cap (Initial entry capped at ₹1,00,000 for breakout/retest, or explicit per-strategy cap e.g. ₹30,000 Tranche 1 for SUPPORT_TOUCH)
+    const targetInitialCap =
+      typeof params.initialCapitalAllocationInr === "number" &&
+      Number.isFinite(params.initialCapitalAllocationInr) &&
+      params.initialCapitalAllocationInr > 0
+        ? params.initialCapitalAllocationInr
+        : PHASE22_INITIAL_CAPITAL_ALLOCATION_INR;
     const maxSymbolExpInr = Math.min(
-      PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
+      targetInitialCap,
       settings.maxSingleSymbolExposureInr,
       (cap.startingPaperCapitalInr * settings.maxSingleSymbolExposurePct) / 100
     );
@@ -1315,6 +1345,214 @@ export class AutomatedBreakoutPaperTradingEngine {
     return candidate.confirmationTimestampIso;
   }
 
+  private isSupportTouchCandidate(
+    candidate: Phase15BreakoutSignalCandidate
+  ): boolean {
+    return (
+      candidate.entryKind === "SUPPORT_TOUCH" ||
+      candidate.strategyName === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH"
+    );
+  }
+
+  private isSupportTouchPosition(
+    pos: { strategy: string; manualSlOnly?: boolean },
+    meta?: Phase15TradeMetadataRecord | null
+  ): boolean {
+    return (
+      meta?.entryKind === "SUPPORT_TOUCH" ||
+      pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH"
+    );
+  }
+
+  public updateOpenPositionStopLoss(params: {
+    tradeId: string;
+    stopLossPrice: number;
+    nowIso?: string;
+  }): Phase15EnrichedOpenPosition {
+    this.assertPaperOnlyInvariants();
+    const updated = this.paperEngine.updatePositionStopLoss(params);
+    this.persistState();
+    return this.enrichOpenPosition(updated);
+  }
+
+  private evaluateSupportTouchAutoAveraging(
+    symbol: string,
+    livePrice: number,
+    nowIso: string
+  ): void {
+    if (!Number.isFinite(livePrice) || livePrice <= 0) return;
+    const riskSnap = this.riskEngine.getSnapshot(nowIso);
+    if (riskSnap.killSwitch.isActive) return;
+
+    const cleanSym = normalizeNseSymbol(symbol);
+    const openForSymbol = this.paperEngine
+      .getOpenPositions()
+      .filter((p) => normalizeNseSymbol(p.symbol) === cleanSym);
+
+    for (const pos of openForSymbol) {
+      const meta = this.tradeMetaByTradeId.get(pos.tradeId);
+      if (!this.isSupportTouchPosition(pos, meta) || pos.side !== "LONG") {
+        continue;
+      }
+
+      const trancheCount = meta?.trancheCount ?? 1;
+      const maxCap =
+        meta?.maxTotalCapitalCapInr ?? SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR;
+      if (
+        trancheCount >= SUPPORT_TOUCH_MAX_TRANCHES ||
+        pos.allocatedCapitalInr >= maxCap
+      ) {
+        continue;
+      }
+
+      const execPrice = round2(livePrice);
+      const t1Entry =
+        meta?.tranche1EntryPrice ?? meta?.originalEntryPrice ?? pos.entryPrice;
+      const t2Entry = meta?.tranche2EntryPrice ?? null;
+
+      let nextTranche: 2 | 3 | null = null;
+      let trancheBudget = 0;
+      if (trancheCount === 1 && execPrice <= t1Entry * 0.99) {
+        nextTranche = 2;
+        trancheBudget = Math.min(
+          SUPPORT_TOUCH_TRANCHE2_CAPITAL_INR,
+          Math.max(0, maxCap - pos.allocatedCapitalInr)
+        );
+      } else if (
+        trancheCount === 2 &&
+        t2Entry !== null &&
+        execPrice <= t2Entry * 0.99
+      ) {
+        nextTranche = 3;
+        trancheBudget = Math.min(
+          SUPPORT_TOUCH_TRANCHE3_CAPITAL_INR,
+          Math.max(0, maxCap - pos.allocatedCapitalInr)
+        );
+      }
+
+      if (nextTranche === null || trancheBudget < execPrice) {
+        continue;
+      }
+
+      const addedQuantity = Math.floor(trancheBudget / execPrice);
+      if (addedQuantity < 1) {
+        continue;
+      }
+
+      const addedInvestedInr = round2(addedQuantity * execPrice);
+      const previousEntryPrice = pos.entryPrice;
+      const previousQuantity = pos.quantity;
+      const previousInvestedInr = pos.allocatedCapitalInr;
+      const newTotalInvestedInr = round2(previousInvestedInr + addedInvestedInr);
+      if (newTotalInvestedInr > maxCap) {
+        continue;
+      }
+
+      const newTotalQuantity = previousQuantity + addedQuantity;
+      const newAverageEntryPrice = round2(
+        newTotalInvestedInr / newTotalQuantity
+      );
+      const newPositionRiskAtStopInr = round2(
+        Math.max(0, newAverageEntryPrice - pos.stopLossPrice) * newTotalQuantity
+      );
+      const newPositionRiskPct =
+        newAverageEntryPrice > 0
+          ? round2(
+              (Math.max(0, newAverageEntryPrice - pos.stopLossPrice) /
+                newAverageEntryPrice) *
+                100
+            )
+          : 0;
+
+      const updatedRawPos = this.paperEngine.applyApprovedPositionAveraging({
+        tradeId: pos.tradeId,
+        addedPrice: execPrice,
+        addedQuantity,
+        newAverageEntryPrice,
+        newTotalQuantity,
+        newTotalInvestedInr,
+        newRiskExposureInr: newPositionRiskAtStopInr,
+        newRiskExposurePct: newPositionRiskPct,
+        allowManualSlOnly: true,
+        nowIso,
+      });
+
+      const origEntry = meta?.originalEntryPrice ?? previousEntryPrice;
+      const origQty = meta?.originalQuantity ?? previousQuantity;
+      const initInvested =
+        meta?.initialInvestedInr ?? round2(origEntry * origQty);
+      const newAveragedCapitalInr = round2(
+        (meta?.averagedCapitalInr ?? 0) + addedInvestedInr
+      );
+      const remainingAllocationInr = round2(
+        Math.max(0, maxCap - newTotalInvestedInr)
+      );
+
+      const txRecord: Phase22AveragingTransactionRecord = {
+        transactionId: `P22-SUP-T${nextTranche}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+        tradeId: pos.tradeId,
+        symbol: pos.symbol,
+        timestampIso: nowIso,
+        addedPrice: execPrice,
+        addedQuantity,
+        addedInvestedInr,
+        previousEntryPrice,
+        previousQuantity,
+        previousInvestedInr,
+        newAverageEntryPrice,
+        newTotalQuantity,
+        newTotalInvestedInr,
+        remainingAllocationInr,
+        stopLossPricePreserved: updatedRawPos.stopLossPrice,
+        targetPricePreserved: updatedRawPos.targetPrice ?? 0,
+        riskAtStopAfterInr: newPositionRiskAtStopInr,
+      };
+
+      const nextMeta: Phase15TradeMetadataRecord = {
+        ...(meta ?? {
+          sector: "UNCLASSIFIED",
+          stopLossSource: "STRATEGY_STRUCTURAL_STOP" as const,
+          targetSource: "STRATEGY_DEFINED_TARGET" as const,
+        }),
+        entryKind: "SUPPORT_TOUCH",
+        manualSlOnly: true,
+        originalEntryPrice: origEntry,
+        originalQuantity: origQty,
+        initialInvestedInr: initInvested,
+        averagedCapitalInr: newAveragedCapitalInr,
+        averagingCount: (meta?.averagingCount ?? 0) + 1,
+        averagingHistory: [...(meta?.averagingHistory ?? []), txRecord],
+        trancheCount: nextTranche,
+        tranche1EntryPrice: t1Entry,
+        tranche2EntryPrice: nextTranche === 2 ? execPrice : t2Entry,
+        tranche3EntryPrice:
+          nextTranche === 3 ? execPrice : meta?.tranche3EntryPrice ?? null,
+        maxTotalCapitalCapInr: maxCap,
+      };
+      this.tradeMetaByTradeId.set(pos.tradeId, nextMeta);
+
+      this.recordLifecycleEvent({
+        signalId: pos.originatingSignalId,
+        tradeId: pos.tradeId,
+        symbol: pos.symbol,
+        stage: "POSITION_MONITORED",
+        detail: `SUPPORT_TOUCH Tranche ${nextTranche} auto-average (+₹${addedInvestedInr.toFixed(
+          2
+        )}) executed for ${pos.symbol}: Added ${addedQuantity} shares @ ₹${execPrice.toFixed(
+          2
+        )}. Avg Entry: ₹${newAverageEntryPrice.toFixed(
+          2
+        )}, Total Qty: ${newTotalQuantity}, Total Invested: ₹${newTotalInvestedInr.toFixed(
+          2
+        )} / ₹${maxCap.toFixed(2)}.`,
+        metadata: { ...txRecord, tranche: nextTranche },
+        nowIso,
+      });
+
+      this.persistState();
+    }
+  }
+
   public async processBreakoutSignalAutomaticallyAsync(
     candidate: Phase15BreakoutSignalCandidate,
     nowIso?: string
@@ -1421,11 +1659,13 @@ export class AutomatedBreakoutPaperTradingEngine {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
     }
 
+    const isSupportTouch = this.isSupportTouchCandidate(candidate);
     const tpCalc = this.calculateAutomaticTarget({
       side,
       entryPrice: execPrice,
       stopLossPrice: slCalc.stopLossPrice,
       strategyTargetPrice: candidate.strategyTargetPrice,
+      allowDirectResistanceTarget: isSupportTouch,
     });
     if (tpCalc.adequateRiskReward !== true) {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
@@ -1436,6 +1676,10 @@ export class AutomatedBreakoutPaperTradingEngine {
       sector,
       entryPrice: execPrice,
       stopLossPrice: slCalc.stopLossPrice,
+      initialCapitalAllocationInr: isSupportTouch
+        ? candidate.initialCapitalAllocationInr ??
+          SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR
+        : candidate.initialCapitalAllocationInr,
     });
     if (sizing.quantity < 1) {
       return this.processBreakoutSignalAutomatically(candidate, nowIso);
@@ -1498,6 +1742,19 @@ export class AutomatedBreakoutPaperTradingEngine {
         metadata: {
           stopLossSource: slCalc.source,
           targetSource: tpCalc.source,
+          entryKind: isSupportTouch
+            ? "SUPPORT_TOUCH"
+            : candidate.entryKind ?? null,
+          manualSlOnly: isSupportTouch || candidate.manualSlOnly === true,
+          ...(isSupportTouch
+            ? {
+                trancheCount: 1,
+                tranche1EntryPrice: execPrice,
+                maxTotalCapitalCapInr:
+                  candidate.maxTotalCapitalAllocationInr ??
+                  SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR,
+              }
+            : {}),
         },
       });
     } catch (rpcErr) {
@@ -1841,11 +2098,13 @@ export class AutomatedBreakoutPaperTradingEngine {
       }
 
       // Section 4: Automatic Target Calculation (1. Strategy target -> 2. 1:2 Risk/Reward fallback)
+      const isSupportTouch = this.isSupportTouchCandidate(candidate);
       const tpCalc = this.calculateAutomaticTarget({
         side,
         entryPrice: execPrice,
         stopLossPrice: slCalc.stopLossPrice,
         strategyTargetPrice: candidate.strategyTargetPrice,
+        allowDirectResistanceTarget: isSupportTouch,
       });
       if (tpCalc.adequateRiskReward !== true) {
         const rrReason =
@@ -1896,6 +2155,10 @@ export class AutomatedBreakoutPaperTradingEngine {
         sector,
         entryPrice: execPrice,
         stopLossPrice: slCalc.stopLossPrice,
+        initialCapitalAllocationInr: isSupportTouch
+          ? candidate.initialCapitalAllocationInr ??
+            SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR
+          : candidate.initialCapitalAllocationInr,
       });
 
       // Stage 3: RISK_CHECK via Phase 14 CentralizedRiskManagementEngine
@@ -1911,6 +2174,7 @@ export class AutomatedBreakoutPaperTradingEngine {
         side,
         entryPrice: execPrice,
         stopLossPrice: slCalc.stopLossPrice,
+        manualSlOnly: isSupportTouch || candidate.manualSlOnly === true,
         targetPrice: tpCalc.targetPrice,
         quantity: requestedQtyForRiskEval,
         dataFreshness: candidate.dataFreshness,
@@ -1963,6 +2227,7 @@ export class AutomatedBreakoutPaperTradingEngine {
         side,
         entryPrice: execPrice,
         stopLossPrice: slCalc.stopLossPrice,
+        manualSlOnly: isSupportTouch || candidate.manualSlOnly === true,
         targetPrice: tpCalc.targetPrice,
         quantity: sizing.quantity,
         dataFreshness: candidate.dataFreshness,
@@ -1984,6 +2249,10 @@ export class AutomatedBreakoutPaperTradingEngine {
       }
 
       const pos = execResult.position;
+      const isManualSlOnly = isSupportTouch || candidate.manualSlOnly === true;
+      if (isManualSlOnly) {
+        this.paperEngine.setPositionManualSlOnly(pos.tradeId, true);
+      }
       this.tradeMetaByTradeId.set(pos.tradeId, {
         ownerUserId: candidate.ownerUserId ?? null,
         sector,
@@ -2004,6 +2273,21 @@ export class AutomatedBreakoutPaperTradingEngine {
           (typeof candidate.executionPrice === "number"
             ? "COMPLETED_BREAKOUT_CANDLE_CLOSE"
             : "MARKET_PRICE"),
+        entryKind: isSupportTouch
+          ? "SUPPORT_TOUCH"
+          : candidate.entryKind ?? null,
+        manualSlOnly: isManualSlOnly,
+        ...(isSupportTouch
+          ? {
+              trancheCount: 1,
+              tranche1EntryPrice: pos.entryPrice,
+              tranche2EntryPrice: null,
+              tranche3EntryPrice: null,
+              maxTotalCapitalCapInr:
+                candidate.maxTotalCapitalAllocationInr ??
+                SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR,
+            }
+          : {}),
       });
 
       this.recordLifecycleEvent({
@@ -2163,13 +2447,19 @@ export class AutomatedBreakoutPaperTradingEngine {
         params.timestampIso ??
         new Date(effectiveNowMs).toISOString();
 
+      const monitorMeta = this.tradeMetaByTradeId.get(pos.tradeId);
+      const isManualSlOnly =
+        pos.manualSlOnly === true ||
+        monitorMeta?.manualSlOnly === true ||
+        this.isSupportTouchPosition(pos, monitorMeta);
+
       let triggeredExitPrice: number | null = null;
       let triggeredExitReason: string | null = null;
 
       if (params.candle) {
         const { low, high, close } = params.candle;
         if (pos.side === "LONG") {
-          if (low <= pos.stopLossPrice) {
+          if (!isManualSlOnly && low <= pos.stopLossPrice) {
             triggeredExitPrice = pos.stopLossPrice;
             triggeredExitReason = "STOP_LOSS_HIT";
           } else if (
@@ -2185,7 +2475,7 @@ export class AutomatedBreakoutPaperTradingEngine {
               : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
           }
         } else {
-          if (high >= pos.stopLossPrice) {
+          if (!isManualSlOnly && high >= pos.stopLossPrice) {
             triggeredExitPrice = pos.stopLossPrice;
             triggeredExitReason = "STOP_LOSS_HIT";
           } else if (
@@ -2208,7 +2498,7 @@ export class AutomatedBreakoutPaperTradingEngine {
       ) {
         const px = params.price;
         if (pos.side === "LONG") {
-          if (px <= pos.stopLossPrice) {
+          if (!isManualSlOnly && px <= pos.stopLossPrice) {
             triggeredExitPrice = px;
             triggeredExitReason = "STOP_LOSS_HIT";
           } else if (pos.targetPrice !== null && px >= pos.targetPrice) {
@@ -2221,7 +2511,7 @@ export class AutomatedBreakoutPaperTradingEngine {
               : params.strategyExitReason ?? "STRATEGY_EXIT_SIGNAL";
           }
         } else {
-          if (px >= pos.stopLossPrice) {
+          if (!isManualSlOnly && px >= pos.stopLossPrice) {
             triggeredExitPrice = px;
             triggeredExitReason = "STOP_LOSS_HIT";
           } else if (pos.targetPrice !== null && px <= pos.targetPrice) {
@@ -2237,7 +2527,6 @@ export class AutomatedBreakoutPaperTradingEngine {
       }
 
       if (triggeredExitPrice !== null && triggeredExitReason !== null) {
-        const monitorMeta = this.tradeMetaByTradeId.get(pos.tradeId);
         const rpcRes =
           ownership === "LEGACY_NULL_OWNER" &&
           typeof this.storage.closeLegacyNullOwnerPaperTradeAtomic === "function"
@@ -2346,6 +2635,23 @@ export class AutomatedBreakoutPaperTradingEngine {
       strategyExitSignal: exitSig,
       strategyExitReason: exitReasonText,
     });
+
+    const autoAvgQuotePrice =
+      typeof params.price === "number" &&
+      Number.isFinite(params.price) &&
+      params.price > 0
+        ? params.price
+        : params.candle &&
+            Number.isFinite(params.candle.close) &&
+            params.candle.close > 0
+          ? params.candle.close
+          : null;
+    if (
+      autoAvgQuotePrice !== null &&
+      updatedRaw.some((p) => p.status === "OPEN" && p.dataFreshness === "FRESH")
+    ) {
+      this.evaluateSupportTouchAutoAveraging(symbol, autoAvgQuotePrice, nowIso);
+    }
 
     const quotePrice =
       typeof params.price === "number" &&
@@ -3239,9 +3545,13 @@ export class AutomatedBreakoutPaperTradingEngine {
     const initialInvestedInr =
       meta.initialInvestedInr ?? round2(origEntryPrice * origQty);
     const averagedCapitalInr = meta.averagedCapitalInr ?? 0;
+    const isSupPos = this.isSupportTouchPosition(pos, meta);
+    const effectiveMaxCap = isSupPos
+      ? meta.maxTotalCapitalCapInr ?? SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR
+      : PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR;
     const totalInvestedInr = pos.allocatedCapitalInr;
     const remainingAllocationInr = round2(
-      Math.max(0, PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR - totalInvestedInr)
+      Math.max(0, effectiveMaxCap - totalInvestedInr)
     );
     const averagingCount = meta.averagingCount ?? 0;
     const averagingHistory = [...(meta.averagingHistory ?? [])];
@@ -3251,7 +3561,14 @@ export class AutomatedBreakoutPaperTradingEngine {
     let canAverage = true;
     let averagingBlockReason: string | null = null;
 
-    if (averagingCount >= 1) {
+    if (isSupPos) {
+      canAverage = false;
+      averagingBlockReason =
+        totalInvestedInr >= effectiveMaxCap ||
+        (meta.trancheCount ?? 1) >= SUPPORT_TOUCH_MAX_TRANCHES
+          ? "Maximum ₹50,000 SUPPORT_TOUCH cap reached"
+          : "Auto 3-tranche ₹50,000 SUPPORT_TOUCH scaling active";
+    } else if (averagingCount >= 1) {
       canAverage = false;
       averagingBlockReason = "Optional ₹50,000 averaging already used";
     } else if (totalInvestedInr >= PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR) {
@@ -3303,10 +3620,13 @@ export class AutomatedBreakoutPaperTradingEngine {
       dataFreshness: pos.dataFreshness,
       openedAtIso: pos.entryTimestampIso,
       lastUpdatedIso: pos.updatedAtIso,
-      initialCapitalAllocationTargetInr: PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
-      optionalAveragingAllocationTargetInr:
-        PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR,
-      maxStockAllocationCapInr: PHASE22_MAX_STOCK_CAPITAL_ALLOCATION_INR,
+      initialCapitalAllocationTargetInr: isSupPos
+        ? SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR
+        : PHASE22_INITIAL_CAPITAL_ALLOCATION_INR,
+      optionalAveragingAllocationTargetInr: isSupPos
+        ? SUPPORT_TOUCH_TRANCHE2_CAPITAL_INR
+        : PHASE22_OPTIONAL_AVERAGING_CAPITAL_INR,
+      maxStockAllocationCapInr: effectiveMaxCap,
       originalEntryPrice: origEntryPrice,
       originalQuantity: origQty,
       initialInvestedInr,
@@ -3326,6 +3646,18 @@ export class AutomatedBreakoutPaperTradingEngine {
       breakoutTimestampIso: meta.breakoutTimestampIso ?? null,
       entryPriceSource: meta.entryPriceSource ?? null,
       ownerUserId: meta.ownerUserId ?? null,
+      manualSlOnly:
+        pos.manualSlOnly === true || meta.manualSlOnly === true || isSupPos,
+      ...(isSupPos
+        ? {
+            trancheCount: meta.trancheCount ?? 1,
+            maxTranches: SUPPORT_TOUCH_MAX_TRANCHES,
+            tranche1EntryPrice: meta.tranche1EntryPrice ?? origEntryPrice,
+            tranche2EntryPrice: meta.tranche2EntryPrice ?? null,
+            tranche3EntryPrice: meta.tranche3EntryPrice ?? null,
+            maxTotalCapitalCapInr: effectiveMaxCap,
+          }
+        : {}),
     };
   }
 

@@ -122,6 +122,7 @@ export interface PaperMonitoredPosition {
   allocatedCapitalInr: number;
   initialStopLossPrice: number;
   stopLossPrice: number;
+  manualSlOnly?: boolean;
   trailingStopEnabled: boolean;
   trailingStopDistance: number | null;
   targetPrice: number | null;

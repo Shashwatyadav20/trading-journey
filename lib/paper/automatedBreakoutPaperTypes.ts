@@ -23,6 +23,12 @@ import type { PaperPositionDataFreshness } from "./paperTradingOperationsTypes";
 export const PHASE15_LIVE_TRADING = false as const;
 export const PHASE15_BROKER_EXECUTION = false as const;
 export const PHASE15_REAL_BROKER_ORDERS = 0 as const;
+
+export const SUPPORT_TOUCH_TRANCHE1_CAPITAL_INR = 30_000;
+export const SUPPORT_TOUCH_TRANCHE2_CAPITAL_INR = 10_000;
+export const SUPPORT_TOUCH_TRANCHE3_CAPITAL_INR = 10_000;
+export const SUPPORT_TOUCH_MAX_TOTAL_CAPITAL_INR = 50_000;
+export const SUPPORT_TOUCH_MAX_TRANCHES = 3;
 export const PHASE15_PAPER_TRADING_ONLY = true as const;
 export const PHASE15_FAIL_CLOSED_ON_RISK_FAILURE = true as const;
 
@@ -118,6 +124,12 @@ export interface Phase15BreakoutSignalCandidate {
   entryKind?: "BREAKOUT" | "RETEST" | "SUPPORT_TOUCH" | null;
   /** When true (e.g., SUPPORT_TOUCH entries), skips the >= 1.2x volume/RVOL validation gate */
   skipVolumeValidation?: boolean;
+  /** Optional per-strategy initial tranche capital cap (e.g. ₹30,000 for SUPPORT_TOUCH) */
+  initialCapitalAllocationInr?: number | null;
+  /** Optional per-strategy hard total capital cap (e.g. ₹50,000 for SUPPORT_TOUCH) */
+  maxTotalCapitalAllocationInr?: number | null;
+  /** When true (e.g., SUPPORT_TOUCH), disables automatic SL closing so SL is user-managed */
+  manualSlOnly?: boolean;
   consolidationTier?: string | null;
   consolidationRangePct?: number | null;
   consolidationLow?: number | null;
@@ -216,6 +228,14 @@ export interface Phase15EnrichedOpenPosition {
   breakoutTimestampIso?: string | null;
   entryPriceSource?: string | null;
   ownerUserId?: string | null;
+  /** SUPPORT_TOUCH 3-tranche scaling & manual-SL metadata */
+  manualSlOnly?: boolean;
+  trancheCount?: number;
+  maxTranches?: number;
+  tranche1EntryPrice?: number | null;
+  tranche2EntryPrice?: number | null;
+  tranche3EntryPrice?: number | null;
+  maxTotalCapitalCapInr?: number | null;
 }
 
 export interface Phase15ClosedTradeJournalRecord {
