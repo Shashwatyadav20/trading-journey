@@ -2449,25 +2449,38 @@ export function evaluate15mBreakoutConfirmation(params: {
   }
 
   const level = params.breakoutLevel;
-  // Evaluate completed 15m candles in chronological order for first valid close break
+  // Evaluate completed 15m candles in chronological order.
+  // If price breaks out, dips back across the level, and then reclaims on a later
+  // completed close, use the fresh reclaim candle rather than the failed earlier spike.
   let matchedCandle: Phase20OhlcvCandle | null = null;
+  let dippedBackAfterMatch = false;
   let sawWickOnly = false;
   for (const c of validCompleted) {
     if (direction === "BULLISH") {
       if (c.close > level) {
-        matchedCandle = c;
-        break;
-      }
-      if (c.high > level && c.close <= level) {
-        sawWickOnly = true;
+        if (!matchedCandle || dippedBackAfterMatch) {
+          matchedCandle = c;
+          dippedBackAfterMatch = false;
+        }
+      } else {
+        if (matchedCandle) {
+          dippedBackAfterMatch = true;
+        } else if (c.high > level) {
+          sawWickOnly = true;
+        }
       }
     } else {
       if (c.close < level) {
-        matchedCandle = c;
-        break;
-      }
-      if (c.low < level && c.close >= level) {
-        sawWickOnly = true;
+        if (!matchedCandle || dippedBackAfterMatch) {
+          matchedCandle = c;
+          dippedBackAfterMatch = false;
+        }
+      } else {
+        if (matchedCandle) {
+          dippedBackAfterMatch = true;
+        } else if (c.low < level) {
+          sawWickOnly = true;
+        }
       }
     }
   }
@@ -5517,12 +5530,13 @@ export class AIStockPatternAndPaperTradeEngine {
         const completed4h = prep.candles.filter(
           (c) => c.isComplete && isValidOhlcvCandle(c)
         );
-        const retest15mMatch = completed15m.find(
-          (c) => c.timestampIso === retestTs
-        );
-        const retest4hMatch = completed4h.find(
-          (c) => c.timestampIso === retestTs
-        );
+        const retestTsMs = Date.parse(retestTs);
+        const matchesRetestTs = (c: Phase20OhlcvCandle): boolean =>
+          c.timestampIso === retestTs ||
+          (Number.isFinite(retestTsMs) &&
+            Date.parse(c.timestampIso) === retestTsMs);
+        const retest15mMatch = completed15m.find(matchesRetestTs);
+        const retest4hMatch = completed4h.find(matchesRetestTs);
         const sameTfCandles = retest15mMatch
           ? completed15m
           : retest4hMatch

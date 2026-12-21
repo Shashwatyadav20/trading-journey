@@ -1510,29 +1510,52 @@ export class AutomatedBreakoutPaperTradingEngine {
     }
 
     if (!rpcRes || typeof rpcRes !== "object" || rpcRes.ok !== true) {
-      // Handle database rejection/timeout without creating any local phantom trade
+      // Handle database rejection/timeout without creating any local phantom trade,
+      // while persisting the rejected signal record & lifecycle event for observability.
+      const rejectionReason = rpcRes?.reason ?? "ATOMIC_RPC_REJECTED";
+      this.recordLifecycleEvent({
+        signalId,
+        tradeId: null,
+        symbol,
+        stage: "RISK_REJECTED",
+        detail: rejectionReason,
+        metadata: {
+          reason: rejectionReason,
+          sl: slCalc.stopLossPrice,
+          tp: tpCalc.targetPrice,
+          qty: sizing.quantity,
+        },
+        nowIso: referenceNowIso,
+      });
+      const rejectedRecord: Phase15ActiveSignalRecord = {
+        signalId,
+        symbol,
+        companyName,
+        strategyName,
+        breakoutTriggerPrice: candidate.breakoutTriggerPrice,
+        confirmationPrice: execPrice,
+        confirmationTimestampIso: candidate.confirmationTimestampIso,
+        calculatedStopLoss: slCalc.stopLossPrice,
+        stopLossSource: slCalc.source,
+        calculatedTarget: tpCalc.targetPrice,
+        targetSource: tpCalc.source,
+        calculatedQuantity: 0,
+        currentStage: "RISK_REJECTED",
+        statusReason: rejectionReason,
+        tradeId: null,
+        updatedAtIso: referenceNowIso,
+        aiConvictionScore: candidate.aiConvictionScore ?? null,
+        strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
+        breakoutSetupScore: candidate.breakoutSetupScore ?? null,
+        fundamentalResearchScore: candidate.fundamentalResearchScore ?? null,
+      };
+      this.activeSignalsById.set(signalId, rejectedRecord);
+      this.persistState();
       return {
         executed: false,
         stage: "RISK_REJECTED",
-        rejectionReason: rpcRes?.reason ?? "ATOMIC_RPC_REJECTED",
-        signalRecord: {
-          signalId,
-          symbol,
-          companyName,
-          strategyName,
-          breakoutTriggerPrice: candidate.breakoutTriggerPrice,
-          confirmationPrice: execPrice,
-          confirmationTimestampIso: candidate.confirmationTimestampIso,
-          calculatedStopLoss: slCalc.stopLossPrice,
-          stopLossSource: slCalc.source,
-          calculatedTarget: tpCalc.targetPrice,
-          targetSource: tpCalc.source,
-          calculatedQuantity: 0,
-          currentStage: "RISK_REJECTED",
-          statusReason: rpcRes.reason ?? "ATOMIC_RPC_REJECTED",
-          tradeId: null,
-          updatedAtIso: referenceNowIso,
-        },
+        rejectionReason,
+        signalRecord: rejectedRecord,
         openPosition: null,
       };
     }

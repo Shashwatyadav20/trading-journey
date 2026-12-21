@@ -447,7 +447,8 @@ export class BreakoutRetestLifecycleManager {
         created,
         input,
         currentIstDate,
-        nowIso
+        nowIso,
+        true
       );
       if (
         evaluated.state === "RETEST_EXPIRED" ||
@@ -502,7 +503,8 @@ export class BreakoutRetestLifecycleManager {
     record: BreakoutRetestLifecycleRecord,
     input: EvaluateBreakoutRetestInput,
     currentIstDate: string,
-    nowIso: string
+    nowIso: string,
+    isInitialBackfill = false
   ): BreakoutRetestLifecycleRecord {
     const confirmedDate =
       record.breakoutConfirmedSessionDateIst ?? currentIstDate;
@@ -670,7 +672,31 @@ export class BreakoutRetestLifecycleManager {
         : ((lvl - extreme) / lvl) * 100;
     };
 
-    for (const c of postBreakoutCompleted) {
+    const latestPostCompleted =
+      postBreakoutCompleted.length > 0
+        ? postBreakoutCompleted[postBreakoutCompleted.length - 1]
+        : null;
+    const isActivelyBeyondBreakout =
+      record.direction === "BULLISH"
+        ? latestPostCompleted !== null &&
+          latestPostCompleted.close > lvl &&
+          (input.currentLtp === null ||
+            !Number.isFinite(input.currentLtp) ||
+            input.currentLtp <= 0 ||
+            input.currentLtp > lvl)
+        : latestPostCompleted !== null &&
+          latestPostCompleted.close < lvl &&
+          (input.currentLtp === null ||
+            !Number.isFinite(input.currentLtp) ||
+            input.currentLtp <= 0 ||
+            input.currentLtp < lvl);
+
+    for (let i = 0; i < postBreakoutCompleted.length; i++) {
+      const c = postBreakoutCompleted[i];
+      const canSkipSupersededDip =
+        isInitialBackfill &&
+        i < postBreakoutCompleted.length - 1 &&
+        isActivelyBeyondBreakout;
       if (record.direction === "BULLISH") {
         const ext = updateExtreme(c.high);
         const movePct = computeMovePct(ext);
@@ -688,6 +714,9 @@ export class BreakoutRetestLifecycleManager {
         }
         // Deep drop >= 2.0% below breakout level -> FAILED_BREAKOUT_BELOW_ZONE
         if (lvl > 0 && (c.close <= lvl * 0.98 || c.low <= lvl * 0.98)) {
+          if (canSkipSupersededDip) {
+            continue;
+          }
           const breachPrice = round2(Math.min(c.close, c.low));
           return {
             ...next,
@@ -698,6 +727,9 @@ export class BreakoutRetestLifecycleManager {
         }
         // Decisive close below support/breakout zone -> RETEST_FAILED
         if (c.close < lvl - tol) {
+          if (canSkipSupersededDip) {
+            continue;
+          }
           return {
             ...next,
             state: "RETEST_FAILED",
@@ -740,6 +772,9 @@ export class BreakoutRetestLifecycleManager {
         }
         // Deep move >= 2.0% above bearish breakdown level -> FAILED_BREAKOUT_BELOW_ZONE
         if (lvl > 0 && (c.close >= lvl * 1.02 || c.high >= lvl * 1.02)) {
+          if (canSkipSupersededDip) {
+            continue;
+          }
           const breachPrice = round2(Math.max(c.close, c.high));
           return {
             ...next,
@@ -750,6 +785,9 @@ export class BreakoutRetestLifecycleManager {
         }
         // BEARISH: decisive close back above resistance/breakout zone -> RETEST_FAILED
         if (c.close > lvl + tol) {
+          if (canSkipSupersededDip) {
+            continue;
+          }
           return {
             ...next,
             state: "RETEST_FAILED",
@@ -1111,8 +1149,19 @@ export class BreakoutRetestLifecycleManager {
       for (const h of stagedHistory) {
         this.recordHistory(h);
       }
+      // stagedActive is ordered updated_at DESC (newest first).
+      // Never let a lower-priority row (e.g., stale BREAKOUT_WATCH) overwrite
+      // an active RETEST_CONFIRMED or RETEST_PENDING cycle for the same symbol/user.
+      const statePriority = (st: BreakoutRetestLifecycleState): number =>
+        st === "RETEST_CONFIRMED" ? 3 : st === "RETEST_PENDING" ? 2 : 1;
       for (const a of stagedActive) {
-        this.activeBySymbol.set(a.key, a.record);
+        const current = this.activeBySymbol.get(a.key);
+        if (
+          !current ||
+          statePriority(a.record.state) > statePriority(current.state)
+        ) {
+          this.activeBySymbol.set(a.key, a.record);
+        }
       }
 
       this.hydratedUsers.add(userId ?? "GLOBAL");
