@@ -211,6 +211,29 @@ export class TelegramScannerAlertService {
   public async sendScannerAlertAsync(
     payload: ScannerTelegramAlertPayload
   ): Promise<ScannerTelegramDispatchResult> {
+    if (payload.eventType === "CONSOLIDATION_OR_TRENDLINE_BREAKOUT") {
+      if (
+        !Number.isFinite(payload.price) ||
+        payload.price <= 0 ||
+        !Number.isFinite(payload.level) ||
+        payload.level <= 0 ||
+        payload.price <= payload.level
+      ) {
+        return {
+          sent: false,
+          deduped: false,
+          reason: "BREAKOUT_PRICE_NOT_ABOVE_LEVEL",
+        };
+      }
+      if (payload.price > payload.level * 1.05) {
+        return {
+          sent: false,
+          deduped: false,
+          reason: "BREAKOUT_OVEREXTENDED_GT_5PCT",
+        };
+      }
+    }
+
     const nowMs = payload.nowMs ?? Date.now();
     const key = this.buildDedupeKey(payload);
     const prevMs = this.cooldownByKey.get(key);

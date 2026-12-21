@@ -1258,6 +1258,16 @@ export class AutomatedBreakoutPaperTradingEngine {
       (side === "SHORT" && execPrice >= candidate.breakoutTriggerPrice)
     ) {
       return `BREAKOUT_PRICE_NOT_CONFIRMED: Execution price ₹${execPrice} did not clear trigger ₹${candidate.breakoutTriggerPrice}.`;
+    } else if (
+      (side === "LONG" && execPrice > candidate.breakoutTriggerPrice * 1.05) ||
+      (side === "SHORT" && execPrice < candidate.breakoutTriggerPrice * 0.95)
+    ) {
+      const extPct = round2(
+        (Math.abs(execPrice - candidate.breakoutTriggerPrice) /
+          candidate.breakoutTriggerPrice) *
+          100
+      );
+      return `BREAKOUT_OVEREXTENDED_REJECTED: Execution price ₹${execPrice} is +${extPct}% past breakout level ₹${candidate.breakoutTriggerPrice} (> 5% max extension).`;
     }
     if (
       side === "LONG" &&

@@ -5814,8 +5814,13 @@ export class AIStockPatternAndPaperTradeEngine {
         ) &&
         entryPrice > sl
       ) {
-        this.processedBreakoutSignals.add(directSignalId);
-        const directCandidate: Phase15BreakoutSignalCandidate = {
+        if (entryPrice <= triggerLevel) {
+          paperRejectionReason = `BREAKOUT_PRICE_NOT_CONFIRMED: Entry price ₹${entryPrice} is not above breakout level ₹${triggerLevel}.`;
+        } else if (entryPrice > triggerLevel * 1.05) {
+          paperRejectionReason = `BREAKOUT_OVEREXTENDED_REJECTED: Entry price ₹${entryPrice} is > 5% above breakout level ₹${triggerLevel}.`;
+        } else {
+          this.processedBreakoutSignals.add(directSignalId);
+          const directCandidate: Phase15BreakoutSignalCandidate = {
           signalId: directSignalId,
           ownerUserId: prep.input.userId,
           symbol: prep.symbol,
@@ -5872,6 +5877,7 @@ export class AIStockPatternAndPaperTradeEngine {
           };
         } else if (directRes.rejectionReason) {
           paperRejectionReason = directRes.rejectionReason;
+        }
         }
       }
     }
@@ -5952,7 +5958,9 @@ export class AIStockPatternAndPaperTradeEngine {
         ? recordWithoutLifecycle.longTrendlineBreakout!.trendlineBreakoutLevel!
         : rangeBoxBreakoutOk
         ? recordWithoutLifecycle.fundamentalRangeBox!.resistancePrice!
-        : recordWithoutLifecycle.breakoutPrice ?? liveOrEvalPrice;
+        : recordWithoutLifecycle.breakoutPrice ??
+          recordWithoutLifecycle.breakoutConfirmation.breakoutTriggerPrice ??
+          0;
       const brkStrategy = imp4hBreakoutOk
         ? "4H Impulse Trendline (15m Breakout)"
         : longTlBreakoutOk
@@ -5960,7 +5968,12 @@ export class AIStockPatternAndPaperTradeEngine {
         : rangeBoxBreakoutOk
         ? "Fundamental Range Box"
         : "Consolidation Breakout";
-      if (liveOrEvalPrice > 0 && brkLevel > 0) {
+      if (
+        liveOrEvalPrice > 0 &&
+        brkLevel > 0 &&
+        liveOrEvalPrice > brkLevel &&
+        liveOrEvalPrice <= brkLevel * 1.05
+      ) {
         void this.telegramAlerts
           .sendScannerAlertAsync({
             eventType: "CONSOLIDATION_OR_TRENDLINE_BREAKOUT",
