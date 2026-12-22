@@ -1,0 +1,304 @@
+import { describe, expect, it } from "vitest";
+import {
+  FO_HEDGE_CHECKLIST_STRATEGY_CODE,
+  FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES,
+  calculateFoTradeCosts,
+  computeSimpleMovingAverage,
+  detectWeeklyMarketStructure,
+  evaluateFoHedgeChecklist,
+  evaluateFoPaperJournal,
+  evaluateHedgeAndSizing,
+  evaluateMarketGate,
+  evaluateStockGate,
+  mapIndiaVixToHedgeStructure,
+  validateFoRiskRules,
+  type FOJournalTradeEntry,
+} from "../../../../lib/indian/foHedgeChecklistEngine";
+
+function makeJournalEntries(
+  count: number,
+  grossPnlInr: number,
+  costsPerTrade = { sttInr: 100, brokerageInr: 40, slippageInr: 60 }
+): FOJournalTradeEntry[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    tradeId: `JRN-${idx + 1}`,
+    symbol: "RELIANCE",
+    direction: "LONG",
+    closedAtIso: "2026-12-22T06:00:00.000Z",
+    grossPnlInr,
+    riskAmountInr: 10_000,
+    ...costsPerTrade,
+  }));
+}
+
+describe("FO_HEDGE_CHECKLIST — Gate, Hedge Sizing & Journal Validator", () => {
+  it("1. Market Gate requires 2 of 3 (Nifty vs 50/200 DMA, weekly HH-HL/LH-LL, FII cash & futures flow)", () => {
+    const passLong = evaluateMarketGate({
+      direction: "LONG",
+      niftyDailyClose: 24800,
+      nifty50Dma: 24300,
+      nifty200Dma: 23900,
+      weeklyStructure: "HH_HL",
+      fiiCashNetCr: -500, // FII fails, 2/3 still passes
+      fiiIndexFuturesNetCr: -200,
+    });
+    expect(passLong.passed).toBe(true);
+    expect(passLong.score).toBe(2);
+
+    const failLong = evaluateMarketGate({
+      direction: "LONG",
+      niftyDailyClose: 24800,
+      nifty50Dma: 24300,
+      nifty200Dma: 23900,
+      weeklyStructure: "SIDEWAYS",
+      fiiCashNetCr: 500,
+      fiiIndexFuturesNetCr: -100, // mixed flow fails
+    });
+    expect(failLong.passed).toBe(false);
+    expect(failLong.score).toBe(1);
+
+    const passShort = evaluateMarketGate({
+      direction: "SHORT",
+      niftyDailyClose: 23500,
+      nifty50Dma: 24100,
+      nifty200Dma: 24300,
+      weeklyStructure: "LH_LL",
+      fiiCashNetCr: -1200,
+      fiiIndexFuturesNetCr: -800,
+    });
+    expect(passShort.passed).toBe(true);
+    expect(passShort.score).toBe(3);
+
+    expect(computeSimpleMovingAverage([10, 20, 30, 40], 2)).toBe(35);
+    expect(
+      detectWeeklyMarketStructure([
+        { high: 100, low: 90, close: 95 },
+        { high: 102, low: 92, close: 99 },
+        { high: 108, low: 96, close: 106 },
+        { high: 112, low: 100, close: 110 },
+      ])
+    ).toBe("HH_HL");
+    expect(
+      detectWeeklyMarketStructure([
+        { high: 112, low: 100, close: 108 },
+        { high: 110, low: 98, close: 101 },
+        { high: 105, low: 94, close: 96 },
+        { high: 103, low: 90, close: 92 },
+      ])
+    ).toBe("LH_LL");
+  });
+
+  it("2. Stock Gate enforces 6/7 score + hard vetoes on R:R < 1:2 and Event in holding window", () => {
+    const baseValid = {
+      symbol: "RELIANCE",
+      direction: "LONG" as const,
+      spotPrice: 1300,
+      dma50: 1250,
+      dma200: 1200,
+      stockReturn1MPct: 6.5,
+      niftyReturn1MPct: 2.0,
+      stockReturn3MPct: 14.0,
+      niftyReturn3MPct: 5.0,
+      currentVolume: 2_000_000,
+      avgVolume20d: 1_200_000, // 1.67x >= 1.5x
+      rsi14: 61,
+      optionOpenInterest: 2500,
+      bidAskSpreadPct: 0.2,
+      hasEarningsOrEventInHoldingWindow: false,
+      entryPrice: 1300,
+      stopLossPrice: 1270, // risk 30
+      targetPrice: 1365, // reward 65 => R:R 2.17
+    };
+
+    const pass6of7 = evaluateStockGate({ ...baseValid, rsi14: 72 }); // only RSI fails -> 6/7
+    expect(pass6of7.passed).toBe(true);
+    expect(pass6of7.score).toBe(6);
+    expect(pass6of7.hardVetoes).toHaveLength(0);
+
+    // Hard veto 1: R:R < 1:2 blocks even with 6/7 score
+    const vetoRr = evaluateStockGate({ ...baseValid, targetPrice: 1345 }); // 45/30 = 1.5
+    expect(vetoRr.score).toBe(6);
+    expect(vetoRr.passed).toBe(false);
+    expect(vetoRr.hardVetoes).toContain("HARD_VETO_RR_BELOW_1_TO_2");
+
+    // Hard veto 2: Event in holding window blocks even with 6/7 score
+    const vetoEvent = evaluateStockGate({
+      ...baseValid,
+      hasEarningsOrEventInHoldingWindow: true,
+    });
+    expect(vetoEvent.score).toBe(6);
+    expect(vetoEvent.passed).toBe(false);
+    expect(vetoEvent.hardVetoes).toContain("HARD_VETO_EVENT_IN_HOLDING_WINDOW");
+
+    // Low score (5/7) fails without veto
+    const failScore = evaluateStockGate({
+      ...baseValid,
+      rsi14: 75,
+      currentVolume: 1_000_000, // 0.83x < 1.5x
+    });
+    expect(failScore.score).toBe(5);
+    expect(failScore.passed).toBe(false);
+  });
+
+  it("3. Maps India VIX bands accurately and computes lots = (portfolioValue * beta) / contractValue", () => {
+    expect(mapIndiaVixToHedgeStructure(12.5).structure).toBe("PROTECTIVE_PUT");
+    expect(mapIndiaVixToHedgeStructure(16.0).structure).toBe("PUT_SPREAD");
+    expect(mapIndiaVixToHedgeStructure(23.4).structure).toBe("COLLAR");
+
+    const sizing = evaluateHedgeAndSizing({
+      indiaVix: 15.8,
+      portfolioValueInr: 2_500_000,
+      portfolioBeta: 1.2,
+      indexSpotPrice: 24_000,
+      indexLotSize: 75, // contractValue = 1,800,000 => rawLots = 3,000,000 / 1,800,000 = 1.67 => 2 lots
+    });
+    expect(sizing.valid).toBe(true);
+    expect(sizing.vixMapping?.structure).toBe("PUT_SPREAD");
+    expect(sizing.contractValueInr).toBe(1_800_000);
+    expect(sizing.rawLots).toBe(1.67);
+    expect(sizing.recommendedLots).toBe(2);
+  });
+
+  it("4. Risk guardrails enforce max 1% risk, block averaging losing F&O legs, and block stock F&O into expiry", () => {
+    const ok = validateFoRiskRules({
+      accountCapitalInr: 2_500_000,
+      maxRiskInr: 25_000, // exactly 1.0%
+      instrumentType: "STOCK",
+      daysToExpiry: 10,
+      holdingDaysPlanned: 4,
+      isAveragingAction: false,
+    });
+    expect(ok.passed).toBe(true);
+
+    const riskViol = validateFoRiskRules({
+      accountCapitalInr: 2_500_000,
+      maxRiskInr: 30_000, // 1.2% > 1%
+      instrumentType: "INDEX",
+      daysToExpiry: 1,
+    });
+    expect(riskViol.passed).toBe(false);
+    expect(riskViol.violations).toContain("MAX_1PCT_RISK_PER_TRADE_EXCEEDED");
+
+    const avgViol = validateFoRiskRules({
+      accountCapitalInr: 2_500_000,
+      maxRiskInr: 10_000,
+      instrumentType: "INDEX",
+      daysToExpiry: 7,
+      isAveragingAction: true,
+      currentUnrealizedPnlInr: -4500,
+    });
+    expect(avgViol.passed).toBe(false);
+    expect(avgViol.violations).toContain("BLOCK_AVERAGING_LOSING_FO_LEG");
+
+    const expiryViol = validateFoRiskRules({
+      accountCapitalInr: 2_500_000,
+      maxRiskInr: 10_000,
+      instrumentType: "STOCK",
+      daysToExpiry: 1,
+    });
+    expect(expiryViol.passed).toBe(false);
+    expect(expiryViol.violations).toContain("BLOCK_STOCK_FO_HOLD_INTO_EXPIRY");
+
+    // Index F&O is cash-settled and exempt from physical expiry rule
+    const indexOk = validateFoRiskRules({
+      accountCapitalInr: 2_500_000,
+      maxRiskInr: 10_000,
+      instrumentType: "INDEX",
+      daysToExpiry: 1,
+    });
+    expect(indexOk.passed).toBe(true);
+  });
+
+  it("5. Deducts STT, brokerage, and slippage in expectancy and enforces 50-trade paper journal gate", () => {
+    const costs = calculateFoTradeCosts({
+      instrumentKind: "OPTION",
+      sellTurnoverInr: 100_000,
+      totalTurnoverInr: 200_000,
+    });
+    expect(costs.sttInr).toBe(100);
+    expect(costs.brokerageInr).toBe(40);
+    expect(costs.slippageInr).toBe(100);
+    expect(costs.totalCostsInr).toBe(240);
+
+    // 49 trades with positive expectancy -> gate PENDING
+    const pending = evaluateFoPaperJournal(makeJournalEntries(49, 1000));
+    expect(pending.journalGate.requiredTrades).toBe(
+      FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES
+    );
+    expect(pending.journalGate.gatePassed).toBe(false);
+    expect(pending.journalGate.remainingTrades).toBe(1);
+    expect(pending.expectancyNetInr).toBe(800); // 1000 gross - 200 costs
+
+    // 50 trades where costs erase gross profit -> gate BLOCKED
+    const negativeAfterCosts = evaluateFoPaperJournal(makeJournalEntries(50, 150));
+    expect(negativeAfterCosts.expectancyNetInr).toBe(-50); // 150 - 200
+    expect(negativeAfterCosts.journalGate.gatePassed).toBe(false);
+
+    // 50 trades with positive net expectancy -> gate PASSED
+    const passed = evaluateFoPaperJournal(makeJournalEntries(50, 1000));
+    expect(passed.expectancyNetInr).toBe(800);
+    expect(passed.expectancyR).toBe(0.08);
+    expect(passed.totalTransactionCostsInr).toBe(10_000);
+    expect(passed.journalGate.gatePassed).toBe(true);
+  });
+
+  it("6. Master orchestrator approves valid paper setup and keeps liveTrading/brokerExecution/realBrokerOrders locked", () => {
+    const res = evaluateFoHedgeChecklist({
+      market: {
+        direction: "LONG",
+        niftyDailyClose: 24800,
+        nifty50Dma: 24300,
+        nifty200Dma: 23900,
+        weeklyStructure: "HH_HL",
+        fiiCashNetCr: 1200,
+        fiiIndexFuturesNetCr: 600,
+      },
+      stock: {
+        symbol: "RELIANCE",
+        direction: "LONG",
+        spotPrice: 1300,
+        dma50: 1250,
+        dma200: 1200,
+        stockReturn1MPct: 5.5,
+        niftyReturn1MPct: 1.5,
+        stockReturn3MPct: 12,
+        niftyReturn3MPct: 4,
+        currentVolume: 2_500_000,
+        avgVolume20d: 1_500_000,
+        rsi14: 58,
+        optionOpenInterest: 3000,
+        bidAskSpreadPct: 0.15,
+        hasEarningsOrEventInHoldingWindow: false,
+        entryPrice: 1300,
+        stopLossPrice: 1270,
+        targetPrice: 1370,
+      },
+      hedge: {
+        indiaVix: 12.8,
+        portfolioValueInr: 2_500_000,
+        portfolioBeta: 1.0,
+        indexSpotPrice: 24800,
+        indexLotSize: 75,
+      },
+      risk: {
+        accountCapitalInr: 2_500_000,
+        maxRiskInr: 20_000,
+        instrumentType: "STOCK",
+        daysToExpiry: 12,
+        holdingDaysPlanned: 5,
+      },
+      journalEntries: makeJournalEntries(50, 1000),
+    });
+
+    expect(res.strategyCode).toBe(FO_HEDGE_CHECKLIST_STRATEGY_CODE);
+    expect(res.overallApproved).toBe(true);
+    expect(res.blockingReasons).toHaveLength(0);
+    expect(res.safetyInvariants).toEqual({
+      liveTrading: false,
+      brokerExecution: false,
+      realBrokerOrders: 0,
+      paperTradingOnly: true,
+    });
+  });
+});
+

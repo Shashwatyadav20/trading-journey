@@ -19,6 +19,7 @@ import {
   History,
   Search,
   Filter,
+  ShieldCheck,
 } from "lucide-react";
 import {
   type FOScannerSetup,
@@ -41,6 +42,7 @@ import {
 import { useLiveFoTicker, checkNseMarketHoursIST } from "@/hooks/useLiveFoTicker";
 import FOLiveCommandCenter, { FlashValue } from "./FOLiveCommandCenter";
 import FOOrderBlockEmaView from "./FOOrderBlockEmaView";
+import FOHedgeChecklistView from "./FOHedgeChecklistView";
 import {
   STORAGE_KEY_FO_ACTIVE as STORAGE_KEY_FO_ACTIVE_SPREADS,
   STORAGE_KEY_FO_HISTORY as STORAGE_KEY_FO_CLOSED_HISTORY,
@@ -55,7 +57,8 @@ type FODeskSubTab =
   | "OPTION_CHAIN"
   | "PAYOFF_SIMULATOR"
   | "ACTIVE_POSITIONS"
-  | "ORDER_BLOCK_EMA20";
+  | "ORDER_BLOCK_EMA20"
+  | "FO_HEDGE_CHECKLIST";
 
 function getTodayISTDateKey(): string {
   const now = new Date();
@@ -826,9 +829,22 @@ export default function FOQuantDeskView() {
           <Zap className="w-4 h-4" />
           <span>5. 15m/1H/4H Order Block + EMA 20</span>
         </button>
+
+        <button
+          onClick={() => setSubTab("FO_HEDGE_CHECKLIST")}
+          className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+            subTab === "FO_HEDGE_CHECKLIST"
+              ? "bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 text-white shadow-md shadow-emerald-500/25"
+              : "text-slate-400 hover:text-slate-100 hover:bg-slate-900"
+          }`}
+        >
+          <ShieldCheck className="w-4 h-4" />
+          <span>6. FO Hedge Checklist &amp; Journal</span>
+        </button>
       </div>
 
       {subTab === "ORDER_BLOCK_EMA20" && <FOOrderBlockEmaView />}
+      {subTab === "FO_HEDGE_CHECKLIST" && <FOHedgeChecklistView />}
 
       {/* Sub-Tab 0: Live F&O Command Center (1.5s ticking) */}
       {subTab === "LIVE_COMMAND_CENTER" && (

@@ -1,0 +1,291 @@
+import { NextRequest, NextResponse } from "next/server";
+import { FO_UNIVERSE } from "@/lib/indian/foQuantEngine";
+import {
+  FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  computeBetaVsBenchmark,
+  computeRsi14,
+  computeSimpleMovingAverage,
+  detectWeeklyMarketStructure,
+  evaluateFoHedgeChecklist,
+  type FOHedgeChecklistEvaluationInput,
+} from "@/lib/indian/foHedgeChecklistEngine";
+
+export const dynamic = "force-dynamic";
+
+interface DailyBar {
+  dateKey: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+function resolveYahooSymbol(rawSymbol: string): {
+  cleanSymbol: string;
+  yahooSymbol: string;
+  lotSize: number;
+  instrumentType: "INDEX" | "STOCK";
+} {
+  const cleaned = rawSymbol.trim().toUpperCase().replace(/\.NS$/i, "");
+  const match = FO_UNIVERSE.find(
+    (u) => u.cleanSymbol.toUpperCase() === cleaned
+  );
+  if (match) {
+    return {
+      cleanSymbol: match.cleanSymbol,
+      yahooSymbol: match.yahooSymbol,
+      lotSize: match.lotSize,
+      instrumentType: match.instrumentType,
+    };
+  }
+  if (cleaned === "NIFTY") {
+    return {
+      cleanSymbol: "NIFTY",
+      yahooSymbol: "^NSEI",
+      lotSize: 75,
+      instrumentType: "INDEX",
+    };
+  }
+  if (cleaned === "BANKNIFTY") {
+    return {
+      cleanSymbol: "BANKNIFTY",
+      yahooSymbol: "^NSEBANK",
+      lotSize: 30,
+      instrumentType: "INDEX",
+    };
+  }
+  return {
+    cleanSymbol: cleaned,
+    yahooSymbol: `${cleaned}.NS`,
+    lotSize: 250,
+    instrumentType: "STOCK",
+  };
+}
+
+async function fetchYahooDailyBars(
+  yahooSymbol: string,
+  range = "1y"
+): Promise<DailyBar[]> {
+  const encoded = encodeURIComponent(yahooSymbol);
+  const hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+
+  for (const host of hosts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const url = `https://${host}/v8/finance/chart/${encoded}?range=${range}&interval=1d&includePrePost=false`;
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      const result = json?.chart?.result?.[0];
+      if (!result) continue;
+
+      const timestamps: number[] = result.timestamp ?? [];
+      const quote = result.indicators?.quote?.[0] ?? {};
+      const out: DailyBar[] = [];
+
+      for (let i = 0; i < timestamps.length; i++) {
+        const open = quote.open?.[i];
+        const high = quote.high?.[i];
+        const low = quote.low?.[i];
+        const close = quote.close?.[i];
+        const volume = quote.volume?.[i] ?? 0;
+        if (
+          typeof open === "number" &&
+          typeof high === "number" &&
+          typeof low === "number" &&
+          typeof close === "number" &&
+          open > 0 &&
+          close > 0 &&
+          high >= low
+        ) {
+          out.push({
+            dateKey: new Date(timestamps[i] * 1000).toISOString().slice(0, 10),
+            open: Math.round(open * 100) / 100,
+            high: Math.round(high * 100) / 100,
+            low: Math.round(low * 100) / 100,
+            close: Math.round(close * 100) / 100,
+            volume: typeof volume === "number" && Number.isFinite(volume) ? volume : 0,
+          });
+        }
+      }
+      if (out.length > 0) return out;
+    } catch {
+      // Try next host
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [];
+}
+
+function getIsoWeekKey(dateKey: string): string {
+  const d = new Date(`${dateKey}T00:00:00Z`);
+  const day = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function aggregateWeeklyBars(daily: DailyBar[]) {
+  const byWeek = new Map<string, DailyBar[]>();
+  for (const bar of daily) {
+    const wk = getIsoWeekKey(bar.dateKey);
+    const arr = byWeek.get(wk) ?? [];
+    arr.push(bar);
+    byWeek.set(wk, arr);
+  }
+  return Array.from(byWeek.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, bars]) => ({
+      high: Math.max(...bars.map((b) => b.high)),
+      low: Math.min(...bars.map((b) => b.low)),
+      close: bars[bars.length - 1].close,
+    }));
+}
+
+function calcReturnPct(closes: number[], lookbackBars: number): number | null {
+  if (closes.length <= lookbackBars) return null;
+  const curr = closes[closes.length - 1];
+  const prev = closes[closes.length - 1 - lookbackBars];
+  if (!prev || prev <= 0) return null;
+  return Math.round(((curr - prev) / prev) * 10000) / 100;
+}
+
+export async function GET(req: NextRequest) {
+  const rawSym = req.nextUrl.searchParams.get("symbol") ?? "RELIANCE";
+  const resolved = resolveYahooSymbol(rawSym);
+
+  const [niftyBars, vixBars, stockBars] = await Promise.all([
+    fetchYahooDailyBars("^NSEI", "1y"),
+    fetchYahooDailyBars("^INDIAVIX", "3mo"),
+    fetchYahooDailyBars(resolved.yahooSymbol, "1y"),
+  ]);
+
+  if (niftyBars.length < 50 || stockBars.length < 50) {
+    return NextResponse.json(
+      {
+        ok: false,
+        dataAvailable: false,
+        symbol: resolved.cleanSymbol,
+        error: `Real-market daily candles unavailable from Yahoo Finance for ${resolved.cleanSymbol} / NIFTY. Zero mock fallback applied.`,
+        safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+      },
+      { status: 503 }
+    );
+  }
+
+  const niftyCloses = niftyBars.map((b) => b.close);
+  const stockCloses = stockBars.map((b) => b.close);
+  const stockVols = stockBars.map((b) => b.volume);
+
+  const weeklyNifty = aggregateWeeklyBars(niftyBars);
+  // Drop current incomplete week when detecting weekly structure if >= 5 weeks exist
+  const completedWeeklyNifty =
+    weeklyNifty.length >= 5 ? weeklyNifty.slice(0, -1) : weeklyNifty;
+
+  const avgVol20dSlice =
+    stockVols.length >= 21
+      ? stockVols.slice(-21, -1)
+      : stockVols.slice(Math.max(0, stockVols.length - 20));
+  const avgVolume20d =
+    avgVol20dSlice.length > 0
+      ? Math.round(
+          avgVol20dSlice.reduce((a, b) => a + b, 0) / avgVol20dSlice.length
+        )
+      : null;
+
+  const latestVix = vixBars.length > 0 ? vixBars[vixBars.length - 1].close : null;
+  const niftyDailyClose = niftyCloses[niftyCloses.length - 1];
+  const spotPrice = stockCloses[stockCloses.length - 1];
+
+  return NextResponse.json({
+    ok: true,
+    dataAvailable: true,
+    source: "YAHOO_FINANCE_REAL_DAILY",
+    fetchedAtIso: new Date().toISOString(),
+    marketSnapshot: {
+      niftyDailyClose,
+      nifty50Dma: computeSimpleMovingAverage(niftyCloses, 50),
+      nifty200Dma: computeSimpleMovingAverage(niftyCloses, 200),
+      weeklyStructure: detectWeeklyMarketStructure(completedWeeklyNifty),
+      indiaVix: latestVix,
+      niftyReturn1MPct: calcReturnPct(niftyCloses, 21),
+      niftyReturn3MPct: calcReturnPct(niftyCloses, 63),
+      niftyLotSize: 75,
+    },
+    stockSnapshot: {
+      symbol: resolved.cleanSymbol,
+      yahooSymbol: resolved.yahooSymbol,
+      instrumentType: resolved.instrumentType,
+      lotSize: resolved.lotSize,
+      spotPrice,
+      dma50: computeSimpleMovingAverage(stockCloses, 50),
+      dma200: computeSimpleMovingAverage(stockCloses, 200),
+      stockReturn1MPct: calcReturnPct(stockCloses, 21),
+      stockReturn3MPct: calcReturnPct(stockCloses, 63),
+      currentVolume: stockVols[stockVols.length - 1] ?? null,
+      avgVolume20d,
+      rsi14: computeRsi14(stockCloses),
+      beta: computeBetaVsBenchmark(stockCloses, niftyCloses, 60),
+    },
+    operatorInputsRequired: [
+      "fiiCashNetCr",
+      "fiiIndexFuturesNetCr",
+      "optionOpenInterest",
+      "bidAskSpreadPct",
+      "hasEarningsOrEventInHoldingWindow",
+      "daysToExpiry",
+    ],
+    safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  });
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const raw: unknown = await req.json();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid FO_HEDGE_CHECKLIST payload." },
+        { status: 400 }
+      );
+    }
+    const body = raw as FOHedgeChecklistEvaluationInput;
+    if (!body.market || !body.stock || !body.hedge || !body.risk) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Payload must include market, stock, hedge, and risk sections.",
+        },
+        { status: 400 }
+      );
+    }
+    const evaluation = evaluateFoHedgeChecklist(body);
+    return NextResponse.json({
+      ok: true,
+      evaluation,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to evaluate FO_HEDGE_CHECKLIST.",
+      },
+      { status: 400 }
+    );
+  }
+}
+
