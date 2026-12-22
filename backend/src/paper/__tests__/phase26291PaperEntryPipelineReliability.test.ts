@@ -393,7 +393,7 @@ describe("Phase 26.2.91 — Automatic Paper Entry Pipeline Reliability (14 Tests
     expect(createPaperTradeAtomic).not.toHaveBeenCalled();
   });
 
-  it("3. RPC is never called when volume validation fails", async () => {
+  it("3. Low live breakout-bar RVOL does not block valid breakout within 5%", async () => {
     const { engine, createPaperTradeAtomic } = createTestEngines();
     const res = await engine.evaluateStockAndOptionallyTriggerPaperTradeAsync(
       {
@@ -418,9 +418,8 @@ describe("Phase 26.2.91 — Automatic Paper Entry Pipeline Reliability (14 Tests
       "2026-12-08T04:32:00.000Z"
     );
 
-    expect(res.paperTradeTriggered).toBe(false);
-    expect(res.paperRejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
-    expect(createPaperTradeAtomic).not.toHaveBeenCalled();
+    expect(res.paperTradeTriggered, res.paperRejectionReason ?? "none").toBe(true);
+    expect(createPaperTradeAtomic).toHaveBeenCalledTimes(1);
   });
 
   it("4. Valid 15M volume evidence passes (>= 1.2x)", () => {
@@ -441,7 +440,7 @@ describe("Phase 26.2.91 — Automatic Paper Entry Pipeline Reliability (14 Tests
     expect(res.volumeConfirmed).toBe(true);
   });
 
-  it("5. Invalid/missing volume evidence fails closed (volumeConfirmed=false, RPC not called)", async () => {
+  it("5. Missing/zero volume evidence does not block valid breakout within 5%", async () => {
     const { engine, createPaperTradeAtomic } = createTestEngines();
     const candles15m = [
       {
@@ -473,9 +472,8 @@ describe("Phase 26.2.91 — Automatic Paper Entry Pipeline Reliability (14 Tests
       "2026-12-08T04:32:00.000Z"
     );
 
-    expect(res.paperTradeTriggered).toBe(false);
-    expect(res.paperRejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
-    expect(createPaperTradeAtomic).not.toHaveBeenCalled();
+    expect(res.paperTradeTriggered, res.paperRejectionReason ?? "none").toBe(true);
+    expect(createPaperTradeAtomic).toHaveBeenCalledTimes(1);
   });
 
   it("6 & 7. BREAKOUT_CONFIRMED does not prematurely enter a retest-required setup, and RETEST_CONFIRMED invokes paper-entry pipeline", async () => {

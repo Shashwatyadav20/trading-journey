@@ -251,7 +251,7 @@ describe("Phase 26.2.147 — Volume-Free SUPPORT_TOUCH Auto-Paper-Trading", () =
     expect(staleRes.rejectionReason).toContain("stale");
   });
 
-  it("4. standard breakout/retest entries still enforce >= 1.2x RVOL validation", async () => {
+  it("4. standard breakout/retest entries execute within 5% without blocking on live breakout-bar RVOL", async () => {
     const { engine } = createIsolatedPaperEngine();
     const nowIso = "2026-12-18T09:08:00.000Z";
 
@@ -283,9 +283,8 @@ describe("Phase 26.2.147 — Volume-Free SUPPORT_TOUCH Auto-Paper-Trading", () =
       nowIso
     );
 
-    expect(res.executed).toBe(false);
-    expect(res.stage).toBe("SIGNAL_REJECTED");
-    expect(res.rejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
+    expect(res.executed, res.rejectionReason ?? "none").toBe(true);
+    expect(res.openPosition?.symbol).toBe("COALINDIA");
   });
 
   it("5. end-to-end AIStockPatternAndPaperTradeEngine triggers BOTH SUPPORT_TOUCH alert and auto paper trade on low volume", async () => {

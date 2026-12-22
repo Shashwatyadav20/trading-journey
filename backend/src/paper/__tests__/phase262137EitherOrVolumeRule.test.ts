@@ -175,7 +175,7 @@ describe("Phase 26.2.137 — Either-Or Volume Rule (Breakout >= 1.2x OR Retest >
     expect(res.openPosition).not.toBeNull();
   });
 
-  it("3. Low breakout volume (< 1.2x) + low retest volume (< 1.2x) is REJECTED with INSUFFICIENT_VOLUME_REJECTED", async () => {
+  it("3. Low breakout volume (< 1.2x) + low retest volume (< 1.2x) executes within 5% without blocking on live breakout-bar RVOL", async () => {
     const engine = makeTestEngine();
     const res = await engine.processBreakoutSignalAutomaticallyAsync(
       makeCandidate({
@@ -191,8 +191,8 @@ describe("Phase 26.2.137 — Either-Or Volume Rule (Breakout >= 1.2x OR Retest >
       "2026-12-14T05:00:10.000Z"
     );
 
-    expect(res.executed).toBe(false);
-    expect(res.rejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
+    expect(res.executed, res.rejectionReason ?? "none").toBe(true);
+    expect(res.openPosition).not.toBeNull();
   });
 
   it("4. Persists and parses breakoutVolumeRatio & breakoutVolumeConfirmed across lifecycle confirmationReason", () => {

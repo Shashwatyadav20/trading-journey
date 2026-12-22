@@ -233,6 +233,8 @@ export interface Phase20ConsolidationBreakoutConfirmation {
   distanceFromBreakoutPct: number | null;
   volumeConfirmed: boolean;
   breakoutVolumeRatio: number | null;
+  impulseMoveVolumeRatio?: number | null;
+  consolidationBaseAvgVolume?: number | null;
   breakoutCandle: Phase20OhlcvCandle | null;
   confirmationTimestampIso: string | null;
   calculatedEntryPrice: number | null;

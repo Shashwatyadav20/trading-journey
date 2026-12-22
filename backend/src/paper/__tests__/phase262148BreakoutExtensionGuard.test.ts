@@ -201,11 +201,11 @@ describe("Phase 26.2.148 — Max 5% Breakout Extension & Upward Breakout Guards"
     expect(execRes.openPosition?.symbol).toBe("CYIENT");
   });
 
-  it("5. preserves SUPPORT_TOUCH volume-free entries and >= 1.2x RVOL gate for breakouts", async () => {
+  it("5. preserves SUPPORT_TOUCH volume-free entries and allows breakouts within 5% without blocking on live RVOL", async () => {
     const { engine } = createIsolatedPaperEngine();
     const nowIso = "2026-12-21T04:50:00.000Z";
 
-    // Low-volume breakout within 5% must still be rejected
+    // Low-volume breakout within 5% now executes without blocking on live breakout-bar RVOL
     const lowVolBrk = await engine.processBreakoutSignalAutomaticallyAsync(
       {
         signalId: "P20-BRK-user-1-CYIENT-LOW-VOL",
@@ -230,8 +230,8 @@ describe("Phase 26.2.148 — Max 5% Breakout Extension & Upward Breakout Guards"
       },
       nowIso
     );
-    expect(lowVolBrk.executed).toBe(false);
-    expect(lowVolBrk.rejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
+    expect(lowVolBrk.executed, lowVolBrk.rejectionReason ?? "none").toBe(true);
+    expect(lowVolBrk.openPosition?.symbol).toBe("CYIENT");
 
     // Volume-free SUPPORT_TOUCH must still pass
     const supportTouch = await engine.processBreakoutSignalAutomaticallyAsync(

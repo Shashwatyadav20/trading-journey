@@ -116,6 +116,8 @@ export interface Phase15BreakoutSignalCandidate {
   candleCompleted: boolean;
   volumeConfirmed: boolean;
   volumeRatio?: number | null;
+  impulseMoveVolumeRatio?: number | null;
+  consolidationBaseAvgVolume?: number | null;
   breakoutVolumeRatio?: number | null;
   breakoutVolumeConfirmed?: boolean;
   retestVolumeRatio?: number | null;
@@ -344,6 +346,8 @@ export interface Phase15ActiveSignalRecord {
   statusReason: string;
   tradeId: string | null;
   updatedAtIso: string;
+  impulseMoveVolumeRatio?: number | null;
+  consolidationBaseAvgVolume?: number | null;
   /** Strictly separated score metadata (never mixed or averaged) */
   aiConvictionScore?: number | null;
   strategy03Priority4hScore?: number | null;

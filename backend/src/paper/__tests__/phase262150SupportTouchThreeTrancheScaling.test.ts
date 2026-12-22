@@ -207,21 +207,21 @@ describe("Phase 26.2.150 — SUPPORT_TOUCH 3-Tranche ₹50,000 Scaling, Manual S
     expect(snap.safetyInvariants.realBrokerOrders).toBe(0);
   });
 
-  it("6. keeps standard BREAKOUT/RETEST rules isolated (₹1,00,000 allocation, >=1.2x RVOL, 5% extension guard, auto-SL)", async () => {
+  it("6. keeps standard BREAKOUT/RETEST rules isolated (₹1,00,000 allocation, 5% extension guard, auto-SL, no live RVOL block)", async () => {
     const { engine } = createIsolatedPaperEngine();
     const nowIso = "2026-12-21T06:10:00.000Z";
 
-    // Low-volume breakout must still be rejected
-    const lowVolRes = await engine.processBreakoutSignalAutomaticallyAsync(
+    // Overextended breakout (>5%) must still be rejected
+    const overExtRes = await engine.processBreakoutSignalAutomaticallyAsync(
       {
-        signalId: "P20-BRK-user-1-CYIENT-LOWVOL",
+        signalId: "P20-BRK-user-1-CYIENT-OVEREXT",
         ownerUserId: "user-1",
         symbol: "CYIENT",
         strategyName: "1_2M_TRENDLINE_BREAKOUT",
         side: "LONG",
         breakoutTriggerPrice: 1000,
-        currentMarketPrice: 1020,
-        executionPrice: 1020,
+        currentMarketPrice: 1060,
+        executionPrice: 1060,
         confirmationTimestampIso: nowIso,
         quoteTimestampIso: nowIso,
         dataTimestampIso: nowIso,
@@ -230,14 +230,14 @@ describe("Phase 26.2.150 — SUPPORT_TOUCH 3-Tranche ₹50,000 Scaling, Manual S
         volumeRatio: 0.9,
         consolidationTier: "MEDIUM_CLEAN",
         structuralStopLoss: 980,
-        strategyTargetPrice: 1080,
+        strategyTargetPrice: 1200,
         dataFreshness: "FRESH",
         dataAgeSeconds: 10,
       },
       nowIso
     );
-    expect(lowVolRes.executed).toBe(false);
-    expect(lowVolRes.rejectionReason).toContain("INSUFFICIENT_VOLUME_REJECTED");
+    expect(overExtRes.executed).toBe(false);
+    expect(overExtRes.rejectionReason).toContain("BREAKOUT_OVEREXTENDED_REJECTED");
 
     // Valid breakout uses ₹1,00,000 allocation and auto-closes on SL hit
     const brkRes = await engine.processBreakoutSignalAutomaticallyAsync(

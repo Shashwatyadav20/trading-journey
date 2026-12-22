@@ -247,7 +247,7 @@ describe("Phase 26.2.146 — Live Quote Timestamp for Retest Risk Freshness", ()
     expect(mock.positions).toHaveLength(0);
   });
 
-  it("4. fails closed when quoteTimestampIso itself is stale OR when RVOL is below 1.2x", async () => {
+  it("4. fails closed when quoteTimestampIso itself is stale, while low live RVOL no longer blocks within 5%", async () => {
     const { engine, mock } = createIsolatedEngine();
     await engine.hydrateFromDurableStorageAsync();
 
@@ -265,8 +265,9 @@ describe("Phase 26.2.146 — Live Quote Timestamp for Retest Risk Freshness", ()
     expect(staleQuoteRes.executed).toBe(false);
     expect(staleQuoteRes.stage).toBe("RISK_REJECTED");
     expect(staleQuoteRes.rejectionReason).toContain("stale");
+    expect(mock.positions).toHaveLength(0);
 
-    // Case 4b: Fresh quoteTimestampIso, but RVOL 0.84x (< 1.2x gate)
+    // Case 4b: Fresh quoteTimestampIso with RVOL 0.84x now executes within 5%
     const lowVolRes = await engine.processBreakoutSignalAutomaticallyAsync(
       buildHdfcbankRetestCandidate({
         signalId: "P20-RET-USER-HDFCBANK-LOW-VOL",
@@ -279,9 +280,7 @@ describe("Phase 26.2.146 — Live Quote Timestamp for Retest Risk Freshness", ()
       }),
       nowIso
     );
-    expect(lowVolRes.executed).toBe(false);
-    expect(lowVolRes.stage).toBe("SIGNAL_REJECTED");
-    expect(lowVolRes.rejectionReason).toContain("INSUFFICIENT_VOLUME");
-    expect(mock.positions).toHaveLength(0);
+    expect(lowVolRes.executed, lowVolRes.rejectionReason ?? "none").toBe(true);
+    expect(mock.positions).toHaveLength(1);
   });
 });

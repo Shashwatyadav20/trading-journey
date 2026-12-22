@@ -238,6 +238,8 @@ export interface Phase15TradeMetadataRecord {
   tranche2EntryPrice?: number | null;
   tranche3EntryPrice?: number | null;
   maxTotalCapitalCapInr?: number | null;
+  impulseMoveVolumeRatio?: number | null;
+  consolidationBaseAvgVolume?: number | null;
 }
 
 export interface Phase15PersistedState {
@@ -1237,30 +1239,6 @@ export class AutomatedBreakoutPaperTradingEngine {
     const isSupportTouchEntry =
       candidate.entryKind === "SUPPORT_TOUCH" ||
       candidate.strategyName === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH";
-    const skipVolumeGate =
-      candidate.skipVolumeValidation === true || isSupportTouchEntry;
-    if (!skipVolumeGate) {
-      const breakoutVolOk =
-        candidate.breakoutVolumeConfirmed === true ||
-        (typeof candidate.breakoutVolumeRatio === "number" &&
-          Number.isFinite(candidate.breakoutVolumeRatio) &&
-          candidate.breakoutVolumeRatio >= 1.2);
-      const retestVolOk =
-        candidate.retestVolumeConfirmed === true ||
-        (typeof candidate.retestVolumeRatio === "number" &&
-          Number.isFinite(candidate.retestVolumeRatio) &&
-          candidate.retestVolumeRatio >= 1.2);
-      const effectiveVolOk =
-        candidate.volumeConfirmed ||
-        breakoutVolOk ||
-        retestVolOk ||
-        (typeof candidate.volumeRatio === "number" &&
-          Number.isFinite(candidate.volumeRatio) &&
-          candidate.volumeRatio >= 1.2);
-      if (!effectiveVolOk) {
-        return "INSUFFICIENT_VOLUME_REJECTED: Breakout and retest volume confirmation failed (< 1.2x).";
-      }
-    }
     if (
       candidate.consolidationTier === "NONE" ||
       (candidate.consolidationRangePct !== null &&
@@ -1746,6 +1724,8 @@ export class AutomatedBreakoutPaperTradingEngine {
             ? "SUPPORT_TOUCH"
             : candidate.entryKind ?? null,
           manualSlOnly: isSupportTouch || candidate.manualSlOnly === true,
+          impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+          consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
           ...(isSupportTouch
             ? {
                 trancheCount: 1,
@@ -1801,6 +1781,8 @@ export class AutomatedBreakoutPaperTradingEngine {
         statusReason: rejectionReason,
         tradeId: null,
         updatedAtIso: referenceNowIso,
+        impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+        consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         aiConvictionScore: candidate.aiConvictionScore ?? null,
         strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
         breakoutSetupScore: candidate.breakoutSetupScore ?? null,
@@ -1862,6 +1844,8 @@ export class AutomatedBreakoutPaperTradingEngine {
           statusReason: `Reconciled durable paper trade ${reconciledPos.tradeId} after post-RPC materialization fallback.`,
           tradeId: reconciledPos.tradeId,
           updatedAtIso: referenceNowIso,
+          impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+          consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         },
         openPosition: reconciledPos,
       };
@@ -1888,6 +1872,8 @@ export class AutomatedBreakoutPaperTradingEngine {
         statusReason: "POST_RPC_MATERIALIZATION_RECONCILIATION_PENDING",
         tradeId: persistedTradeId,
         updatedAtIso: referenceNowIso,
+        impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+        consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
       },
       openPosition: null,
     };
@@ -1969,6 +1955,8 @@ export class AutomatedBreakoutPaperTradingEngine {
           breakoutTriggerPrice: candidate.breakoutTriggerPrice,
           currentMarketPrice: candidate.currentMarketPrice,
           confirmationTimestampIso: candidate.confirmationTimestampIso,
+          impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+          consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         },
         nowIso: referenceNowIso,
       });
@@ -2009,6 +1997,8 @@ export class AutomatedBreakoutPaperTradingEngine {
           statusReason: reason,
           tradeId: null,
           updatedAtIso: referenceNowIso,
+          impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+          consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
           aiConvictionScore: candidate.aiConvictionScore ?? null,
           strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
           breakoutSetupScore: candidate.breakoutSetupScore ?? null,
@@ -2277,6 +2267,8 @@ export class AutomatedBreakoutPaperTradingEngine {
           ? "SUPPORT_TOUCH"
           : candidate.entryKind ?? null,
         manualSlOnly: isManualSlOnly,
+        impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+        consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         ...(isSupportTouch
           ? {
               trancheCount: 1,
@@ -2302,6 +2294,8 @@ export class AutomatedBreakoutPaperTradingEngine {
           quantity: pos.quantity,
           stopLossPrice: pos.stopLossPrice,
           targetPrice: pos.targetPrice,
+          impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+          consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         },
         nowIso: referenceNowIso,
       });
@@ -2334,6 +2328,8 @@ export class AutomatedBreakoutPaperTradingEngine {
         statusReason: `Active paper trade ${pos.tradeId} opened and monitored.`,
         tradeId: pos.tradeId,
         updatedAtIso: referenceNowIso,
+        impulseMoveVolumeRatio: candidate.impulseMoveVolumeRatio ?? null,
+        consolidationBaseAvgVolume: candidate.consolidationBaseAvgVolume ?? null,
         aiConvictionScore: candidate.aiConvictionScore ?? null,
         strategy03Priority4hScore: candidate.strategy03Priority4hScore ?? null,
         breakoutSetupScore: candidate.breakoutSetupScore ?? null,

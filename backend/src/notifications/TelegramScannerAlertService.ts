@@ -25,6 +25,8 @@ export interface ScannerTelegramAlertPayload {
   stopLossPrice?: number | null;
   targetPrice?: number | null;
   volumeRatio?: number | null;
+  impulseMoveVolumeRatio?: number | null;
+  consolidationBaseAvgVolume?: number | null;
   fundamentals?: FundamentalMetricsSnapshot | null;
   persistedTradeId?: string | null;
   nowMs?: number;
@@ -45,6 +47,12 @@ function fmtInr(v: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+function fmtCompactVol(v: number): string {
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+  return String(Math.round(v));
 }
 
 function fmtFundLine(f: FundamentalMetricsSnapshot | null | undefined): string {
@@ -161,11 +169,18 @@ export class TelegramScannerAlertService {
   private formatMessage(payload: ScannerTelegramAlertPayload): string {
     const sym = payload.symbol.trim().toUpperCase();
     const fundLine = fmtFundLine(payload.fundamentals);
-    const volLine =
-      payload.volumeRatio !== null &&
-      payload.volumeRatio !== undefined &&
-      Number.isFinite(payload.volumeRatio)
-        ? `\nVolume: ${payload.volumeRatio.toFixed(2)}x RVOL`
+    const impulseVolLine =
+      payload.impulseMoveVolumeRatio !== null &&
+      payload.impulseMoveVolumeRatio !== undefined &&
+      Number.isFinite(payload.impulseMoveVolumeRatio) &&
+      payload.impulseMoveVolumeRatio > 0
+        ? `\nImpulse Volume: ${payload.impulseMoveVolumeRatio.toFixed(2)}x vs base` +
+          (payload.consolidationBaseAvgVolume !== null &&
+          payload.consolidationBaseAvgVolume !== undefined &&
+          Number.isFinite(payload.consolidationBaseAvgVolume) &&
+          payload.consolidationBaseAvgVolume > 0
+            ? ` (base avg ${fmtCompactVol(payload.consolidationBaseAvgVolume)})`
+            : "")
         : "";
 
     switch (payload.eventType) {
@@ -185,7 +200,7 @@ export class TelegramScannerAlertService {
           (payload.stopLossPrice
             ? `\nSL: ${fmtInr(payload.stopLossPrice)} | Target: ${fmtInr(payload.targetPrice)}`
             : "") +
-          volLine +
+          impulseVolLine +
           fundLine
         );
       case "RETEST_CONFIRMED":
@@ -195,7 +210,7 @@ export class TelegramScannerAlertService {
           (payload.stopLossPrice
             ? `\nSL: ${fmtInr(payload.stopLossPrice)} | Target: ${fmtInr(payload.targetPrice)}`
             : "") +
-          volLine +
+          impulseVolLine +
           fundLine
         );
       case "PAPER_TRADE_ENTERED":

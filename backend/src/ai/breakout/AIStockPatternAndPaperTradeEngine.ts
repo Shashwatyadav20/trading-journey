@@ -219,6 +219,117 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+export interface ConsolidationToImpulseVolumeMetrics {
+  impulseMoveVolumeRatio: number | null;
+  consolidationBaseAvgVolume: number | null;
+  impulseLegAvgVolume: number | null;
+  baseCandleCount: number;
+  impulseCandleCount: number;
+}
+
+/**
+ * Compares the volume of the impulse leg leading into a breakout against
+ * the preceding consolidation base candles. Incomplete candles are excluded
+ * so partial/zero live tick volume never pollutes the metric.
+ * Never throws or blocks trade entry when volume data is missing.
+ */
+export function computeConsolidationToImpulseVolumeMetrics(params: {
+  candles: readonly Phase20OhlcvCandle[];
+  consolidationIndices?: readonly number[] | null;
+  impulseIndices?: readonly number[] | null;
+  baseLookback?: number;
+  impulseLegMaxBars?: number;
+}): ConsolidationToImpulseVolumeMetrics {
+  const baseLookback = Math.max(1, Math.floor(params.baseLookback ?? 10));
+  const impulseLegMaxBars = Math.max(1, Math.floor(params.impulseLegMaxBars ?? 3));
+  const completed = (params.candles ?? []).filter(
+    (c): c is Phase20OhlcvCandle => Boolean(c) && c.isComplete !== false
+  );
+  const hasValidVol = (c: Phase20OhlcvCandle): boolean =>
+    Number.isFinite(c.volume) && c.volume > 0;
+
+  let baseSlice: Phase20OhlcvCandle[] = [];
+  let impulseSlice: Phase20OhlcvCandle[] = [];
+
+  const validConsIndices = (params.consolidationIndices ?? []).filter(
+    (idx) => Number.isInteger(idx) && idx >= 0 && idx < completed.length
+  );
+  const validImpIndices = (params.impulseIndices ?? []).filter(
+    (idx) => Number.isInteger(idx) && idx >= 0 && idx < completed.length
+  );
+
+  // Case 1: Explicit consolidation/impulse indices provided
+  if (validConsIndices.length >= 2) {
+    baseSlice = validConsIndices
+      .map((idx) => completed[idx])
+      .filter(hasValidVol)
+      .slice(-baseLookback);
+    const lastConsIdx = Math.max(...validConsIndices);
+    const postCons = completed.slice(lastConsIdx + 1).filter(hasValidVol);
+    if (postCons.length >= 2) {
+      impulseSlice = postCons.slice(-impulseLegMaxBars);
+    } else if (validImpIndices.length >= 1) {
+      impulseSlice = validImpIndices
+        .map((idx) => completed[idx])
+        .filter(hasValidVol);
+    } else if (postCons.length === 1) {
+      impulseSlice = postCons;
+    }
+  }
+
+  // Case 2: Generic candle-window fallback (e.g. 1-2M Trendline / Range Box / 15m candles)
+  if ((baseSlice.length === 0 || impulseSlice.length === 0) && completed.length >= 3) {
+    const lastCandle = completed[completed.length - 1];
+    const isBearish = lastCandle.close < lastCandle.open;
+    let streak = 0;
+    for (let i = completed.length - 1; i >= 0 && streak < impulseLegMaxBars; i--) {
+      const c = completed[i];
+      const matches = isBearish ? c.close <= c.open : c.close >= c.open;
+      if (!matches) break;
+      streak += 1;
+    }
+    const impulseLen = Math.min(
+      impulseLegMaxBars,
+      Math.max(streak >= 2 ? streak : 2, 1),
+      completed.length - 2
+    );
+    const impulseStart = completed.length - impulseLen;
+    impulseSlice = completed.slice(impulseStart).filter(hasValidVol);
+    baseSlice = completed
+      .slice(Math.max(0, impulseStart - baseLookback), impulseStart)
+      .filter(hasValidVol);
+  }
+
+  if (baseSlice.length === 0 || impulseSlice.length === 0) {
+    return {
+      impulseMoveVolumeRatio: null,
+      consolidationBaseAvgVolume: null,
+      impulseLegAvgVolume: null,
+      baseCandleCount: baseSlice.length,
+      impulseCandleCount: impulseSlice.length,
+    };
+  }
+
+  const consolidationBaseAvgVolume = round2(
+    baseSlice.reduce((sum, c) => sum + c.volume, 0) / baseSlice.length
+  );
+  const impulseLegAvgVolume = round2(
+    impulseSlice.reduce((sum, c) => sum + c.volume, 0) / impulseSlice.length
+  );
+  const impulseMoveVolumeRatio =
+    consolidationBaseAvgVolume > 0
+      ? round2(impulseLegAvgVolume / consolidationBaseAvgVolume)
+      : null;
+
+  return {
+    impulseMoveVolumeRatio,
+    consolidationBaseAvgVolume,
+    impulseLegAvgVolume,
+    baseCandleCount: baseSlice.length,
+    impulseCandleCount: impulseSlice.length,
+  };
+}
+
 export function mapToPhase21CanonicalExitReason(
   rawExitReason: string | null | undefined
 ): Phase21CanonicalExitReason | null {
@@ -1325,10 +1436,26 @@ function detectBearishConsolidationBreakoutOrRetest(params: {
     techSlTp.stopLossPrice === null ||
     techSlTp.stopLossPrice <= entryPrice;
 
+  const impulseIndices: number[] = [];
+  for (let i = impStartIdx; i <= impEndIdx; i++) impulseIndices.push(i);
+  const consIndices: number[] = [];
+  for (let i = consStartIdx; i <= consEndIdx; i++) consIndices.push(i);
+
+  const bearImpulseVolMetrics = computeConsolidationToImpulseVolumeMetrics({
+    candles: completedCandles,
+    consolidationIndices: consIndices,
+    impulseIndices,
+  });
+  const withinValidBreakdownBand =
+    evalCandle.close < consLow && evalCandle.close >= consLow * 0.95;
+  const lowVolumeBreakoutBlocked = withinValidBreakdownBand
+    ? false
+    : !volumeConfirmed;
+
   const protectionFlags = {
     ...params.defaultRejectFlags,
     wickOnlyBreakoutBlocked,
-    lowVolumeBreakoutBlocked: !volumeConfirmed,
+    lowVolumeBreakoutBlocked,
     fakeBreakoutBlocked: wickOnlyBreakoutBlocked,
     staleDataBlocked,
     incompleteCandleBlocked,
@@ -1336,11 +1463,6 @@ function detectBearishConsolidationBreakoutOrRetest(params: {
     duplicateSignalBlocked,
     missingStopLossBlocked,
   };
-
-  const impulseIndices: number[] = [];
-  for (let i = impStartIdx; i <= impEndIdx; i++) impulseIndices.push(i);
-  const consIndices: number[] = [];
-  for (let i = consStartIdx; i <= consEndIdx; i++) consIndices.push(i);
 
   const originOpen = matchedBearSlice[0].open;
   const finalClose = matchedBearSlice[matchedBearSlice.length - 1].close;
@@ -1375,7 +1497,7 @@ function detectBearishConsolidationBreakoutOrRetest(params: {
 
   const blocked =
     wickOnlyBreakoutBlocked ||
-    !volumeConfirmed ||
+    lowVolumeBreakoutBlocked ||
     staleDataBlocked ||
     incompleteCandleBlocked ||
     overextendedPriceBlocked ||
@@ -1424,6 +1546,8 @@ function detectBearishConsolidationBreakoutOrRetest(params: {
       distanceFromBreakoutPct: round2(closeBelowSupportPct),
       volumeConfirmed,
       breakoutVolumeRatio: breakoutVolRatio,
+      impulseMoveVolumeRatio: bearImpulseVolMetrics.impulseMoveVolumeRatio,
+      consolidationBaseAvgVolume: bearImpulseVolMetrics.consolidationBaseAvgVolume,
       breakoutCandle: evalCandle,
       confirmationTimestampIso: blocked
         ? null
@@ -1948,7 +2072,16 @@ export function detectImpulseConsolidationAndBreakout(params: {
       bBodyToRange < cfg.minBreakoutBodyToRangeRatio;
 
     const incompleteCandleBlocked = !evalCandle.isComplete;
-    const lowVolumeBreakoutBlocked = !volumeConfirmed;
+    const impulseVolMetrics = computeConsolidationToImpulseVolumeMetrics({
+      candles: completedCandles,
+      consolidationIndices: consIndices,
+      impulseIndices: impIndices,
+    });
+    const withinValidBreakoutBand =
+      evalCandle.close > consHigh && evalCandle.close <= consHigh * 1.05;
+    const lowVolumeBreakoutBlocked = withinValidBreakoutBand
+      ? false
+      : !volumeConfirmed;
     const staleDataBlocked = params.dataFreshness !== "FRESH";
     const overextendedPriceBlocked =
       closeAboveResistancePct > cfg.maxBreakoutExtensionAboveTriggerPct ||
@@ -2052,6 +2185,8 @@ export function detectImpulseConsolidationAndBreakout(params: {
           distanceFromBreakoutPct,
           volumeConfirmed,
           breakoutVolumeRatio: breakoutVolRatio,
+          impulseMoveVolumeRatio: impulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume: impulseVolMetrics.consolidationBaseAvgVolume,
           breakoutCandle: evalCandle,
           confirmationTimestampIso: null,
           calculatedEntryPrice: null,
@@ -2103,6 +2238,8 @@ export function detectImpulseConsolidationAndBreakout(params: {
           distanceFromBreakoutPct,
           volumeConfirmed,
           breakoutVolumeRatio: breakoutVolRatio,
+          impulseMoveVolumeRatio: impulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume: impulseVolMetrics.consolidationBaseAvgVolume,
           breakoutCandle: evalCandle,
           confirmationTimestampIso: null,
           calculatedEntryPrice: entryPrice,
@@ -2167,6 +2304,8 @@ export function detectImpulseConsolidationAndBreakout(params: {
           distanceFromBreakoutPct,
           volumeConfirmed,
           breakoutVolumeRatio: breakoutVolRatio,
+          impulseMoveVolumeRatio: impulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume: impulseVolMetrics.consolidationBaseAvgVolume,
           breakoutCandle: evalCandle,
           confirmationTimestampIso: null,
           calculatedEntryPrice: entryPrice,
@@ -2213,8 +2352,10 @@ export function detectImpulseConsolidationAndBreakout(params: {
         breakoutTriggerPrice: consHigh,
         confirmationPrice: entryPrice,
         distanceFromBreakoutPct,
-        volumeConfirmed: true,
+        volumeConfirmed,
         breakoutVolumeRatio: breakoutVolRatio,
+        impulseMoveVolumeRatio: impulseVolMetrics.impulseMoveVolumeRatio,
+        consolidationBaseAvgVolume: impulseVolMetrics.consolidationBaseAvgVolume,
         breakoutCandle: evalCandle,
         confirmationTimestampIso:
           evalCandle.timestampIst ?? evalCandle.timestampIso,
@@ -4470,6 +4611,13 @@ export class AIStockPatternAndPaperTradeEngine {
               ? round2(confirmedClose + riskDist * 2)
               : round2(confirmedClose - riskDist * 2)
             : breakoutConfirmation.calculatedTargetPrice;
+        const within15mBreakoutBand =
+          locked4hLevel !== null &&
+          (direction15m === "BULLISH"
+            ? confirmedClose > locked4hLevel &&
+              confirmedClose <= locked4hLevel * 1.05
+            : confirmedClose < locked4hLevel &&
+              confirmedClose >= locked4hLevel * 0.95);
         breakoutConfirmation = {
           ...breakoutConfirmation,
           qualified: true,
@@ -4488,7 +4636,9 @@ export class AIStockPatternAndPaperTradeEngine {
           protectionFlags: {
             ...breakoutConfirmation.protectionFlags,
             wickOnlyBreakoutBlocked: false,
-            lowVolumeBreakoutBlocked: !res15m.volumeConfirmed,
+            lowVolumeBreakoutBlocked: within15mBreakoutBand
+              ? false
+              : !res15m.volumeConfirmed,
             incompleteCandleBlocked: false,
             staleDataBlocked: false,
             duplicateSignalBlocked: false,
@@ -4646,6 +4796,19 @@ export class AIStockPatternAndPaperTradeEngine {
           breakoutConfirmation.confirmationPrice ??
           entryMarketPrice ??
           0;
+        const pendingImpulseVolMetrics =
+          breakoutConfirmation.impulseMoveVolumeRatio !== undefined &&
+          breakoutConfirmation.impulseMoveVolumeRatio !== null
+            ? {
+                impulseMoveVolumeRatio: breakoutConfirmation.impulseMoveVolumeRatio,
+                consolidationBaseAvgVolume:
+                  breakoutConfirmation.consolidationBaseAvgVolume ?? null,
+              }
+            : computeConsolidationToImpulseVolumeMetrics({
+                candles,
+                consolidationIndices: consolidation.consolidationCandleIndices,
+                impulseIndices: bullishImpulse.impulseCandleIndices,
+              });
         pendingSignalId = signalId;
         pendingCandidate = {
           signalId,
@@ -4671,6 +4834,9 @@ export class AIStockPatternAndPaperTradeEngine {
             breakoutConfirmation.breakoutCandle?.isComplete ?? true,
           volumeConfirmed: breakoutConfirmation.volumeConfirmed,
           volumeRatio: breakoutConfirmation.breakoutVolumeRatio,
+          impulseMoveVolumeRatio: pendingImpulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume:
+            pendingImpulseVolMetrics.consolidationBaseAvgVolume,
           consolidationTier: consolidation.isTightRange
             ? "TIGHT"
             : "MEDIUM_CLEAN",
@@ -5500,6 +5666,21 @@ export class AIStockPatternAndPaperTradeEngine {
     let paperRejectionReason = base.paperRejectionReason;
     let recordWithoutLifecycle = base.recordWithoutLifecycle;
 
+    let evalImpulseVolMetrics = computeConsolidationToImpulseVolumeMetrics({
+      candles: prep.candles,
+      consolidationIndices: prep.consolidation.consolidationCandleIndices,
+      impulseIndices: prep.bullishImpulse.impulseCandleIndices,
+    });
+    if (
+      evalImpulseVolMetrics.impulseMoveVolumeRatio === null &&
+      prep.input.candles15m &&
+      prep.input.candles15m.length > 0
+    ) {
+      evalImpulseVolMetrics = computeConsolidationToImpulseVolumeMetrics({
+        candles: prep.input.candles15m,
+      });
+    }
+
     if (
       retestLifecycle &&
       retestLifecycle.state === "RETEST_CONFIRMED" &&
@@ -5672,6 +5853,9 @@ export class AIStockPatternAndPaperTradeEngine {
             candleCompleted: retestCandle?.isComplete ?? true,
             volumeConfirmed: eitherVolumeConfirmed,
             volumeRatio: effectiveVolumeRatio,
+            impulseMoveVolumeRatio: evalImpulseVolMetrics.impulseMoveVolumeRatio,
+            consolidationBaseAvgVolume:
+              evalImpulseVolMetrics.consolidationBaseAvgVolume,
             breakoutVolumeRatio: breakoutVolRatio,
             breakoutVolumeConfirmed: breakoutVolConfirmed,
             retestVolumeRatio: retestVolRatio,
@@ -5857,6 +6041,9 @@ export class AIStockPatternAndPaperTradeEngine {
           candleCompleted: true,
           volumeConfirmed: volRatio >= 1.2,
           volumeRatio: volRatio,
+          impulseMoveVolumeRatio: evalImpulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume:
+            evalImpulseVolMetrics.consolidationBaseAvgVolume,
           consolidationTier: "MEDIUM_CLEAN",
           structuralStopLoss: sl,
           strategyTargetPrice: tp,
@@ -5999,7 +6186,9 @@ export class AIStockPatternAndPaperTradeEngine {
             level: brkLevel,
             stopLossPrice: recordWithoutLifecycle.stopLossPrice,
             targetPrice: recordWithoutLifecycle.takeProfitPrice,
-            volumeRatio: recordWithoutLifecycle.relativeVolume,
+            impulseMoveVolumeRatio: evalImpulseVolMetrics.impulseMoveVolumeRatio,
+            consolidationBaseAvgVolume:
+              evalImpulseVolMetrics.consolidationBaseAvgVolume,
             fundamentals: recordWithoutLifecycle.fundamentals,
             nowMs: refNowMs,
           })
@@ -6017,7 +6206,9 @@ export class AIStockPatternAndPaperTradeEngine {
           level: retestLifecycle.breakoutLevel,
           stopLossPrice: recordWithoutLifecycle.stopLossPrice,
           targetPrice: recordWithoutLifecycle.takeProfitPrice,
-          volumeRatio: retestLifecycle.retestVolumeRatio,
+          impulseMoveVolumeRatio: evalImpulseVolMetrics.impulseMoveVolumeRatio,
+          consolidationBaseAvgVolume:
+            evalImpulseVolMetrics.consolidationBaseAvgVolume,
           fundamentals: recordWithoutLifecycle.fundamentals,
           nowMs: refNowMs,
         })
