@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FO_UNIVERSE } from "@/lib/indian/foQuantEngine";
+import { getServerSupabaseAdminClient } from "@/lib/supabaseServer";
 import {
   FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
   computeBetaVsBenchmark,
@@ -7,8 +8,17 @@ import {
   computeSimpleMovingAverage,
   detectWeeklyMarketStructure,
   evaluateFoHedgeChecklist,
+  evaluateFoPaperJournal,
   type FOHedgeChecklistEvaluationInput,
 } from "@/lib/indian/foHedgeChecklistEngine";
+import {
+  createFoHedgeJournalRows,
+  deleteFoHedgeJournalRow,
+  journalRowToEngineEntry,
+  listFoHedgeJournalRows,
+  normalizeJournalCreatePayload,
+  patchFoHedgeJournalRow,
+} from "@/lib/indian/foHedgeChecklistJournalStore";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +29,21 @@ interface DailyBar {
   low: number;
   close: number;
   volume: number;
+}
+
+async function resolveOptionalUserId(req: NextRequest): Promise<string | null> {
+  const authHeader = req.headers.get("authorization") ?? "";
+  if (!authHeader.toLowerCase().startsWith("bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token || token === "undefined" || token === "null") return null;
+  try {
+    const supabase = getServerSupabaseAdminClient();
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user?.id) return null;
+    return data.user.id;
+  } catch {
+    return null;
+  }
 }
 
 function resolveYahooSymbol(rawSymbol: string): {
@@ -163,6 +188,24 @@ function calcReturnPct(closes: number[], lookbackBars: number): number | null {
 }
 
 export async function GET(req: NextRequest) {
+  if (req.nextUrl.searchParams.get("mode") === "journal") {
+    const userId = await resolveOptionalUserId(req);
+    const listed = await listFoHedgeJournalRows({ userId });
+    const entries = listed.rows.map(journalRowToEngineEntry);
+    const summary = evaluateFoPaperJournal(entries);
+    return NextResponse.json({
+      ok: true,
+      persistenceMode: listed.persistenceMode,
+      tableAvailable: listed.tableAvailable,
+      userScoped: userId !== null,
+      rows: listed.rows,
+      entries,
+      summary,
+      warning: listed.error ?? null,
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+    });
+  }
+
   const rawSym = req.nextUrl.searchParams.get("symbol") ?? "RELIANCE";
   const resolved = resolveYahooSymbol(rawSym);
 
@@ -260,6 +303,58 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    const obj = raw as Record<string, unknown>;
+
+    if (
+      obj.action === "CREATE_JOURNAL_ENTRY" ||
+      obj.action === "SYNC_JOURNAL_ENTRIES"
+    ) {
+      const userId = await resolveOptionalUserId(req);
+      const rawList =
+        obj.action === "SYNC_JOURNAL_ENTRIES"
+          ? Array.isArray(obj.journalEntries)
+            ? obj.journalEntries
+            : []
+          : [obj.entry ?? obj];
+
+      const validRows = [];
+      for (const item of rawList) {
+        const norm = normalizeJournalCreatePayload(item, userId);
+        if (!norm.ok) {
+          if (obj.action === "CREATE_JOURNAL_ENTRY") {
+            return NextResponse.json(
+              { ok: false, error: norm.error },
+              { status: 400 }
+            );
+          }
+          continue;
+        }
+        validRows.push(norm.payload);
+      }
+
+      const createdRes = await createFoHedgeJournalRows({
+        userId,
+        rows: validRows,
+      });
+      const listed = await listFoHedgeJournalRows({ userId });
+      const entries = listed.rows.map(journalRowToEngineEntry);
+      const summary = evaluateFoPaperJournal(entries);
+
+      return NextResponse.json(
+        {
+          ok: true,
+          persistenceMode: createdRes.persistenceMode,
+          tableAvailable: createdRes.tableAvailable,
+          created: createdRes.created.map(journalRowToEngineEntry),
+          entries,
+          summary,
+          warning: createdRes.error ?? null,
+          safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+        },
+        { status: createdRes.persistenceMode === "SUPABASE_DURABLE" ? 201 : 200 }
+      );
+    }
+
     const body = raw as FOHedgeChecklistEvaluationInput;
     if (!body.market || !body.stock || !body.hedge || !body.risk) {
       return NextResponse.json(
@@ -289,3 +384,94 @@ export async function POST(req: NextRequest) {
   }
 }
 
+export async function PATCH(req: NextRequest) {
+  try {
+    const raw: unknown = await req.json();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid PATCH payload." },
+        { status: 400 }
+      );
+    }
+    const obj = raw as Record<string, unknown>;
+    const id = String(obj.id ?? "").trim();
+    if (!id) {
+      return NextResponse.json(
+        { ok: false, error: "Journal entry id is required for PATCH." },
+        { status: 400 }
+      );
+    }
+
+    const userId = await resolveOptionalUserId(req);
+    const patched = await patchFoHedgeJournalRow({
+      id,
+      userId,
+      rawPatch: obj,
+    });
+    if (patched.validationError) {
+      return NextResponse.json(
+        { ok: false, error: patched.validationError },
+        { status: 400 }
+      );
+    }
+    if (patched.notFound) {
+      return NextResponse.json(
+        { ok: false, error: "Journal entry not found." },
+        { status: 404 }
+      );
+    }
+
+    const listed = await listFoHedgeJournalRows({ userId });
+    const entries = listed.rows.map(journalRowToEngineEntry);
+    const summary = evaluateFoPaperJournal(entries);
+
+    return NextResponse.json({
+      ok: true,
+      persistenceMode: patched.persistenceMode,
+      tableAvailable: patched.tableAvailable,
+      entry: patched.row ? journalRowToEngineEntry(patched.row) : null,
+      entries,
+      summary,
+      warning: patched.error ?? null,
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to update FO_HEDGE_CHECKLIST journal entry.",
+      },
+      { status: 400 }
+    );
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const id = (req.nextUrl.searchParams.get("id") ?? "").trim();
+  if (!id) {
+    return NextResponse.json(
+      { ok: false, error: "Journal entry id query param is required." },
+      { status: 400 }
+    );
+  }
+
+  const userId = await resolveOptionalUserId(req);
+  const delRes = await deleteFoHedgeJournalRow({ id, userId });
+  const listed = await listFoHedgeJournalRows({ userId });
+  const entries = listed.rows.map(journalRowToEngineEntry);
+  const summary = evaluateFoPaperJournal(entries);
+
+  return NextResponse.json({
+    ok: true,
+    deleted: delRes.deleted,
+    persistenceMode: delRes.persistenceMode,
+    tableAvailable: delRes.tableAvailable,
+    entries,
+    summary,
+    warning: delRes.error ?? null,
+    safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  });
+}

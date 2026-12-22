@@ -195,14 +195,26 @@ export interface FOTradeCostBreakdown {
 
 export interface FOJournalTradeEntry {
   tradeId: string;
+  id?: string;
+  tradeDate?: string;
   symbol: string;
   direction: FODirection;
+  scoreOutOf7?: number;
+  entryPrice?: number | null;
+  stopLoss?: number | null;
+  targetPrice?: number | null;
+  hedgeStructure?: FOHedgeStructureType | null;
+  indiaVix?: number | null;
+  lots?: number;
   closedAtIso: string;
   grossPnlInr: number;
   riskAmountInr: number;
   sttInr: number;
   brokerageInr: number;
   slippageInr: number;
+  chargesInr?: number;
+  netPnlInr?: number;
+  status?: "OPEN" | "CLOSED";
   notes?: string;
 }
 
@@ -925,6 +937,7 @@ export function evaluateFoPaperJournal(
   entries: readonly FOJournalTradeEntry[],
   requiredTrades: number = FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES
 ): FOPaperJournalSummary {
+  const closedEntries = entries.filter((e) => (e.status ?? "CLOSED") === "CLOSED");
   const req = Math.max(1, Math.floor(requiredTrades));
   let wins = 0;
   let losses = 0;
@@ -939,7 +952,7 @@ export function evaluateFoPaperJournal(
   let sumR = 0;
   let countR = 0;
 
-  for (const e of entries) {
+  for (const e of closedEntries) {
     const gross = Number.isFinite(e.grossPnlInr) ? e.grossPnlInr : 0;
     const stt = Number.isFinite(e.sttInr) ? Math.max(0, e.sttInr) : 0;
     const brok = Number.isFinite(e.brokerageInr) ? Math.max(0, e.brokerageInr) : 0;
@@ -968,7 +981,7 @@ export function evaluateFoPaperJournal(
     }
   }
 
-  const completedTrades = entries.length;
+  const completedTrades = closedEntries.length;
   const totalTransactionCostsInr = round2(
     totalSttInr + totalBrokerageInr + totalSlippageInr
   );

@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Database,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -19,6 +20,10 @@ import {
   type FOJournalTradeEntry,
   type FOWeeklyStructure,
 } from "@/lib/indian/foHedgeChecklistEngine";
+import {
+  mergeLocalAndRemoteJournalEntries,
+  type FoHedgeJournalPersistenceMode,
+} from "@/lib/indian/foHedgeChecklistJournalStore";
 
 const STORAGE_KEY_JOURNAL = "nse_fo_hedge_checklist_journal_v1";
 
@@ -26,6 +31,21 @@ function toNumOrNull(raw: string): number | null {
   if (raw.trim() === "") return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
+}
+
+async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  try {
+    const mod = await import("@/lib/supabase");
+    const { data } = await mod.supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token && token !== "undefined" && token !== "null") {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Allow unauthenticated desk access using nullable user_id rows / localStorage fallback
+  }
+  return headers;
 }
 
 export default function FOHedgeChecklistView() {
@@ -76,31 +96,100 @@ export default function FOHedgeChecklistView() {
   const [isAveraging, setIsAveraging] = useState<boolean>(false);
   const [unrealizedPnl, setUnrealizedPnl] = useState<string>("0");
 
-  // 50-Trade Paper Journal (isolated localStorage)
+  // 50-Trade Paper Journal (Supabase durable + localStorage cache/fallback)
   const [journalEntries, setJournalEntries] = useState<FOJournalTradeEntry[]>([]);
   const [hydrated, setHydrated] = useState<boolean>(false);
+  const [persistenceMode, setPersistenceMode] =
+    useState<FoHedgeJournalPersistenceMode>("LOCAL_FALLBACK");
+  const [journalWarning, setJournalWarning] = useState<string | null>(null);
+  const [journalBusy, setJournalBusy] = useState<boolean>(false);
+
   const [jSymbol, setJSymbol] = useState<string>("RELIANCE");
   const [jDir, setJDir] = useState<FODirection>("LONG");
+  const [jStatus, setJStatus] = useState<"OPEN" | "CLOSED">("CLOSED");
   const [jGross, setJGross] = useState<string>("");
   const [jRisk, setJRisk] = useState<string>("20000");
   const [jStt, setJStt] = useState<string>("120");
   const [jBrok, setJBrok] = useState<string>("40");
   const [jSlip, setJSlip] = useState<string>("100");
+  const [jNotes, setJNotes] = useState<string>("");
 
+  // First-load hydration: read localStorage immediately, then hydrate & backfill from Supabase
   useEffect(() => {
+    let localEntries: FOJournalTradeEntry[] = [];
     try {
       const raw = localStorage.getItem(STORAGE_KEY_JOURNAL);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setJournalEntries(parsed);
+        if (Array.isArray(parsed)) {
+          localEntries = parsed as FOJournalTradeEntry[];
+          setJournalEntries(localEntries);
+        }
       }
     } catch {
       // ignore storage errors
     } finally {
       setHydrated(true);
     }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = await getOptionalAuthHeaders();
+        const res = await fetch("/api/indian/fo/hedge-checklist?mode=journal", {
+          headers,
+          cache: "no-store",
+        });
+        if (!res.ok || cancelled) return;
+        const json = await res.json();
+        if (!json.ok || cancelled) return;
+
+        const remoteMode: FoHedgeJournalPersistenceMode =
+          json.persistenceMode === "SUPABASE_DURABLE"
+            ? "SUPABASE_DURABLE"
+            : "LOCAL_FALLBACK";
+        setPersistenceMode(remoteMode);
+        setJournalWarning(typeof json.warning === "string" ? json.warning : null);
+
+        const remoteEntries: FOJournalTradeEntry[] = Array.isArray(json.entries)
+          ? json.entries
+          : [];
+        const { merged, unsyncedLocal } = mergeLocalAndRemoteJournalEntries(
+          remoteEntries,
+          localEntries
+        );
+        if (!cancelled) {
+          setJournalEntries(merged);
+        }
+
+        // Backfill any pre-existing localStorage rows into Supabase once table is live
+        if (remoteMode === "SUPABASE_DURABLE" && unsyncedLocal.length > 0) {
+          const syncRes = await fetch("/api/indian/fo/hedge-checklist", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              action: "SYNC_JOURNAL_ENTRIES",
+              journalEntries: unsyncedLocal,
+            }),
+          });
+          if (syncRes.ok && !cancelled) {
+            const syncJson = await syncRes.json();
+            if (syncJson.ok && Array.isArray(syncJson.entries)) {
+              setJournalEntries(syncJson.entries as FOJournalTradeEntry[]);
+            }
+          }
+        }
+      } catch {
+        // Keep localStorage cache intact when offline
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
+  // Always keep localStorage synced as cache/fallback
   useEffect(() => {
     if (!hydrated) return;
     try {
@@ -262,25 +351,147 @@ export default function FOHedgeChecklistView() {
     ]
   );
 
-  const addJournalTrade = () => {
-    const gross = toNumOrNull(jGross);
+  const addJournalTrade = async () => {
+    const gross = jStatus === "OPEN" ? toNumOrNull(jGross) ?? 0 : toNumOrNull(jGross);
     if (gross === null) return;
-    const entry: FOJournalTradeEntry = {
+
+    const stt = Number(jStt) || 0;
+    const brok = Number(jBrok) || 0;
+    const slip = Number(jSlip) || 0;
+    const charges = stt + brok + slip;
+    const localEntry: FOJournalTradeEntry = {
       tradeId: `FO-HCJ-${Date.now()}`,
+      tradeDate: new Date().toISOString().slice(0, 10),
       symbol: jSymbol.trim().toUpperCase() || symbol,
       direction: jDir,
+      scoreOutOf7: result.stockGate.score,
+      entryPrice: toNumOrNull(entryPrice),
+      stopLoss: toNumOrNull(stopLossPrice),
+      targetPrice: toNumOrNull(targetPrice),
+      hedgeStructure: result.hedgeSizing.vixMapping?.structure ?? null,
+      indiaVix: toNumOrNull(indiaVix),
+      lots: result.hedgeSizing.recommendedLots,
       closedAtIso: new Date().toISOString(),
       grossPnlInr: gross,
       riskAmountInr: Number(jRisk) || 0,
-      sttInr: Number(jStt) || 0,
-      brokerageInr: Number(jBrok) || 0,
-      slippageInr: Number(jSlip) || 0,
+      sttInr: stt,
+      brokerageInr: brok,
+      slippageInr: slip,
+      chargesInr: charges,
+      netPnlInr: gross - charges,
+      status: jStatus,
+      notes: jNotes.trim() || undefined,
     };
-    setJournalEntries((prev) => [entry, ...prev]);
+
+    // Optimistic local update so UI is instant even offline
+    setJournalEntries((prev) => [localEntry, ...prev]);
     setJGross("");
+    setJNotes("");
+
+    setJournalBusy(true);
+    try {
+      const headers = await getOptionalAuthHeaders();
+      const res = await fetch("/api/indian/fo/hedge-checklist", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "CREATE_JOURNAL_ENTRY",
+          entry: localEntry,
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.ok) {
+          const mode: FoHedgeJournalPersistenceMode =
+            json.persistenceMode === "SUPABASE_DURABLE"
+              ? "SUPABASE_DURABLE"
+              : "LOCAL_FALLBACK";
+          setPersistenceMode(mode);
+          setJournalWarning(typeof json.warning === "string" ? json.warning : null);
+          if (mode === "SUPABASE_DURABLE" && Array.isArray(json.entries)) {
+            setJournalEntries(json.entries as FOJournalTradeEntry[]);
+          }
+        }
+      }
+    } catch {
+      setPersistenceMode("LOCAL_FALLBACK");
+    } finally {
+      setJournalBusy(false);
+    }
+  };
+
+  const closeOpenEntry = async (entry: FOJournalTradeEntry) => {
+    const rawGross = window.prompt(
+      `Realized Gross P&L (₹) to close ${entry.symbol} (${entry.direction}):`,
+      String(entry.grossPnlInr || 0)
+    );
+    if (rawGross === null) return;
+    const gross = Number(rawGross);
+    if (!Number.isFinite(gross)) return;
+    const charges =
+      entry.chargesInr ?? entry.sttInr + entry.brokerageInr + entry.slippageInr;
+
+    setJournalEntries((prev) =>
+      prev.map((x) =>
+        x.tradeId === entry.tradeId
+          ? {
+              ...x,
+              status: "CLOSED",
+              grossPnlInr: gross,
+              chargesInr: charges,
+              netPnlInr: gross - charges,
+              closedAtIso: new Date().toISOString(),
+            }
+          : x
+      )
+    );
+
+    if (!entry.id) return;
+    try {
+      const headers = await getOptionalAuthHeaders();
+      const res = await fetch("/api/indian/fo/hedge-checklist", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          id: entry.id,
+          status: "CLOSED",
+          gross_pnl_inr: gross,
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.ok && json.persistenceMode === "SUPABASE_DURABLE" && Array.isArray(json.entries)) {
+          setPersistenceMode("SUPABASE_DURABLE");
+          setJournalEntries(json.entries as FOJournalTradeEntry[]);
+        }
+      }
+    } catch {
+      // Keep local update
+    }
+  };
+
+  const removeJournalEntry = async (entry: FOJournalTradeEntry) => {
+    setJournalEntries((prev) => prev.filter((x) => x.tradeId !== entry.tradeId));
+    if (!entry.id) return;
+    try {
+      const headers = await getOptionalAuthHeaders();
+      const res = await fetch(
+        `/api/indian/fo/hedge-checklist?id=${encodeURIComponent(entry.id)}`,
+        { method: "DELETE", headers }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        if (json.ok && json.persistenceMode === "SUPABASE_DURABLE" && Array.isArray(json.entries)) {
+          setJournalEntries(json.entries as FOJournalTradeEntry[]);
+        }
+      }
+    } catch {
+      // Keep local removal
+    }
   };
 
   const journalSummary = result.journalSummary!;
+  const openCount = journalEntries.filter((e) => e.status === "OPEN").length;
 
   return (
     <div className="space-y-4">
@@ -570,11 +781,25 @@ export default function FOHedgeChecklistView() {
       <div className="p-4 rounded-2xl bg-[#0d1322]/90 border border-slate-800/80 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="text-xs font-bold uppercase text-emerald-300">
-              50-Trade Paper Journal Gate (STT, Brokerage &amp; Slippage Deducted)
+            <h4 className="text-xs font-bold uppercase text-emerald-300 flex flex-wrap items-center gap-2">
+              <span>50-Trade Paper Journal Gate (STT, Brokerage &amp; Slippage Deducted)</span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 border ${
+                  persistenceMode === "SUPABASE_DURABLE"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                    : "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                }`}
+              >
+                <Database className="w-3 h-3" />
+                {persistenceMode === "SUPABASE_DURABLE"
+                  ? "Supabase Durable"
+                  : "Local Cache Fallback"}
+              </span>
             </h4>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {journalSummary.journalGate.statusLabel}
+              {openCount > 0 ? ` · ${openCount} OPEN row(s) excluded until closed` : ""}
+              {journalWarning ? ` · ${journalWarning}` : ""}
             </p>
           </div>
           <div className="flex flex-wrap gap-2 text-[11px] font-bold">
@@ -596,52 +821,77 @@ export default function FOHedgeChecklistView() {
             style={{ width: `${journalSummary.journalGate.progressPct}%` }}
           />
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-8 gap-2 text-[11px]">
+        <div className="grid grid-cols-2 sm:grid-cols-10 gap-2 text-[11px]">
           <input value={jSymbol} onChange={(e) => setJSymbol(e.target.value)} placeholder="Symbol" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
           <select value={jDir} onChange={(e) => setJDir(e.target.value as FODirection)} className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white"><option value="LONG">LONG</option><option value="SHORT">SHORT</option></select>
+          <select value={jStatus} onChange={(e) => setJStatus(e.target.value as "OPEN" | "CLOSED")} className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white"><option value="CLOSED">CLOSED</option><option value="OPEN">OPEN</option></select>
           <input value={jGross} onChange={(e) => setJGross(e.target.value)} placeholder="Gross P&L ₹" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
           <input value={jRisk} onChange={(e) => setJRisk(e.target.value)} placeholder="Risk ₹" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
           <input value={jStt} onChange={(e) => setJStt(e.target.value)} placeholder="STT ₹" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
           <input value={jBrok} onChange={(e) => setJBrok(e.target.value)} placeholder="Brok ₹" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
           <input value={jSlip} onChange={(e) => setJSlip(e.target.value)} placeholder="Slip ₹" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
-          <button type="button" onClick={addJournalTrade} className="px-3 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 font-bold flex items-center justify-center gap-1 cursor-pointer">
+          <input value={jNotes} onChange={(e) => setJNotes(e.target.value)} placeholder="Notes" className="px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-white" />
+          <button
+            type="button"
+            disabled={journalBusy}
+            onClick={() => void addJournalTrade()}
+            className="px-3 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+          >
             <Plus className="w-3.5 h-3.5" /> Log Paper
           </button>
         </div>
 
         {journalEntries.length > 0 && (
-          <div className="max-h-48 overflow-auto rounded-xl border border-slate-800">
+          <div className="max-h-56 overflow-auto rounded-xl border border-slate-800">
             <table className="w-full text-left text-[11px]">
               <thead className="bg-slate-950 text-slate-400 sticky top-0">
                 <tr>
                   <th className="px-2.5 py-1.5">Symbol</th>
                   <th className="px-2.5 py-1.5">Dir</th>
+                  <th className="px-2.5 py-1.5">Score</th>
+                  <th className="px-2.5 py-1.5">Status</th>
                   <th className="px-2.5 py-1.5">Gross ₹</th>
                   <th className="px-2.5 py-1.5">Costs ₹</th>
                   <th className="px-2.5 py-1.5">Net ₹</th>
-                  <th className="px-2.5 py-1.5 text-right">Remove</th>
+                  <th className="px-2.5 py-1.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {journalEntries.map((e) => {
-                  const costs = e.sttInr + e.brokerageInr + e.slippageInr;
-                  const net = e.grossPnlInr - costs;
+                  const costs =
+                    e.chargesInr ?? e.sttInr + e.brokerageInr + e.slippageInr;
+                  const net = e.netPnlInr ?? e.grossPnlInr - costs;
                   return (
                     <tr key={e.tradeId} className="bg-slate-900/40">
                       <td className="px-2.5 py-1.5 font-bold text-slate-200">{e.symbol}</td>
                       <td className="px-2.5 py-1.5 text-slate-300">{e.direction}</td>
+                      <td className="px-2.5 py-1.5 text-slate-300">{e.scoreOutOf7 ?? 0}/7</td>
+                      <td className="px-2.5 py-1.5">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${e.status === "OPEN" ? "bg-cyan-500/20 text-cyan-300" : "bg-slate-700/60 text-slate-200"}`}>
+                          {e.status ?? "CLOSED"}
+                        </span>
+                      </td>
                       <td className="px-2.5 py-1.5 text-slate-300">₹{e.grossPnlInr.toFixed(0)}</td>
                       <td className="px-2.5 py-1.5 text-amber-300">₹{costs.toFixed(0)}</td>
                       <td className={`px-2.5 py-1.5 font-bold ${net >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                         ₹{net.toFixed(0)}
                       </td>
-                      <td className="px-2.5 py-1.5 text-right">
+                      <td className="px-2.5 py-1.5 text-right space-x-2">
+                        {e.status === "OPEN" && (
+                          <button
+                            type="button"
+                            onClick={() => void closeOpenEntry(e)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600/25 text-emerald-300 hover:bg-emerald-600/40 text-[10px] font-bold cursor-pointer"
+                          >
+                            Close
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setJournalEntries((prev) => prev.filter((x) => x.tradeId !== e.tradeId))}
+                          onClick={() => void removeJournalEntry(e)}
                           className="text-slate-500 hover:text-rose-400 cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3.5 h-3.5 inline" />
                         </button>
                       </td>
                     </tr>
@@ -655,4 +905,3 @@ export default function FOHedgeChecklistView() {
     </div>
   );
 }
-
