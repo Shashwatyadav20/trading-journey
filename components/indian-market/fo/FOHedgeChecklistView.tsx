@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,6 +15,7 @@ import { FO_UNIVERSE } from "@/lib/indian/foQuantEngine";
 import {
   FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES,
   evaluateFoHedgeChecklist,
+  type FOAutoTradeLevels,
   type FODirection,
   type FOInstrumentKind,
   type FOJournalTradeEntry,
@@ -26,6 +27,18 @@ import {
 } from "@/lib/indian/foHedgeChecklistJournalStore";
 
 const STORAGE_KEY_JOURNAL = "nse_fo_hedge_checklist_journal_v1";
+
+type FeedStatus = "LIVE" | "UNAVAILABLE";
+
+interface FeedAvailability {
+  marketTechnicals?: FeedStatus;
+  stockTechnicals?: FeedStatus;
+  indiaVix?: FeedStatus;
+  fiiCashNetCr?: FeedStatus;
+  fiiIndexFuturesNetCr?: FeedStatus;
+  optionOiSpread?: FeedStatus;
+  earningsEvent?: FeedStatus;
+}
 
 function toNumOrNull(raw: string): number | null {
   if (raw.trim() === "") return null;
@@ -48,6 +61,15 @@ async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+function FeedNaBadge({ status }: { status?: FeedStatus }) {
+  if (status !== "UNAVAILABLE") return null;
+  return (
+    <span className="ml-1 px-1.5 py-0.2 rounded bg-slate-800 border border-slate-700 text-[9px] text-amber-300 font-semibold whitespace-nowrap">
+      Live Feed N/A
+    </span>
+  );
+}
+
 export default function FOHedgeChecklistView() {
   const [symbol, setSymbol] = useState<string>("RELIANCE");
   const [direction, setDirection] = useState<FODirection>("LONG");
@@ -55,8 +77,18 @@ export default function FOHedgeChecklistView() {
   const [loading, setLoading] = useState<boolean>(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [lastSyncedIso, setLastSyncedIso] = useState<string | null>(null);
+  const [feedAvailability, setFeedAvailability] = useState<FeedAvailability>({});
+  const [eventDetail, setEventDetail] = useState<string | null>(null);
+  const [stockContractValueInr, setStockContractValueInr] = useState<number | null>(
+    null
+  );
+  const [lotSize, setLotSize] = useState<number | null>(null);
+  const [autoLevelsByDir, setAutoLevelsByDir] = useState<{
+    LONG: FOAutoTradeLevels | null;
+    SHORT: FOAutoTradeLevels | null;
+  }>({ LONG: null, SHORT: null });
 
-  // Market Gate inputs
+  // Market Gate inputs (auto-populated)
   const [niftyClose, setNiftyClose] = useState<string>("");
   const [nifty50Dma, setNifty50Dma] = useState<string>("");
   const [nifty200Dma, setNifty200Dma] = useState<string>("");
@@ -64,7 +96,7 @@ export default function FOHedgeChecklistView() {
   const [fiiCashNetCr, setFiiCashNetCr] = useState<string>("");
   const [fiiFutNetCr, setFiiFutNetCr] = useState<string>("");
 
-  // Stock Gate inputs
+  // Stock Gate inputs (auto-populated)
   const [spotPrice, setSpotPrice] = useState<string>("");
   const [dma50, setDma50] = useState<string>("");
   const [dma200, setDma200] = useState<string>("");
@@ -77,12 +109,12 @@ export default function FOHedgeChecklistView() {
   const [rsi14, setRsi14] = useState<string>("");
   const [optionOi, setOptionOi] = useState<string>("");
   const [spreadPct, setSpreadPct] = useState<string>("");
-  const [hasEvent, setHasEvent] = useState<"CLEAR" | "EVENT" | "UNKNOWN">("CLEAR");
+  const [hasEvent, setHasEvent] = useState<"CLEAR" | "EVENT" | "UNKNOWN">("UNKNOWN");
   const [entryPrice, setEntryPrice] = useState<string>("");
   const [stopLossPrice, setStopLossPrice] = useState<string>("");
   const [targetPrice, setTargetPrice] = useState<string>("");
 
-  // Hedge & Sizing inputs
+  // Hedge & Sizing inputs (auto-populated)
   const [indiaVix, setIndiaVix] = useState<string>("");
   const [portfolioValue, setPortfolioValue] = useState<string>("2500000");
   const [portfolioBeta, setPortfolioBeta] = useState<string>("1.0");
@@ -114,7 +146,9 @@ export default function FOHedgeChecklistView() {
   const [jSlip, setJSlip] = useState<string>("100");
   const [jNotes, setJNotes] = useState<string>("");
 
-  // First-load hydration: read localStorage immediately, then hydrate & backfill from Supabase
+  const fetchSeqRef = useRef<number>(0);
+
+  // First-load journal hydration: localStorage immediately, then Supabase + backfill
   useEffect(() => {
     let localEntries: FOJournalTradeEntry[] = [];
     try {
@@ -162,7 +196,6 @@ export default function FOHedgeChecklistView() {
           setJournalEntries(merged);
         }
 
-        // Backfill any pre-existing localStorage rows into Supabase once table is live
         if (remoteMode === "SUPABASE_DURABLE" && unsyncedLocal.length > 0) {
           const syncRes = await fetch("/api/indian/fo/hedge-checklist", {
             method: "POST",
@@ -189,7 +222,6 @@ export default function FOHedgeChecklistView() {
     };
   }, []);
 
-  // Always keep localStorage synced as cache/fallback
   useEffect(() => {
     if (!hydrated) return;
     try {
@@ -199,66 +231,127 @@ export default function FOHedgeChecklistView() {
     }
   }, [journalEntries, hydrated]);
 
-  const fetchLiveMetrics = async (sym: string) => {
-    setLoading(true);
-    setFetchError(null);
-    try {
-      const res = await fetch(
-        `/api/indian/fo/hedge-checklist?symbol=${encodeURIComponent(sym)}`,
-        { cache: "no-store" }
-      );
-      const json = await res.json();
-      if (!res.ok || !json.ok) {
-        throw new Error(json.error ?? "Failed to fetch live daily snapshots.");
-      }
-      const m = json.marketSnapshot ?? {};
-      const s = json.stockSnapshot ?? {};
-      if (m.niftyDailyClose != null) setNiftyClose(String(m.niftyDailyClose));
-      if (m.nifty50Dma != null) setNifty50Dma(String(m.nifty50Dma));
-      if (m.nifty200Dma != null) setNifty200Dma(String(m.nifty200Dma));
-      if (m.weeklyStructure) setWeeklyStructure(m.weeklyStructure);
-      if (m.indiaVix != null) setIndiaVix(String(m.indiaVix));
-      if (m.niftyReturn1MPct != null) setNiftyRet1m(String(m.niftyReturn1MPct));
-      if (m.niftyReturn3MPct != null) setNiftyRet3m(String(m.niftyReturn3MPct));
-      if (m.niftyLotSize != null) setNiftyLotSize(String(m.niftyLotSize));
+  const applyLevelsForDirection = useCallback(
+    (
+      levelsMap: {
+        LONG: FOAutoTradeLevels | null;
+        SHORT: FOAutoTradeLevels | null;
+      },
+      dir: FODirection
+    ) => {
+      const lvl = levelsMap[dir];
+      if (!lvl) return;
+      setEntryPrice(String(lvl.entryPrice));
+      setStopLossPrice(String(lvl.stopLossPrice));
+      setTargetPrice(String(lvl.targetPrice));
+    },
+    []
+  );
 
-      if (s.instrumentType) setInstrumentType(s.instrumentType);
-      if (s.spotPrice != null) {
-        setSpotPrice(String(s.spotPrice));
-        setEntryPrice(String(s.spotPrice));
-        setStopLossPrice(
-          String(
-            Math.round(
-              (direction === "LONG" ? s.spotPrice * 0.97 : s.spotPrice * 1.03) * 100
-            ) / 100
-          )
+  const fetchLiveMetrics = useCallback(
+    async (sym: string, dir: FODirection) => {
+      const seq = ++fetchSeqRef.current;
+      setLoading(true);
+      setFetchError(null);
+      try {
+        const res = await fetch(
+          `/api/indian/fo/hedge-checklist?symbol=${encodeURIComponent(
+            sym
+          )}&direction=${encodeURIComponent(dir)}&holdingDays=${encodeURIComponent(
+            holdingDaysPlanned || "5"
+          )}`,
+          { cache: "no-store" }
         );
-        setTargetPrice(
-          String(
-            Math.round(
-              (direction === "LONG" ? s.spotPrice * 1.065 : s.spotPrice * 0.935) * 100
-            ) / 100
-          )
+        const json = await res.json();
+        if (seq !== fetchSeqRef.current) return;
+        if (!res.ok || !json.ok) {
+          throw new Error(json.error ?? "Failed to fetch live daily snapshots.");
+        }
+
+        const m = json.marketSnapshot ?? {};
+        const s = json.stockSnapshot ?? {};
+        const e = json.liveEnrichment ?? {};
+        const avail: FeedAvailability = json.feedAvailability ?? {};
+        const levels = json.autoTradeLevels ?? { LONG: null, SHORT: null };
+
+        setFeedAvailability(avail);
+        setAutoLevelsByDir(levels);
+
+        if (m.niftyDailyClose != null) setNiftyClose(String(m.niftyDailyClose));
+        if (m.nifty50Dma != null) setNifty50Dma(String(m.nifty50Dma));
+        if (m.nifty200Dma != null) setNifty200Dma(String(m.nifty200Dma));
+        if (m.weeklyStructure) setWeeklyStructure(m.weeklyStructure);
+        if (m.indiaVix != null) setIndiaVix(String(m.indiaVix));
+        if (m.niftyReturn1MPct != null) setNiftyRet1m(String(m.niftyReturn1MPct));
+        if (m.niftyReturn3MPct != null) setNiftyRet3m(String(m.niftyReturn3MPct));
+        if (m.niftyLotSize != null) setNiftyLotSize(String(m.niftyLotSize));
+
+        if (s.instrumentType) setInstrumentType(s.instrumentType);
+        if (s.lotSize != null) setLotSize(Number(s.lotSize));
+        if (s.stockContractValueInr != null) {
+          setStockContractValueInr(Number(s.stockContractValueInr));
+        } else if (s.spotPrice != null && s.lotSize != null) {
+          setStockContractValueInr(Math.round(s.spotPrice * s.lotSize * 100) / 100);
+        }
+        if (s.spotPrice != null) setSpotPrice(String(s.spotPrice));
+        if (s.dma50 != null) setDma50(String(s.dma50));
+        if (s.dma200 != null) setDma200(String(s.dma200));
+        if (s.stockReturn1MPct != null) setStkRet1m(String(s.stockReturn1MPct));
+        if (s.stockReturn3MPct != null) setStkRet3m(String(s.stockReturn3MPct));
+        if (s.currentVolume != null) setCurrVol(String(s.currentVolume));
+        if (s.avgVolume20d != null) setAvgVol20d(String(s.avgVolume20d));
+        if (s.rsi14 != null) setRsi14(String(s.rsi14));
+        if (s.beta != null) setPortfolioBeta(String(Math.max(0.1, s.beta)));
+
+        // Auto-apply Entry = Spot, SL = 1.5x ATR(14) (or 20d swing), Target = 1:2.2 R:R
+        applyLevelsForDirection(levels, dir);
+
+        // Live enrichment: never leave stale values from prior symbols
+        setFiiCashNetCr(e.fiiCashNetCr != null ? String(e.fiiCashNetCr) : "");
+        setFiiFutNetCr(
+          e.fiiIndexFuturesNetCr != null ? String(e.fiiIndexFuturesNetCr) : ""
         );
+        setOptionOi(
+          e.optionOpenInterest != null ? String(e.optionOpenInterest) : ""
+        );
+        setSpreadPct(
+          e.bidAskSpreadPct != null ? String(e.bidAskSpreadPct) : ""
+        );
+        if (e.daysToExpiry != null) setDaysToExpiry(String(e.daysToExpiry));
+        setEventDetail(typeof e.eventDetail === "string" ? e.eventDetail : null);
+        if (e.hasEarningsOrEventInHoldingWindow === false) {
+          setHasEvent("CLEAR");
+        } else if (e.hasEarningsOrEventInHoldingWindow === true) {
+          setHasEvent("EVENT");
+        } else {
+          setHasEvent("UNKNOWN");
+        }
+
+        setJSymbol(sym);
+        setJDir(dir);
+        setLastSyncedIso(json.fetchedAtIso ?? new Date().toISOString());
+      } catch (err: unknown) {
+        if (seq !== fetchSeqRef.current) return;
+        setFetchError(
+          err instanceof Error ? err.message : "Failed to hydrate live snapshots."
+        );
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
-      if (s.dma50 != null) setDma50(String(s.dma50));
-      if (s.dma200 != null) setDma200(String(s.dma200));
-      if (s.stockReturn1MPct != null) setStkRet1m(String(s.stockReturn1MPct));
-      if (s.stockReturn3MPct != null) setStkRet3m(String(s.stockReturn3MPct));
-      if (s.currentVolume != null) setCurrVol(String(s.currentVolume));
-      if (s.avgVolume20d != null) setAvgVol20d(String(s.avgVolume20d));
-      if (s.rsi14 != null) setRsi14(String(s.rsi14));
-      if (s.beta != null) setPortfolioBeta(String(Math.max(0.1, s.beta)));
-      setJSymbol(sym);
-      setLastSyncedIso(json.fetchedAtIso ?? new Date().toISOString());
-    } catch (err: unknown) {
-      setFetchError(
-        err instanceof Error ? err.message : "Failed to hydrate live snapshots."
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [applyLevelsForDirection, holdingDaysPlanned]
+  );
+
+  // Auto-fetch immediately on mount and whenever symbol or direction changes
+  useEffect(() => {
+    applyLevelsForDirection(autoLevelsByDir, direction);
+    void fetchLiveMetrics(symbol, direction);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, direction]);
+
+  const activeAutoLevel = autoLevelsByDir[direction];
 
   const result = useMemo(
     () =>
@@ -383,7 +476,6 @@ export default function FOHedgeChecklistView() {
       notes: jNotes.trim() || undefined,
     };
 
-    // Optimistic local update so UI is instant even offline
     setJournalEntries((prev) => [localEntry, ...prev]);
     setJGross("");
     setJNotes("");
@@ -500,14 +592,14 @@ export default function FOHedgeChecklistView() {
         <div>
           <h3 className="text-sm font-bold text-slate-100 flex flex-wrap items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span>FO_HEDGE_CHECKLIST — Gate, Hedge Sizing &amp; 50-Trade Paper Journal</span>
+            <span>FO_HEDGE_CHECKLIST — Auto-Hydrated Gate &amp; 50-Trade Paper Journal</span>
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px]">
               PAPER ONLY · LIVE: false · BROKER: false · ORDERS: 0
             </span>
           </h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Market 2/3 · Stock 6/7 + Hard Vetoes (R:R &lt; 1:2, Event) · VIX Hedge Band · Beta Lot Sizing · Max 1% Risk · Net-of-Cost Expectancy
-            {lastSyncedIso ? ` · Synced ${lastSyncedIso.slice(11, 19)} UTC` : ""}
+            Auto-fetches live Yahoo/NSE metrics on load &amp; symbol/direction switch · SL: 1.5×ATR(14) / 20d swing · Target: 1:2.2 R:R
+            {lastSyncedIso ? ` · Synced ${lastSyncedIso.slice(11, 19)} UTC` : loading ? " · Auto-syncing..." : ""}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -543,11 +635,11 @@ export default function FOHedgeChecklistView() {
           <button
             type="button"
             disabled={loading}
-            onClick={() => void fetchLiveMetrics(symbol)}
+            onClick={() => void fetchLiveMetrics(symbol, direction)}
             className="px-3 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-200 border border-cyan-500/40 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>Fetch Live Nifty / VIX / Stock</span>
+            <span>{loading ? "Syncing..." : "Refresh"}</span>
           </button>
         </div>
       </div>
@@ -598,7 +690,7 @@ export default function FOHedgeChecklistView() {
         </div>
       </div>
 
-      {/* 2x2 Grid: Market Gate | Stock Gate | Hedge & Sizing | Risk Guardrails */}
+      {/* 2x2 Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* Card 1: Market Gate */}
         <div className="p-4 rounded-2xl bg-[#0d1322]/90 border border-slate-800/80 space-y-3">
@@ -638,12 +730,16 @@ export default function FOHedgeChecklistView() {
               </select>
             </label>
             <label className="space-y-1 text-slate-400">
-              <span>FII Cash (₹ Cr)</span>
-              <input value={fiiCashNetCr} onChange={(e) => setFiiCashNetCr(e.target.value)} placeholder="e.g. 1250" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
+              <span className="flex items-center flex-wrap">
+                FII Cash (Cr) <FeedNaBadge status={feedAvailability.fiiCashNetCr} />
+              </span>
+              <input value={fiiCashNetCr} onChange={(e) => setFiiCashNetCr(e.target.value)} placeholder="Live Feed N/A" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
             </label>
             <label className="space-y-1 text-slate-400">
-              <span>FII Index Fut (₹ Cr)</span>
-              <input value={fiiFutNetCr} onChange={(e) => setFiiFutNetCr(e.target.value)} placeholder="e.g. 840" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
+              <span className="flex items-center flex-wrap">
+                FII Index Fut <FeedNaBadge status={feedAvailability.fiiIndexFuturesNetCr} />
+              </span>
+              <input value={fiiFutNetCr} onChange={(e) => setFiiFutNetCr(e.target.value)} placeholder="Live Feed N/A" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
             </label>
           </div>
           <div className="space-y-1.5">
@@ -665,6 +761,13 @@ export default function FOHedgeChecklistView() {
               2. Stock Gate (Min 6 of 7 + Hard Vetoes)
             </h4>
             <div className="flex items-center gap-1.5">
+              {activeAutoLevel && (
+                <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-200 text-[10px] font-semibold">
+                  {activeAutoLevel.slMethod === "ATR_14_1_5X"
+                    ? `ATR(14): ₹${activeAutoLevel.atr14}`
+                    : "SL: 20d Swing"}
+                </span>
+              )}
               {result.stockGate.hardVetoes.map((v) => (
                 <span key={v} className="px-2 py-0.5 rounded bg-rose-600/30 border border-rose-500/50 text-rose-200 text-[10px] font-bold flex items-center gap-1">
                   <AlertTriangle className="w-3 h-3" /> VETO
@@ -683,12 +786,32 @@ export default function FOHedgeChecklistView() {
             <label className="space-y-1 text-slate-400"><span>1M Stk/Nifty %</span><div className="flex gap-1"><input value={stkRet1m} onChange={(e) => setStkRet1m(e.target.value)} placeholder="S" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /><input value={niftyRet1m} onChange={(e) => setNiftyRet1m(e.target.value)} placeholder="N" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></div></label>
             <label className="space-y-1 text-slate-400"><span>3M Stk/Nifty %</span><div className="flex gap-1"><input value={stkRet3m} onChange={(e) => setStkRet3m(e.target.value)} placeholder="S" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /><input value={niftyRet3m} onChange={(e) => setNiftyRet3m(e.target.value)} placeholder="N" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></div></label>
             <label className="space-y-1 text-slate-400"><span>Vol / 20d Avg</span><div className="flex gap-1"><input value={currVol} onChange={(e) => setCurrVol(e.target.value)} placeholder="V" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /><input value={avgVol20d} onChange={(e) => setAvgVol20d(e.target.value)} placeholder="A" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></div></label>
-            <label className="space-y-1 text-slate-400"><span>OI / Spread %</span><div className="flex gap-1"><input value={optionOi} onChange={(e) => setOptionOi(e.target.value)} placeholder="OI" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /><input value={spreadPct} onChange={(e) => setSpreadPct(e.target.value)} placeholder="%" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></div></label>
-            <label className="space-y-1 text-slate-400"><span>Event Window</span><select value={hasEvent} onChange={(e) => setHasEvent(e.target.value as "CLEAR" | "EVENT" | "UNKNOWN")} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white"><option value="CLEAR">Clear</option><option value="EVENT">Event (Veto)</option><option value="UNKNOWN">Unknown (Veto)</option></select></label>
-            <label className="space-y-1 text-slate-400"><span>Entry ₹</span><input value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
-            <label className="space-y-1 text-slate-400"><span>Stop Loss ₹</span><input value={stopLossPrice} onChange={(e) => setStopLossPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
-            <label className="space-y-1 text-slate-400"><span>Target ₹</span><input value={targetPrice} onChange={(e) => setTargetPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
+            <label className="space-y-1 text-slate-400">
+              <span className="flex items-center flex-wrap">
+                OI / Spread % <FeedNaBadge status={feedAvailability.optionOiSpread} />
+              </span>
+              <div className="flex gap-1">
+                <input value={optionOi} onChange={(e) => setOptionOi(e.target.value)} placeholder="N/A" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
+                <input value={spreadPct} onChange={(e) => setSpreadPct(e.target.value)} placeholder="%" className="w-1/2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white" />
+              </div>
+            </label>
+            <label className="space-y-1 text-slate-400">
+              <span className="flex items-center flex-wrap">
+                Event Window <FeedNaBadge status={feedAvailability.earningsEvent} />
+              </span>
+              <select value={hasEvent} onChange={(e) => setHasEvent(e.target.value as "CLEAR" | "EVENT" | "UNKNOWN")} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white">
+                <option value="CLEAR">Clear</option>
+                <option value="EVENT">Event (Veto)</option>
+                <option value="UNKNOWN">Live Feed N/A</option>
+              </select>
+            </label>
+            <label className="space-y-1 text-slate-400"><span>Entry ₹ (Auto)</span><input value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
+            <label className="space-y-1 text-slate-400"><span>SL ₹ (1.5×ATR)</span><input value={stopLossPrice} onChange={(e) => setStopLossPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
+            <label className="space-y-1 text-slate-400"><span>Target ₹ (1:2.2)</span><input value={targetPrice} onChange={(e) => setTargetPrice(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
           </div>
+          {eventDetail && (
+            <div className="text-[10px] text-slate-400 px-1">{eventDetail}</div>
+          )}
           <div className="space-y-1">
             {result.stockGate.checks.map((c) => (
               <div key={c.id} className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-slate-950/70 border border-slate-800/80 text-[11px]">
@@ -707,9 +830,9 @@ export default function FOHedgeChecklistView() {
             3. India VIX Hedge Band &amp; Beta-Weighted Sizing
           </h4>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-            <label className="space-y-1 text-slate-400"><span>India VIX</span><input value={indiaVix} onChange={(e) => setIndiaVix(e.target.value)} placeholder="e.g. 15.2" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
+            <label className="space-y-1 text-slate-400"><span>India VIX</span><input value={indiaVix} onChange={(e) => setIndiaVix(e.target.value)} placeholder="Auto" className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
             <label className="space-y-1 text-slate-400"><span>Portfolio ₹</span><input value={portfolioValue} onChange={(e) => setPortfolioValue(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
-            <label className="space-y-1 text-slate-400"><span>Beta</span><input value={portfolioBeta} onChange={(e) => setPortfolioBeta(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
+            <label className="space-y-1 text-slate-400"><span>Beta (60d)</span><input value={portfolioBeta} onChange={(e) => setPortfolioBeta(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
             <label className="space-y-1 text-slate-400"><span>Nifty Lot Size</span><input value={niftyLotSize} onChange={(e) => setNiftyLotSize(e.target.value)} className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white" /></label>
           </div>
           <div className="grid grid-cols-3 gap-2 text-[11px]">
@@ -734,9 +857,15 @@ export default function FOHedgeChecklistView() {
                 Recommended Hedge: {result.hedgeSizing.recommendedLots} lot(s)
                 {result.hedgeSizing.rawLots != null ? ` (raw ${result.hedgeSizing.rawLots})` : ""}
               </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                {symbol} Lot Value:{" "}
+                {stockContractValueInr
+                  ? `₹${stockContractValueInr.toLocaleString("en-IN")} (${lotSize ?? "—"} qty)`
+                  : "—"}
+              </div>
             </div>
             <div className="text-right text-[11px] text-slate-300">
-              <div>Contract Val: {result.hedgeSizing.contractValueInr ? `₹${result.hedgeSizing.contractValueInr.toLocaleString("en-IN")}` : "—"}</div>
+              <div>Hedge Contract Val: {result.hedgeSizing.contractValueInr ? `₹${result.hedgeSizing.contractValueInr.toLocaleString("en-IN")}` : "—"}</div>
               <div>Coverage: {result.hedgeSizing.hedgeCoveragePct != null ? `${result.hedgeSizing.hedgeCoveragePct}%` : "—"}</div>
             </div>
           </div>

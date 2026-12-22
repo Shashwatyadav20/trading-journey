@@ -3,6 +3,8 @@ import {
   FO_HEDGE_CHECKLIST_STRATEGY_CODE,
   FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES,
   calculateFoTradeCosts,
+  computeAtr14,
+  computeAutoEntrySlTarget,
   computeSimpleMovingAverage,
   detectWeeklyMarketStructure,
   evaluateFoHedgeChecklist,
@@ -299,6 +301,90 @@ describe("FO_HEDGE_CHECKLIST — Gate, Hedge Sizing & Journal Validator", () => 
       realBrokerOrders: 0,
       paperTradingOnly: true,
     });
+  });
+
+  it("7. Auto-computes ATR(14) SL (1.5×ATR / 20d swing fallback) & 1:2.2 R:R Target and labels missing feeds as Live Feed N/A", () => {
+    // 20 daily bars with steady ₹20 range (ATR14 = 20)
+    const bars = Array.from({ length: 20 }, (_, i) => ({
+      high: 1010 + i,
+      low: 990 + i,
+      close: 1000 + i,
+    }));
+    const atr = computeAtr14(bars);
+    expect(atr).toBe(20);
+    expect(computeAtr14(bars.slice(0, 10))).toBeNull();
+
+    const longAuto = computeAutoEntrySlTarget({
+      direction: "LONG",
+      spotPrice: 1020,
+      bars,
+    });
+    expect(longAuto?.slMethod).toBe("ATR_14_1_5X");
+    expect(longAuto?.stopLossPrice).toBe(990); // 1020 - 1.5*20
+    expect(longAuto?.targetPrice).toBe(1086); // 1020 + 30*2.2
+    expect(longAuto?.riskRewardRatio).toBe(2.2);
+
+    const shortAuto = computeAutoEntrySlTarget({
+      direction: "SHORT",
+      spotPrice: 1020,
+      bars,
+    });
+    expect(shortAuto?.slMethod).toBe("ATR_14_1_5X");
+    expect(shortAuto?.stopLossPrice).toBe(1050); // 1020 + 1.5*20
+    expect(shortAuto?.targetPrice).toBe(954); // 1020 - 30*2.2
+    expect(shortAuto?.riskRewardRatio).toBe(2.2);
+
+    // Fallback to 20d swing when < 15 bars
+    const swingAuto = computeAutoEntrySlTarget({
+      direction: "LONG",
+      spotPrice: 1020,
+      bars: bars.slice(0, 5),
+    });
+    expect(swingAuto?.slMethod).toBe("SWING_20D");
+    expect(swingAuto?.stopLossPrice).toBe(990);
+
+    // Auto-computed levels pass R:R >= 1:2 gate without HARD_VETO_RR_BELOW_1_TO_2
+    const mkt = evaluateMarketGate({
+      direction: "LONG",
+      niftyDailyClose: 25000,
+      nifty50Dma: 24500,
+      nifty200Dma: 24000,
+      weeklyStructure: "HH_HL",
+      fiiCashNetCr: null,
+      fiiIndexFuturesNetCr: null,
+    });
+    expect(mkt.checks.find((c) => c.id === "MKT_FII_FLOW")?.valueLabel).toBe(
+      "Live Feed N/A"
+    );
+
+    const stk = evaluateStockGate({
+      symbol: "RELIANCE",
+      direction: "LONG",
+      spotPrice: 1020,
+      dma50: 1000,
+      dma200: 980,
+      stockReturn1MPct: 4,
+      niftyReturn1MPct: 1,
+      stockReturn3MPct: 10,
+      niftyReturn3MPct: 3,
+      currentVolume: 2000,
+      avgVolume20d: 1000,
+      rsi14: 60,
+      optionOpenInterest: null,
+      bidAskSpreadPct: null,
+      hasEarningsOrEventInHoldingWindow: null,
+      entryPrice: longAuto!.entryPrice,
+      stopLossPrice: longAuto!.stopLossPrice,
+      targetPrice: longAuto!.targetPrice,
+    });
+    expect(stk.hardVetoes).not.toContain("HARD_VETO_RR_BELOW_1_TO_2");
+    expect(stk.riskRewardRatio).toBe(2.2);
+    expect(stk.checks.find((c) => c.id === "STK_OI_SPREAD")?.valueLabel).toBe(
+      "Live Feed N/A"
+    );
+    expect(stk.checks.find((c) => c.id === "STK_NO_EVENT")?.valueLabel).toBe(
+      "Live Feed N/A"
+    );
   });
 });
 

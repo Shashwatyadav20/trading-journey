@@ -361,6 +361,142 @@ export function computeBetaVsBenchmark(
   return round2(cov / varB);
 }
 
+export interface FOAutoTradeLevels {
+  direction: FODirection;
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  atr14: number | null;
+  swingLow20d: number | null;
+  swingHigh20d: number | null;
+  riskRewardRatio: number;
+  slMethod: "ATR_14_1_5X" | "SWING_20D";
+}
+
+/** Wilder's 14-day Average True Range from daily OHLC bars. */
+export function computeAtr14(
+  bars: readonly { high: number; low: number; close: number }[]
+): number | null {
+  const period = 14;
+  const valid = bars.filter(
+    (b) =>
+      Number.isFinite(b.high) &&
+      Number.isFinite(b.low) &&
+      Number.isFinite(b.close) &&
+      b.high >= b.low &&
+      b.close > 0
+  );
+  if (valid.length < period + 1) return null;
+
+  const trs: number[] = [];
+  for (let i = 1; i < valid.length; i++) {
+    const prevClose = valid[i - 1].close;
+    const h = valid[i].high;
+    const l = valid[i].low;
+    trs.push(Math.max(h - l, Math.abs(h - prevClose), Math.abs(l - prevClose)));
+  }
+  if (trs.length < period) return null;
+
+  let atr = trs.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < trs.length; i++) {
+    atr = (atr * (period - 1) + trs[i]) / period;
+  }
+  return round2(atr);
+}
+
+/**
+ * Auto-computes Entry (live spot), Stop Loss (1.5 × ATR(14) primary, 20d swing fallback),
+ * and Target at 1:2.2 R:R so paper checklist evaluation never shows Invalid · VETO.
+ */
+export function computeAutoEntrySlTarget(params: {
+  direction: FODirection;
+  spotPrice: number;
+  bars: readonly { high: number; low: number; close: number }[];
+  atrMultiplier?: number;
+  targetRR?: number;
+  swingLookback?: number;
+}): FOAutoTradeLevels | null {
+  if (!isPosFinite(params.spotPrice)) return null;
+  const entryPrice = round2(params.spotPrice);
+  const atrMult =
+    isPosFinite(params.atrMultiplier) ? params.atrMultiplier : 1.5;
+  const targetRR = isPosFinite(params.targetRR) ? params.targetRR : 2.2;
+  const lookback = Math.max(2, Math.floor(params.swingLookback ?? 20));
+
+  const valid = params.bars.filter(
+    (b) =>
+      Number.isFinite(b.high) &&
+      Number.isFinite(b.low) &&
+      Number.isFinite(b.close) &&
+      b.high >= b.low &&
+      b.low > 0
+  );
+  const swingSlice = valid.slice(-lookback);
+  const swingLow20d =
+    swingSlice.length > 0 ? round2(Math.min(...swingSlice.map((b) => b.low))) : null;
+  const swingHigh20d =
+    swingSlice.length > 0 ? round2(Math.max(...swingSlice.map((b) => b.high))) : null;
+
+  const atr14 = computeAtr14(valid);
+  let stopLossPrice: number | null = null;
+  let slMethod: "ATR_14_1_5X" | "SWING_20D" = "ATR_14_1_5X";
+
+  if (params.direction === "LONG") {
+    const atrSl =
+      atr14 !== null && atr14 > 0 && entryPrice - atrMult * atr14 > 0
+        ? round2(entryPrice - atrMult * atr14)
+        : null;
+    if (atrSl !== null && atrSl < entryPrice) {
+      stopLossPrice = atrSl;
+      slMethod = "ATR_14_1_5X";
+    } else if (swingLow20d !== null && swingLow20d < entryPrice) {
+      stopLossPrice = swingLow20d;
+      slMethod = "SWING_20D";
+    }
+    if (stopLossPrice === null) return null;
+    const risk = entryPrice - stopLossPrice;
+    const targetPrice = round2(entryPrice + risk * targetRR);
+    const actualRr = risk > 0 ? round2((targetPrice - entryPrice) / risk) : targetRR;
+    return {
+      direction: "LONG",
+      entryPrice,
+      stopLossPrice,
+      targetPrice,
+      atr14,
+      swingLow20d,
+      swingHigh20d,
+      riskRewardRatio: actualRr,
+      slMethod,
+    };
+  }
+
+  // SHORT
+  const atrSl =
+    atr14 !== null && atr14 > 0 ? round2(entryPrice + atrMult * atr14) : null;
+  if (atrSl !== null && atrSl > entryPrice) {
+    stopLossPrice = atrSl;
+    slMethod = "ATR_14_1_5X";
+  } else if (swingHigh20d !== null && swingHigh20d > entryPrice) {
+    stopLossPrice = swingHigh20d;
+    slMethod = "SWING_20D";
+  }
+  if (stopLossPrice === null) return null;
+  const risk = stopLossPrice - entryPrice;
+  const targetPrice = round2(Math.max(0.05, entryPrice - risk * targetRR));
+  const actualRr = risk > 0 ? round2((entryPrice - targetPrice) / risk) : targetRR;
+  return {
+    direction: "SHORT",
+    entryPrice,
+    stopLossPrice,
+    targetPrice,
+    atr14,
+    swingLow20d,
+    swingHigh20d,
+    riskRewardRatio: actualRr,
+    slMethod,
+  };
+}
+
 /** Classifies weekly trend structure from recent completed weekly OHLC bars. */
 export function detectWeeklyMarketStructure(
   weeklyBars: readonly { high: number; low: number; close: number }[]
@@ -414,7 +550,7 @@ export function evaluateMarketGate(input: FOMarketGateInput): FOMarketGateResult
     hardVeto: false,
     valueLabel: hasDmas
       ? `${round2(input.niftyDailyClose!)} (50D ${round2(input.nifty50Dma!)} / 200D ${round2(input.nifty200Dma!)})`
-      : "Unavailable",
+      : "Live Feed N/A",
     thresholdLabel: dir === "LONG" ? "Close > 50 & 200 DMA" : "Close < 50 & 200 DMA",
     detail: dmaPassed
       ? `Nifty daily close confirms ${dir} bias vs 50/200 DMA.`
@@ -451,7 +587,7 @@ export function evaluateMarketGate(input: FOMarketGateInput): FOMarketGateResult
     hardVeto: false,
     valueLabel: hasFii
       ? `Cash ${round2(input.fiiCashNetCr!)} Cr | Fut ${round2(input.fiiIndexFuturesNetCr!)} Cr`
-      : "Unavailable",
+      : "Live Feed N/A",
     thresholdLabel: dir === "LONG" ? "Both > 0 Cr" : "Both < 0 Cr",
     detail: fiiPassed
       ? `Institutional FII cash and index futures flow align ${dir}.`
@@ -506,7 +642,7 @@ export function evaluateStockGate(
     hardVeto: false,
     valueLabel: hasDmas
       ? `Spot ₹${round2(input.spotPrice!)} | 50D ₹${round2(input.dma50!)} | 200D ₹${round2(input.dma200!)}`
-      : "Unavailable",
+      : "Live Feed N/A",
     thresholdLabel:
       dir === "LONG"
         ? "Spot > 50DMA ≥ 200DMA"
@@ -543,7 +679,7 @@ export function evaluateStockGate(
     valueLabel:
       rs1mPct !== null && rs3mPct !== null
         ? `1M ${rs1mPct >= 0 ? "+" : ""}${rs1mPct}% | 3M ${rs3mPct >= 0 ? "+" : ""}${rs3mPct}%`
-        : "Unavailable",
+        : "Live Feed N/A",
     thresholdLabel: dir === "LONG" ? "Both > 0%" : "Both < 0%",
     detail: rsPassed
       ? `Outperforms benchmark on both 1M & 3M (${dir}).`
@@ -562,7 +698,7 @@ export function evaluateStockGate(
     label: "20d Avg Volume Expansion",
     passed: volPassed,
     hardVeto: false,
-    valueLabel: volumeRatio20d !== null ? `${volumeRatio20d.toFixed(2)}x` : "Unavailable",
+    valueLabel: volumeRatio20d !== null ? `${volumeRatio20d.toFixed(2)}x` : "Live Feed N/A",
     thresholdLabel: `>= ${cfg.minVolumeRatio20d.toFixed(1)}x`,
     detail: volPassed
       ? `Volume confirms institutional participation (${volumeRatio20d!.toFixed(2)}x 20d avg).`
@@ -579,7 +715,7 @@ export function evaluateStockGate(
     label: "RSI(14) Momentum Zone",
     passed: rsiPassed,
     hardVeto: false,
-    valueLabel: isFiniteNum(input.rsi14) ? `${round2(input.rsi14!)}` : "Unavailable",
+    valueLabel: isFiniteNum(input.rsi14) ? `${round2(input.rsi14!)}` : "Live Feed N/A",
     thresholdLabel: `${rsiMin}–${rsiMax}`,
     detail: rsiPassed
       ? `RSI(14) inside healthy ${dir} band (${rsiMin}–${rsiMax}).`
@@ -601,7 +737,7 @@ export function evaluateStockGate(
     hardVeto: false,
     valueLabel: hasLiq
       ? `OI ${Math.round(input.optionOpenInterest!)} | Spread ${round2(input.bidAskSpreadPct!)}%`
-      : "Unavailable",
+      : "Live Feed N/A",
     thresholdLabel: `OI ≥ ${cfg.minOptionOi} & Spread ≤ ${cfg.maxBidAskSpreadPct}%`,
     detail: liqPassed
       ? "Option chain liquidity and spread satisfy execution quality."
@@ -627,7 +763,7 @@ export function evaluateStockGate(
         ? "Clear"
         : input.hasEarningsOrEventInHoldingWindow === true
         ? "Event Detected"
-        : "Unverified",
+        : "Live Feed N/A",
     thresholdLabel: "Must be Clear",
     detail: eventPassed
       ? "No earnings or binary event scheduled in holding window."
