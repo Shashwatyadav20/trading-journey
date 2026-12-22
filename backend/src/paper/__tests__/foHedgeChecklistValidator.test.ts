@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   FO_HEDGE_CHECKLIST_STRATEGY_CODE,
   FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES,
+  buildAutoHedgedPaperTrade,
   calculateFoTradeCosts,
   computeAtr14,
   computeAutoEntrySlTarget,
@@ -16,6 +17,8 @@ import {
   validateFoRiskRules,
   type FOJournalTradeEntry,
 } from "../../../../lib/indian/foHedgeChecklistEngine";
+
+import { normalizeJournalCreatePayload } from "../../../../lib/indian/foHedgeChecklistJournalStore";
 
 function makeJournalEntries(
   count: number,
@@ -385,6 +388,145 @@ describe("FO_HEDGE_CHECKLIST — Gate, Hedge Sizing & Journal Validator", () => 
     expect(stk.checks.find((c) => c.id === "STK_NO_EVENT")?.valueLabel).toBe(
       "Live Feed N/A"
     );
+  });
+
+  it("8. buildAutoHedgedPaperTrade builds linked PRIMARY + VIX-band HEDGE legs when eligible and fails closed when blocked", () => {
+    const evalForVix = (indiaVix: number, overrides?: { rrBad?: boolean; mktBad?: boolean }) =>
+      evaluateFoHedgeChecklist({
+        market: {
+          direction: "LONG",
+          niftyDailyClose: 25000,
+          nifty50Dma: 24500,
+          nifty200Dma: 24000,
+          weeklyStructure: overrides?.mktBad ? "SIDEWAYS" : "HH_HL",
+          fiiCashNetCr: overrides?.mktBad ? -500 : 1200,
+          fiiIndexFuturesNetCr: overrides?.mktBad ? -300 : 800,
+        },
+        stock: {
+          symbol: "RELIANCE",
+          direction: "LONG",
+          spotPrice: 1300,
+          dma50: 1250,
+          dma200: 1200,
+          stockReturn1MPct: 6,
+          niftyReturn1MPct: 2,
+          stockReturn3MPct: 14,
+          niftyReturn3MPct: 5,
+          currentVolume: 2_500_000,
+          avgVolume20d: 1_500_000,
+          rsi14: 60,
+          optionOpenInterest: 3000,
+          bidAskSpreadPct: 0.2,
+          hasEarningsOrEventInHoldingWindow: false,
+          entryPrice: 1300,
+          stopLossPrice: 1270,
+          targetPrice: overrides?.rrBad ? 1330 : 1366,
+        },
+        hedge: {
+          indiaVix,
+          portfolioValueInr: 2_500_000,
+          portfolioBeta: 1.2,
+          indexSpotPrice: 25000,
+          indexLotSize: 75,
+        },
+        risk: {
+          accountCapitalInr: 2_500_000,
+          maxRiskInr: 20_000,
+          instrumentType: "STOCK",
+          daysToExpiry: 12,
+          holdingDaysPlanned: 5,
+        },
+      });
+
+    // All 3 VIX bands
+    const lowVix = buildAutoHedgedPaperTrade({
+      evaluation: evalForVix(12.5),
+      symbol: "RELIANCE",
+      direction: "LONG",
+      entryPrice: 1300,
+      stopLossPrice: 1270,
+      targetPrice: 1366,
+      indiaVix: 12.5,
+      riskAmountInr: 20_000,
+      hedgeSpotPrice: 25000,
+      nowIso: "2026-12-22T09:00:00.000Z",
+    });
+    expect(lowVix.eligible).toBe(true);
+    expect(lowVix.primaryLeg?.hedgeGroupId).toBe(lowVix.hedgeGroupId);
+    expect(lowVix.hedgeLeg?.hedgeGroupId).toBe(lowVix.hedgeGroupId);
+    expect(lowVix.primaryLeg?.status).toBe("OPEN");
+    expect(lowVix.hedgeLeg?.status).toBe("OPEN");
+    expect(lowVix.hedgeLeg?.hedgeStructure).toBe("PROTECTIVE_PUT");
+    expect(lowVix.hedgeLeg?.direction).toBe("SHORT");
+    expect(lowVix.hedgeLeg?.lots).toBe(2); // (2.5M * 1.2) / 1.875M = 1.6 -> 2
+    expect(lowVix.safetyInvariants).toEqual({
+      liveTrading: false,
+      brokerExecution: false,
+      realBrokerOrders: 0,
+      paperTradingOnly: true,
+    });
+
+    // Store normalization keeps hedgeGroupId inside notes and locks paper_only=true
+    for (const leg of lowVix.legs) {
+      const norm = normalizeJournalCreatePayload(leg, null);
+      expect(norm.ok).toBe(true);
+      if (norm.ok) {
+        expect(norm.payload.paper_only).toBe(true);
+        expect(norm.payload.notes).toContain(`[hedgeGroupId=${lowVix.hedgeGroupId}]`);
+      }
+    }
+
+    const midVix = buildAutoHedgedPaperTrade({
+      evaluation: evalForVix(16.2),
+      symbol: "RELIANCE",
+      direction: "LONG",
+      entryPrice: 1300,
+      stopLossPrice: 1270,
+      targetPrice: 1366,
+      indiaVix: 16.2,
+      riskAmountInr: 20_000,
+    });
+    expect(midVix.hedgeLeg?.hedgeStructure).toBe("PUT_SPREAD");
+
+    const highVix = buildAutoHedgedPaperTrade({
+      evaluation: evalForVix(22.4),
+      symbol: "RELIANCE",
+      direction: "LONG",
+      entryPrice: 1300,
+      stopLossPrice: 1270,
+      targetPrice: 1366,
+      indiaVix: 22.4,
+      riskAmountInr: 20_000,
+    });
+    expect(highVix.hedgeLeg?.hedgeStructure).toBe("COLLAR");
+
+    // Blocked when R:R < 1:2 veto fires
+    const rrBlocked = buildAutoHedgedPaperTrade({
+      evaluation: evalForVix(15, { rrBad: true }),
+      symbol: "RELIANCE",
+      direction: "LONG",
+      entryPrice: 1300,
+      stopLossPrice: 1270,
+      targetPrice: 1330,
+      indiaVix: 15,
+      riskAmountInr: 20_000,
+    });
+    expect(rrBlocked.eligible).toBe(false);
+    expect(rrBlocked.legs).toHaveLength(0);
+
+    // Blocked when Market Gate < 2/3
+    const mktBlocked = buildAutoHedgedPaperTrade({
+      evaluation: evalForVix(15, { mktBad: true }),
+      symbol: "RELIANCE",
+      direction: "LONG",
+      entryPrice: 1300,
+      stopLossPrice: 1270,
+      targetPrice: 1366,
+      indiaVix: 15,
+      riskAmountInr: 20_000,
+    });
+    expect(mktBlocked.eligible).toBe(false);
+    expect(mktBlocked.legs).toHaveLength(0);
   });
 });
 

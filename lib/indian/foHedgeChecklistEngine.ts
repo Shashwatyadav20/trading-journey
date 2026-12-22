@@ -216,6 +216,8 @@ export interface FOJournalTradeEntry {
   netPnlInr?: number;
   status?: "OPEN" | "CLOSED";
   notes?: string;
+  hedgeGroupId?: string | null;
+  legRole?: "PRIMARY" | "HEDGE";
 }
 
 export interface FOPaperJournalSummary {
@@ -1209,6 +1211,202 @@ export function evaluateFoHedgeChecklist(
     hedgeSizing,
     riskRules,
     journalSummary,
+    safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  };
+}
+
+export interface FOAutoHedgedPaperTradeInput {
+  evaluation: FOHedgeChecklistEvaluationResult;
+  symbol: string;
+  direction: FODirection;
+  entryPrice: number | null;
+  stopLossPrice: number | null;
+  targetPrice: number | null;
+  indiaVix: number | null;
+  riskAmountInr: number;
+  hedgeUnderlyingSymbol?: string;
+  hedgeSpotPrice?: number | null;
+  primaryLots?: number | null;
+  nowIso?: string;
+  hedgeGroupId?: string;
+}
+
+export interface FOAutoHedgedPaperTradeResult {
+  eligible: boolean;
+  blockingReasons: string[];
+  hedgeGroupId: string | null;
+  primaryLeg: FOJournalTradeEntry | null;
+  hedgeLeg: FOJournalTradeEntry | null;
+  legs: FOJournalTradeEntry[];
+  safetyInvariants: typeof FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS;
+}
+
+function roundStrike50(price: number): number {
+  return Math.round(price / 50) * 50;
+}
+
+/**
+ * Builds a paired paper-only primary leg + VIX-band hedge leg linked by `hedgeGroupId`.
+ * Strictly fail-closed unless Market >= 2/3, Stock >= 6/7, zero hard vetoes, valid hedge sizing,
+ * passing risk guardrails, valid directional SL/Entry/TP, and paper-only safety invariants hold.
+ */
+export function buildAutoHedgedPaperTrade(
+  input: FOAutoHedgedPaperTradeInput
+): FOAutoHedgedPaperTradeResult {
+  const { evaluation } = input;
+  const blockingReasons: string[] = [];
+
+  const inv = evaluation.safetyInvariants;
+  if (
+    !inv ||
+    inv.liveTrading !== false ||
+    inv.brokerExecution !== false ||
+    inv.realBrokerOrders !== 0 ||
+    inv.paperTradingOnly !== true
+  ) {
+    blockingReasons.push("SAFETY_INVARIANTS_VIOLATED");
+  }
+  if (!evaluation.marketGate.passed || evaluation.marketGate.score < 2) {
+    blockingReasons.push(evaluation.marketGate.summary);
+  }
+  if (
+    !evaluation.stockGate.passed ||
+    evaluation.stockGate.score < 6 ||
+    evaluation.stockGate.hardVetoes.length > 0
+  ) {
+    blockingReasons.push(evaluation.stockGate.summary);
+  }
+  if (!evaluation.hedgeSizing.valid || !evaluation.hedgeSizing.vixMapping) {
+    blockingReasons.push(
+      `HEDGE_SIZING_INVALID: ${evaluation.hedgeSizing.error ?? "Missing VIX mapping"}`
+    );
+  }
+  if (!evaluation.riskRules.passed) {
+    for (const v of evaluation.riskRules.violations) {
+      blockingReasons.push(v);
+    }
+  }
+  if (!evaluation.overallApproved && blockingReasons.length === 0) {
+    blockingReasons.push(...evaluation.blockingReasons);
+  }
+
+  const entry = input.entryPrice;
+  const sl = input.stopLossPrice;
+  const tp = input.targetPrice;
+  const validLevels =
+    isPosFinite(entry) &&
+    isPosFinite(sl) &&
+    isPosFinite(tp) &&
+    (input.direction === "LONG"
+      ? sl < entry && entry < tp
+      : tp < entry && entry < sl);
+  if (!validLevels) {
+    blockingReasons.push("INVALID_AUTO_TRADE_LEVELS");
+  }
+
+  if (blockingReasons.length > 0 || !validLevels) {
+    return {
+      eligible: false,
+      blockingReasons,
+      hedgeGroupId: null,
+      primaryLeg: null,
+      hedgeLeg: null,
+      legs: [],
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+    };
+  }
+
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const tradeDate = nowIso.slice(0, 10);
+  const symbol = input.symbol.trim().toUpperCase();
+  const hedgeSymbol = (input.hedgeUnderlyingSymbol ?? "NIFTY").trim().toUpperCase();
+  const vixMapping = evaluation.hedgeSizing.vixMapping!;
+  const hedgeGroupId =
+    input.hedgeGroupId ?? `FO-HGRP-${symbol}-${Date.parse(nowIso) || Date.now()}`;
+
+  const hedgeLots = Math.max(1, evaluation.hedgeSizing.recommendedLots);
+  const primaryLots = Math.max(
+    1,
+    Math.round(isPosFinite(input.primaryLots) ? input.primaryLots : hedgeLots)
+  );
+  const riskAmt = round2(Math.max(0, input.riskAmountInr || 0));
+
+  const hedgeSpot = isPosFinite(input.hedgeSpotPrice) ? input.hedgeSpotPrice : null;
+  let strikeDetail = vixMapping.label;
+  if (hedgeSpot !== null) {
+    const atm = roundStrike50(hedgeSpot);
+    if (vixMapping.structure === "PROTECTIVE_PUT") {
+      strikeDetail = `${hedgeSymbol} ${atm - 100} PE (Protective Put)`;
+    } else if (vixMapping.structure === "PUT_SPREAD") {
+      strikeDetail = `${hedgeSymbol} BUY ${atm - 50} PE / SELL ${atm - 250} PE (Put Spread)`;
+    } else {
+      strikeDetail = `${hedgeSymbol} BUY ${atm - 100} PE / SELL ${atm + 300} CE (Collar)`;
+    }
+  }
+
+  const primaryBrok = 40;
+  const hedgeBrok = vixMapping.structure === "PROTECTIVE_PUT" ? 40 : 80;
+  const hedgeDirection: FODirection = input.direction === "LONG" ? "SHORT" : "LONG";
+
+  const primaryLeg: FOJournalTradeEntry = {
+    tradeId: `${hedgeGroupId}-PRIMARY`,
+    tradeDate,
+    symbol,
+    direction: input.direction,
+    scoreOutOf7: evaluation.stockGate.score,
+    entryPrice: round2(entry!),
+    stopLoss: round2(sl!),
+    targetPrice: round2(tp!),
+    hedgeStructure: vixMapping.structure,
+    indiaVix: isPosFinite(input.indiaVix) ? round2(input.indiaVix!) : null,
+    lots: primaryLots,
+    closedAtIso: nowIso,
+    grossPnlInr: 0,
+    riskAmountInr: riskAmt,
+    sttInr: 0,
+    brokerageInr: primaryBrok,
+    slippageInr: 0,
+    chargesInr: primaryBrok,
+    netPnlInr: -primaryBrok,
+    status: "OPEN",
+    hedgeGroupId,
+    legRole: "PRIMARY",
+    notes: `[hedgeGroupId=${hedgeGroupId}] PRIMARY ${symbol} ${input.direction} | SL ₹${round2(sl!)} | TP ₹${round2(tp!)} | ${primaryLots} lot(s)`,
+  };
+
+  const hedgeLeg: FOJournalTradeEntry = {
+    tradeId: `${hedgeGroupId}-HEDGE`,
+    tradeDate,
+    symbol: hedgeSymbol,
+    direction: hedgeDirection,
+    scoreOutOf7: evaluation.stockGate.score,
+    entryPrice: hedgeSpot !== null ? round2(hedgeSpot) : null,
+    stopLoss: null,
+    targetPrice: null,
+    hedgeStructure: vixMapping.structure,
+    indiaVix: isPosFinite(input.indiaVix) ? round2(input.indiaVix!) : null,
+    lots: hedgeLots,
+    closedAtIso: nowIso,
+    grossPnlInr: 0,
+    riskAmountInr: 0,
+    sttInr: 0,
+    brokerageInr: hedgeBrok,
+    slippageInr: 0,
+    chargesInr: hedgeBrok,
+    netPnlInr: -hedgeBrok,
+    status: "OPEN",
+    hedgeGroupId,
+    legRole: "HEDGE",
+    notes: `[hedgeGroupId=${hedgeGroupId}] HEDGE (${vixMapping.label}) ${strikeDetail} | ${hedgeLots} lot(s)`,
+  };
+
+  return {
+    eligible: true,
+    blockingReasons: [],
+    hedgeGroupId,
+    primaryLeg,
+    hedgeLeg,
+    legs: [primaryLeg, hedgeLeg],
     safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
   };
 }

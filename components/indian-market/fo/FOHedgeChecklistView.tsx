@@ -14,6 +14,7 @@ import {
 import { FO_UNIVERSE } from "@/lib/indian/foQuantEngine";
 import {
   FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES,
+  buildAutoHedgedPaperTrade,
   evaluateFoHedgeChecklist,
   type FOAutoTradeLevels,
   type FODirection,
@@ -145,6 +146,11 @@ export default function FOHedgeChecklistView() {
   const [jBrok, setJBrok] = useState<string>("40");
   const [jSlip, setJSlip] = useState<string>("100");
   const [jNotes, setJNotes] = useState<string>("");
+
+  // Opt-in auto-match paper hedge controls (OFF by default)
+  const [autoExecuteOnMatch, setAutoExecuteOnMatch] = useState<boolean>(false);
+  const [autoLogFeedback, setAutoLogFeedback] = useState<string | null>(null);
+  const lastAutoLoggedSetupKeyRef = useRef<string | null>(null);
 
   const fetchSeqRef = useRef<number>(0);
 
@@ -585,6 +591,129 @@ export default function FOHedgeChecklistView() {
   const journalSummary = result.journalSummary!;
   const openCount = journalEntries.filter((e) => e.status === "OPEN").length;
 
+  const autoHedgePreview = useMemo(
+    () =>
+      buildAutoHedgedPaperTrade({
+        evaluation: result,
+        symbol,
+        direction,
+        entryPrice: toNumOrNull(entryPrice),
+        stopLossPrice: toNumOrNull(stopLossPrice),
+        targetPrice: toNumOrNull(targetPrice),
+        indiaVix: toNumOrNull(indiaVix),
+        riskAmountInr: Number(maxRiskInr) || 0,
+        hedgeUnderlyingSymbol: "NIFTY",
+        hedgeSpotPrice: toNumOrNull(niftyClose),
+      }),
+    [
+      result,
+      symbol,
+      direction,
+      entryPrice,
+      stopLossPrice,
+      targetPrice,
+      indiaVix,
+      maxRiskInr,
+      niftyClose,
+    ]
+  );
+
+  const logAutoHedgedPair = useCallback(
+    async (triggerSource: "MANUAL" | "AUTO") => {
+      const built = buildAutoHedgedPaperTrade({
+        evaluation: result,
+        symbol,
+        direction,
+        entryPrice: toNumOrNull(entryPrice),
+        stopLossPrice: toNumOrNull(stopLossPrice),
+        targetPrice: toNumOrNull(targetPrice),
+        indiaVix: toNumOrNull(indiaVix),
+        riskAmountInr: Number(maxRiskInr) || 0,
+        hedgeUnderlyingSymbol: "NIFTY",
+        hedgeSpotPrice: toNumOrNull(niftyClose),
+      });
+      if (!built.eligible || !built.primaryLeg || !built.hedgeLeg) {
+        setAutoLogFeedback(
+          `Blocked: ${built.blockingReasons.join(" · ") || "Checklist not eligible"}`
+        );
+        return;
+      }
+
+      setJournalEntries((prev) => [built.primaryLeg!, built.hedgeLeg!, ...prev]);
+      setJournalBusy(true);
+      try {
+        const headers = await getOptionalAuthHeaders();
+        const res = await fetch("/api/indian/fo/hedge-checklist", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            action: "SYNC_JOURNAL_ENTRIES",
+            journalEntries: built.legs,
+          }),
+        });
+        let mode: FoHedgeJournalPersistenceMode = "LOCAL_FALLBACK";
+        if (res.ok) {
+          const json = await res.json();
+          if (json.ok) {
+            mode =
+              json.persistenceMode === "SUPABASE_DURABLE"
+                ? "SUPABASE_DURABLE"
+                : "LOCAL_FALLBACK";
+            setPersistenceMode(mode);
+            setJournalWarning(typeof json.warning === "string" ? json.warning : null);
+            if (mode === "SUPABASE_DURABLE" && Array.isArray(json.entries)) {
+              setJournalEntries(json.entries as FOJournalTradeEntry[]);
+            }
+          }
+        }
+        setAutoLogFeedback(
+          `${triggerSource === "AUTO" ? "Auto-logged" : "Logged"} paper pair ${built.hedgeGroupId}: ` +
+            `${built.primaryLeg.symbol} ${built.primaryLeg.direction} (${built.primaryLeg.lots} lot) + ` +
+            `${built.hedgeLeg.hedgeStructure} (${built.hedgeLeg.lots} lot) [${mode}]`
+        );
+      } catch {
+        setPersistenceMode("LOCAL_FALLBACK");
+        setAutoLogFeedback(
+          `${triggerSource === "AUTO" ? "Auto-logged" : "Logged"} paper pair ${built.hedgeGroupId} to localStorage fallback.`
+        );
+      } finally {
+        setJournalBusy(false);
+      }
+    },
+    [
+      result,
+      symbol,
+      direction,
+      entryPrice,
+      stopLossPrice,
+      targetPrice,
+      indiaVix,
+      maxRiskInr,
+      niftyClose,
+    ]
+  );
+
+  // Opt-in auto-execute on match (strictly OFF by default, paper-only, deduplicated per setup)
+  useEffect(() => {
+    if (!autoExecuteOnMatch || loading || journalBusy || !autoHedgePreview.eligible) {
+      return;
+    }
+    const setupKey = `${symbol}::${direction}::${entryPrice}::${stopLossPrice}`;
+    if (lastAutoLoggedSetupKeyRef.current === setupKey) return;
+    lastAutoLoggedSetupKeyRef.current = setupKey;
+    void logAutoHedgedPair("AUTO");
+  }, [
+    autoExecuteOnMatch,
+    loading,
+    journalBusy,
+    autoHedgePreview.eligible,
+    symbol,
+    direction,
+    entryPrice,
+    stopLossPrice,
+    logAutoHedgedPair,
+  ]);
+
   return (
     <div className="space-y-4">
       {/* Header & Controls */}
@@ -677,7 +806,7 @@ export default function FOHedgeChecklistView() {
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2 text-[11px] font-bold">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
           <span className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-slate-700 text-slate-200">
             Market: {result.marketGate.score}/3
           </span>
@@ -687,8 +816,33 @@ export default function FOHedgeChecklistView() {
           <span className="px-2.5 py-1 rounded-lg bg-slate-900/80 border border-slate-700 text-slate-200">
             Journal: {journalSummary.completedTrades}/{FO_HEDGE_PAPER_JOURNAL_REQUIRED_TRADES}
           </span>
+          <button
+            type="button"
+            disabled={!autoHedgePreview.eligible || journalBusy}
+            onClick={() => void logAutoHedgedPair("MANUAL")}
+            className="px-3 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/40 border border-emerald-400/50 text-emerald-100 font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Auto-Log Hedged Paper Trade
+            {autoHedgePreview.eligible && autoHedgePreview.hedgeLeg
+              ? ` (${autoHedgePreview.hedgeLeg.hedgeStructure} · ${autoHedgePreview.hedgeLeg.lots}L)`
+              : ""}
+          </button>
+          <label className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/80 border border-slate-700 text-slate-300 text-[10px] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoExecuteOnMatch}
+              onChange={(e) => setAutoExecuteOnMatch(e.target.checked)}
+            />
+            <span>Auto-Execute on Match (Paper Only)</span>
+          </label>
         </div>
       </div>
+
+      {autoLogFeedback && (
+        <div className="px-3.5 py-2 rounded-xl bg-slate-900/90 border border-emerald-500/30 text-emerald-200 text-xs">
+          {autoLogFeedback}
+        </div>
+      )}
 
       {/* 2x2 Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -992,7 +1146,19 @@ export default function FOHedgeChecklistView() {
                   const net = e.netPnlInr ?? e.grossPnlInr - costs;
                   return (
                     <tr key={e.tradeId} className="bg-slate-900/40">
-                      <td className="px-2.5 py-1.5 font-bold text-slate-200">{e.symbol}</td>
+                      <td className="px-2.5 py-1.5 font-bold text-slate-200">
+                        <span>{e.symbol}</span>
+                        {(e.legRole === "PRIMARY" || e.notes?.includes("] PRIMARY ")) && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-bold">
+                            PRIMARY
+                          </span>
+                        )}
+                        {(e.legRole === "HEDGE" || e.notes?.includes("] HEDGE (")) && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
+                            HEDGE
+                          </span>
+                        )}
+                      </td>
                       <td className="px-2.5 py-1.5 text-slate-300">{e.direction}</td>
                       <td className="px-2.5 py-1.5 text-slate-300">{e.scoreOutOf7 ?? 0}/7</td>
                       <td className="px-2.5 py-1.5">
