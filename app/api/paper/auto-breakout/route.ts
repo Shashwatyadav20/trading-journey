@@ -106,6 +106,9 @@ export async function handleAutoBreakoutPost(
       } | null;
       tradeId?: string;
       exitPrice?: number;
+      stopLoss?: number | null;
+      stopLossPrice?: number | null;
+      targetPrice?: number | null;
       currentMarketPrice?: number;
       additionalAllocationCapInr?: number;
       reason?: string;
@@ -317,6 +320,53 @@ export async function handleAutoBreakoutPost(
           ),
           scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
         });
+      }
+
+      case "UPDATE_POSITION_LEVELS": {
+        if (!body.tradeId) {
+          return NextResponse.json(
+            { ok: false, error: "tradeId is required" },
+            { status: 400 }
+          );
+        }
+        if (
+          !automatedBreakoutPaperTradingEngine.isTradeOwnedByUser(
+            body.tradeId,
+            authUser.userId
+          )
+        ) {
+          return NextResponse.json(
+            { ok: false, error: "Forbidden: position does not belong to current user" },
+            { status: 403 }
+          );
+        }
+        try {
+          const updated =
+            await automatedBreakoutPaperTradingEngine.updateOpenPositionLevelsAsync({
+              tradeId: body.tradeId,
+              stopLoss:
+                body.stopLoss !== undefined ? body.stopLoss : body.stopLossPrice,
+              targetPrice: body.targetPrice,
+              actorUserId: authUser.userId,
+            });
+          return NextResponse.json({
+            ok: true,
+            position: updated.position,
+            previousStopLoss: updated.previousStopLoss,
+            previousTarget: updated.previousTarget,
+            persistedToSupabase: updated.persistedToSupabase,
+            snapshot: automatedBreakoutPaperTradingEngine.getSnapshotForUser(
+              authUser.userId
+            ),
+            legacySystemPositions:
+              automatedBreakoutPaperTradingEngine.getLegacyNullOwnerOpenPositions(),
+            scannerControls: aiStockPatternAndPaperTradeEngine.getControlState(),
+          });
+        } catch (err: unknown) {
+          const msg =
+            err instanceof Error ? err.message : "Failed to update SL/TP levels";
+          return NextResponse.json({ ok: false, error: msg }, { status: 400 });
+        }
       }
 
       case "AVERAGE_OPEN_POSITION": {

@@ -76,6 +76,7 @@ export type Phase15TradeLifecycleStage =
   | "RISK_REJECTED"
   | "PAPER_ENTRY_EXECUTED"
   | "POSITION_MONITORED"
+  | "LEVELS_MODIFIED"
   | "SL_TARGET_OR_EXIT_SIGNAL"
   | "PAPER_EXIT_EXECUTED"
   | "PNL_FINALIZED"
@@ -83,12 +84,14 @@ export type Phase15TradeLifecycleStage =
 
 export type Phase15TargetSource =
   | "STRATEGY_DEFINED_TARGET"
-  | "DEFAULT_1_TO_2_RISK_REWARD";
+  | "DEFAULT_1_TO_2_RISK_REWARD"
+  | "USER_MANUAL_OVERRIDE";
 
 export type Phase15StopLossSource =
   | "STRATEGY_STRUCTURAL_STOP"
   | "SUPPORT_ZONE_LOW"
-  | "CONSOLIDATION_LOW";
+  | "CONSOLIDATION_LOW"
+  | "USER_MANUAL_OVERRIDE";
 
 export interface Phase15BreakoutSignalCandidate {
   signalId: string;

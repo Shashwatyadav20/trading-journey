@@ -253,6 +253,13 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
             allocatedCapitalInr: Number(p.allocated_capital_inr),
             initialStopLossPrice: Number(p.stop_loss_price),
             stopLossPrice: Number(p.stop_loss_price),
+            manualSlOnly:
+              p.metadata &&
+              typeof p.metadata === "object" &&
+              typeof (p.metadata as Record<string, unknown>).manualSlOnly ===
+                "boolean"
+                ? ((p.metadata as Record<string, unknown>).manualSlOnly as boolean)
+                : undefined,
             trailingStopEnabled: false,
             trailingStopDistance: null,
             targetPrice: Number(p.target_price),
@@ -938,6 +945,68 @@ export class SupabasePhase15StorageAdapter implements Phase15StorageAdapter {
       this.lastWriteError = null;
     }
     return res;
+  }
+
+  public async updatePaperPositionLevels(params: {
+    tradeId: string;
+    stopLossPrice: number;
+    targetPrice: number;
+    riskAtStopInr: number;
+    metadataPatch?: Record<string, unknown>;
+    updatedAtIso?: string;
+  }): Promise<{ ok: boolean; reason?: string }> {
+    const { client, error: clientErr } = resolveSupabaseClient(this.opts);
+    if (!client) {
+      this.lastWriteError = clientErr ?? "Supabase client unavailable";
+      return { ok: false, reason: "SUPABASE_UNAVAILABLE" };
+    }
+
+    const { data: existing, error: readErr } = await client
+      .from("paper_positions")
+      .select("metadata,status")
+      .eq("engine_key", this.engineKey)
+      .eq("trade_id", params.tradeId)
+      .maybeSingle();
+
+    if (readErr) {
+      this.lastWriteError = readErr.message;
+      return { ok: false, reason: readErr.message };
+    }
+    if (!existing) {
+      return { ok: false, reason: "POSITION_NOT_FOUND" };
+    }
+    if (existing.status !== "OPEN") {
+      return { ok: false, reason: "POSITION_NOT_OPEN" };
+    }
+
+    const prevMeta =
+      existing.metadata && typeof existing.metadata === "object"
+        ? (existing.metadata as Record<string, unknown>)
+        : {};
+    const mergedMeta = {
+      ...prevMeta,
+      ...(params.metadataPatch ?? {}),
+    };
+
+    const { error: updErr } = await client
+      .from("paper_positions")
+      .update({
+        stop_loss_price: params.stopLossPrice,
+        target_price: params.targetPrice,
+        risk_at_stop_inr: params.riskAtStopInr,
+        metadata: mergedMeta,
+        updated_at: params.updatedAtIso ?? new Date().toISOString(),
+      })
+      .eq("engine_key", this.engineKey)
+      .eq("trade_id", params.tradeId)
+      .eq("status", "OPEN");
+
+    if (updErr) {
+      this.lastWriteError = updErr.message;
+      return { ok: false, reason: updErr.message };
+    }
+    this.lastWriteError = null;
+    return { ok: true };
   }
 }
 

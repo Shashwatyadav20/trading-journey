@@ -802,10 +802,11 @@ export class PaperTradingOperationsEngine {
       pos.updatedAtIso = referenceNowIso;
 
       // Evaluate deterministic exits:
-      // Priority 1: Stop Loss / Trailing Stop Hit (disabled for manualSlOnly / SUPPORT_TOUCH positions)
+      // Priority 1: Stop Loss / Trailing Stop Hit (disabled for manualSlOnly / SUPPORT_TOUCH positions unless overridden to false)
       const autoSlDisabled =
         pos.manualSlOnly === true ||
-        pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH";
+        (pos.manualSlOnly !== false &&
+          pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH");
       const isSlBreached =
         pos.side === "LONG"
           ? barLow <= pos.stopLossPrice
@@ -1121,6 +1122,109 @@ export class PaperTradingOperationsEngine {
     pos.updatedAtIso = nowIso;
     this.persistState(nowIso);
     return structuredClone(pos);
+  }
+
+  public updatePositionLevels(params: {
+    tradeId: string;
+    stopLossPrice?: number | null;
+    targetPrice?: number | null;
+    manualSlOnly?: boolean;
+    nowIso?: string;
+  }): {
+    position: PaperMonitoredPosition;
+    previousStopLoss: number;
+    previousTarget: number | null;
+  } {
+    this.assertPaperSafetyInvariants();
+    const pos = this.positionsById.get(params.tradeId);
+    if (!pos) {
+      throw new Error(
+        `POSITION_NOT_FOUND: Paper position ${params.tradeId} not found.`
+      );
+    }
+    if (pos.status !== "OPEN") {
+      throw new Error(
+        `POSITION_NOT_OPEN: Cannot modify SL/TP on ${pos.status} position ${params.tradeId}.`
+      );
+    }
+
+    const hasSl =
+      params.stopLossPrice !== undefined && params.stopLossPrice !== null;
+    const hasTp =
+      params.targetPrice !== undefined && params.targetPrice !== null;
+    if (!hasSl && !hasTp) {
+      throw new Error(
+        "NO_LEVELS_PROVIDED: Provide at least one of stopLoss or targetPrice."
+      );
+    }
+
+    const previousStopLoss = pos.stopLossPrice;
+    const previousTarget = pos.targetPrice ?? null;
+
+    let nextSl = pos.stopLossPrice;
+    if (hasSl) {
+      const candidateSl = round2(Number(params.stopLossPrice));
+      if (!Number.isFinite(candidateSl) || candidateSl <= 0) {
+        throw new Error(
+          "INVALID_STOP_LOSS: Stop loss must be a positive finite number."
+        );
+      }
+      if (pos.side === "LONG" && candidateSl >= pos.entryPrice) {
+        throw new Error(
+          `INVALID_STOP_LOSS_DIRECTION: For LONG position ${pos.symbol}, Stop Loss (₹${candidateSl}) must be below Entry Price (₹${pos.entryPrice}).`
+        );
+      }
+      if (pos.side === "SHORT" && candidateSl <= pos.entryPrice) {
+        throw new Error(
+          `INVALID_STOP_LOSS_DIRECTION: For SHORT position ${pos.symbol}, Stop Loss (₹${candidateSl}) must be above Entry Price (₹${pos.entryPrice}).`
+        );
+      }
+      nextSl = candidateSl;
+    }
+
+    let nextTp = pos.targetPrice;
+    if (hasTp) {
+      const candidateTp = round2(Number(params.targetPrice));
+      if (!Number.isFinite(candidateTp) || candidateTp <= 0) {
+        throw new Error(
+          "INVALID_TARGET_PRICE: Target price must be a positive finite number."
+        );
+      }
+      if (pos.side === "LONG" && candidateTp <= pos.entryPrice) {
+        throw new Error(
+          `INVALID_TARGET_DIRECTION: For LONG position ${pos.symbol}, Target (₹${candidateTp}) must be above Entry Price (₹${pos.entryPrice}).`
+        );
+      }
+      if (pos.side === "SHORT" && candidateTp >= pos.entryPrice) {
+        throw new Error(
+          `INVALID_TARGET_DIRECTION: For SHORT position ${pos.symbol}, Target (₹${candidateTp}) must be below Entry Price (₹${pos.entryPrice}).`
+        );
+      }
+      nextTp = candidateTp;
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    pos.stopLossPrice = nextSl;
+    pos.targetPrice = nextTp;
+    if (typeof params.manualSlOnly === "boolean") {
+      pos.manualSlOnly = params.manualSlOnly;
+    }
+    const currentRiskPerUnit =
+      pos.side === "LONG"
+        ? Math.max(0, pos.entryPrice - pos.stopLossPrice)
+        : Math.max(0, pos.stopLossPrice - pos.entryPrice);
+    pos.riskExposureInr = round2(currentRiskPerUnit * pos.quantity);
+    pos.riskExposurePct =
+      pos.entryPrice > 0
+        ? round2((currentRiskPerUnit / pos.entryPrice) * 100)
+        : 0;
+    pos.updatedAtIso = nowIso;
+    this.persistState(nowIso);
+    return {
+      position: structuredClone(pos),
+      previousStopLoss,
+      previousTarget,
+    };
   }
 
   /**

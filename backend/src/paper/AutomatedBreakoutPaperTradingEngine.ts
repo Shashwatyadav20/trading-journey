@@ -333,6 +333,14 @@ export interface Phase15StorageAdapter {
     outcome?: string;
     version?: number;
   }>;
+  updatePaperPositionLevels?(params: {
+    tradeId: string;
+    stopLossPrice: number;
+    targetPrice: number;
+    riskAtStopInr: number;
+    metadataPatch?: Record<string, unknown>;
+    updatedAtIso?: string;
+  }): Promise<{ ok: boolean; reason?: string }>;
 }
 
 export class FilePhase15StorageAdapter implements Phase15StorageAdapter {
@@ -594,7 +602,9 @@ export class AutomatedBreakoutPaperTradingEngine {
     }
     for (const pos of this.paperEngine.getOpenPositions()) {
       const meta = this.tradeMetaByTradeId.get(pos.tradeId);
-      if (
+      if (meta?.manualSlOnly === false) {
+        this.paperEngine.setPositionManualSlOnly(pos.tradeId, false);
+      } else if (
         meta?.manualSlOnly === true ||
         meta?.entryKind === "SUPPORT_TOUCH" ||
         pos.strategy === "FUNDAMENTAL_RANGE_BOX_SUPPORT_TOUCH"
@@ -1351,6 +1361,138 @@ export class AutomatedBreakoutPaperTradingEngine {
     const updated = this.paperEngine.updatePositionStopLoss(params);
     this.persistState();
     return this.enrichOpenPosition(updated);
+  }
+
+  public async updateOpenPositionLevelsAsync(params: {
+    tradeId: string;
+    stopLoss?: number | null;
+    targetPrice?: number | null;
+    actorUserId?: string | null;
+    nowIso?: string;
+  }): Promise<{
+    position: Phase15EnrichedOpenPosition;
+    previousStopLoss: number;
+    previousTarget: number | null;
+    persistedToSupabase: boolean;
+  }> {
+    this.assertPaperOnlyInvariants();
+    const hasSlUpdate = params.stopLoss !== undefined && params.stopLoss !== null;
+    const hasTpUpdate =
+      params.targetPrice !== undefined && params.targetPrice !== null;
+
+    if (!hasSlUpdate && !hasTpUpdate) {
+      throw new Error(
+        "NO_LEVELS_PROVIDED: Provide at least one of stopLoss or targetPrice."
+      );
+    }
+    if (
+      hasSlUpdate &&
+      (typeof params.stopLoss !== "number" ||
+        !Number.isFinite(params.stopLoss) ||
+        params.stopLoss <= 0)
+    ) {
+      throw new Error(
+        "INVALID_STOP_LOSS: Stop loss must be a positive finite number."
+      );
+    }
+    if (
+      hasTpUpdate &&
+      (typeof params.targetPrice !== "number" ||
+        !Number.isFinite(params.targetPrice) ||
+        params.targetPrice <= 0)
+    ) {
+      throw new Error(
+        "INVALID_TARGET_PRICE: Target price must be a positive finite number."
+      );
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const existingMeta = this.tradeMetaByTradeId.get(params.tradeId);
+
+    // If the user explicitly sets an SL on a manualSlOnly trade, enable automatic SL monitoring
+    const nextManualSlOnly = hasSlUpdate
+      ? false
+      : existingMeta?.manualSlOnly;
+
+    const result = this.paperEngine.updatePositionLevels({
+      tradeId: params.tradeId,
+      stopLossPrice: hasSlUpdate ? params.stopLoss : undefined,
+      targetPrice: hasTpUpdate ? params.targetPrice : undefined,
+      manualSlOnly: hasSlUpdate ? false : undefined,
+      nowIso,
+    });
+
+    const updatedPos = result.position;
+    const nextStopLossSource: Phase15StopLossSource = hasSlUpdate
+      ? "USER_MANUAL_OVERRIDE"
+      : existingMeta?.stopLossSource ?? "STRATEGY_STRUCTURAL_STOP";
+    const nextTargetSource: Phase15TargetSource = hasTpUpdate
+      ? "USER_MANUAL_OVERRIDE"
+      : existingMeta?.targetSource ?? "STRATEGY_DEFINED_TARGET";
+
+    this.tradeMetaByTradeId.set(params.tradeId, {
+      ...(existingMeta ?? {
+        sector: "UNKNOWN",
+        stopLossSource: nextStopLossSource,
+        targetSource: nextTargetSource,
+      }),
+      stopLossSource: nextStopLossSource,
+      targetSource: nextTargetSource,
+      manualSlOnly: nextManualSlOnly,
+    });
+
+    this.recordLifecycleEvent({
+      signalId: updatedPos.originatingSignalId,
+      tradeId: updatedPos.tradeId,
+      symbol: updatedPos.symbol,
+      stage: "LEVELS_MODIFIED",
+      detail: `Modified levels for ${updatedPos.symbol}: SL ₹${result.previousStopLoss} -> ₹${updatedPos.stopLossPrice}, TP ₹${result.previousTarget ?? "—"} -> ₹${updatedPos.targetPrice ?? "—"}.`,
+      metadata: {
+        previousStopLoss: result.previousStopLoss,
+        newStopLoss: updatedPos.stopLossPrice,
+        previousTarget: result.previousTarget,
+        newTarget: updatedPos.targetPrice,
+        stopLossSource: nextStopLossSource,
+        targetSource: nextTargetSource,
+        manualSlOnly: updatedPos.manualSlOnly ?? false,
+        actorUserId: params.actorUserId ?? null,
+      },
+      nowIso,
+    });
+
+    let persistedToSupabase = false;
+    if (typeof this.storage.updatePaperPositionLevels === "function") {
+      const dbRes = await this.storage.updatePaperPositionLevels({
+        tradeId: updatedPos.tradeId,
+        stopLossPrice: updatedPos.stopLossPrice,
+        targetPrice: updatedPos.targetPrice ?? updatedPos.entryPrice,
+        riskAtStopInr: updatedPos.riskExposureInr,
+        metadataPatch: {
+          stopLossSource: nextStopLossSource,
+          targetSource: nextTargetSource,
+          manualSlOnly: nextManualSlOnly ?? false,
+          levelsModifiedAtIso: nowIso,
+          levelsModifiedBy: params.actorUserId ?? null,
+        },
+        updatedAtIso: nowIso,
+      });
+      if (!dbRes.ok) {
+        throw new Error(
+          dbRes.reason ?? "SUPABASE_LEVEL_UPDATE_FAILED"
+        );
+      }
+      persistedToSupabase = true;
+    }
+
+    this.persistState();
+    await this.flushPersistenceAsync().catch(() => undefined);
+
+    return {
+      position: this.enrichOpenPosition(updatedPos),
+      previousStopLoss: result.previousStopLoss,
+      previousTarget: result.previousTarget,
+      persistedToSupabase,
+    };
   }
 
   private evaluateSupportTouchAutoAveraging(
@@ -2445,9 +2587,11 @@ export class AutomatedBreakoutPaperTradingEngine {
 
       const monitorMeta = this.tradeMetaByTradeId.get(pos.tradeId);
       const isManualSlOnly =
-        pos.manualSlOnly === true ||
-        monitorMeta?.manualSlOnly === true ||
-        this.isSupportTouchPosition(pos, monitorMeta);
+        pos.manualSlOnly === false || monitorMeta?.manualSlOnly === false
+          ? false
+          : pos.manualSlOnly === true ||
+            monitorMeta?.manualSlOnly === true ||
+            this.isSupportTouchPosition(pos, monitorMeta);
 
       let triggeredExitPrice: number | null = null;
       let triggeredExitReason: string | null = null;
@@ -3643,7 +3787,9 @@ export class AutomatedBreakoutPaperTradingEngine {
       entryPriceSource: meta.entryPriceSource ?? null,
       ownerUserId: meta.ownerUserId ?? null,
       manualSlOnly:
-        pos.manualSlOnly === true || meta.manualSlOnly === true || isSupPos,
+        pos.manualSlOnly === false || meta.manualSlOnly === false
+          ? false
+          : pos.manualSlOnly === true || meta.manualSlOnly === true || isSupPos,
       ...(isSupPos
         ? {
             trancheCount: meta.trancheCount ?? 1,

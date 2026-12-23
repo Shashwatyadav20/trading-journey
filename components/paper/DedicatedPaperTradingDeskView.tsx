@@ -369,6 +369,12 @@ export function DedicatedPaperTradingDeskView({
   const [legacySystemPositions, setLegacySystemPositions] = useState<
     Phase15EnrichedOpenPosition[]
   >([]);
+  const [editingLevelsPos, setEditingLevelsPos] =
+    useState<Phase15EnrichedOpenPosition | null>(null);
+  const [editSlInput, setEditSlInput] = useState<string>("");
+  const [editTpInput, setEditTpInput] = useState<string>("");
+  const [editLevelsError, setEditLevelsError] = useState<string | null>(null);
+  const [savingLevels, setSavingLevels] = useState<boolean>(false);
 
   const [intradaySeriesBySymbol, setIntradaySeriesBySymbol] = useState<
     Record<string, PaperChartPricePoint[]>
@@ -966,6 +972,110 @@ export function DedicatedPaperTradingDeskView({
       );
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const openEditLevelsModal = (pos: Phase15EnrichedOpenPosition) => {
+    setEditingLevelsPos(pos);
+    setEditSlInput(String(pos.stopLossPrice ?? ""));
+    setEditTpInput(String(pos.targetPrice ?? ""));
+    setEditLevelsError(null);
+  };
+
+  const handleSavePositionLevels = async () => {
+    if (!editingLevelsPos) return;
+    const slRaw = editSlInput.trim();
+    const tpRaw = editTpInput.trim();
+    const stopLoss = slRaw === "" ? undefined : Number(slRaw);
+    const targetPrice = tpRaw === "" ? undefined : Number(tpRaw);
+
+    if (stopLoss === undefined && targetPrice === undefined) {
+      setEditLevelsError("Enter at least one of Stop Loss or Target.");
+      return;
+    }
+    if (stopLoss !== undefined && (!Number.isFinite(stopLoss) || stopLoss <= 0)) {
+      setEditLevelsError("Stop Loss must be a positive number.");
+      return;
+    }
+    if (targetPrice !== undefined && (!Number.isFinite(targetPrice) || targetPrice <= 0)) {
+      setEditLevelsError("Target must be a positive number.");
+      return;
+    }
+    const entry = editingLevelsPos.entryPrice;
+    if (stopLoss !== undefined) {
+      if (editingLevelsPos.side === "LONG" && stopLoss >= entry) {
+        setEditLevelsError(
+          `For LONG ${editingLevelsPos.symbol}, Stop Loss must be below Entry (${fmtInr(entry)}).`
+        );
+        return;
+      }
+      if (editingLevelsPos.side === "SHORT" && stopLoss <= entry) {
+        setEditLevelsError(
+          `For SHORT ${editingLevelsPos.symbol}, Stop Loss must be above Entry (${fmtInr(entry)}).`
+        );
+        return;
+      }
+    }
+    if (targetPrice !== undefined) {
+      if (editingLevelsPos.side === "LONG" && targetPrice <= entry) {
+        setEditLevelsError(
+          `For LONG ${editingLevelsPos.symbol}, Target must be above Entry (${fmtInr(entry)}).`
+        );
+        return;
+      }
+      if (editingLevelsPos.side === "SHORT" && targetPrice >= entry) {
+        setEditLevelsError(
+          `For SHORT ${editingLevelsPos.symbol}, Target must be below Entry (${fmtInr(entry)}).`
+        );
+        return;
+      }
+    }
+
+    setSavingLevels(true);
+    setEditLevelsError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authenticatedFetch(
+        `/api/paper-trading/positions/${encodeURIComponent(editingLevelsPos.tradeId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stopLoss, targetPrice }),
+        }
+      );
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        position?: Phase15EnrichedOpenPosition;
+        snapshot?: Phase15AutomatedPaperSnapshot;
+        legacySystemPositions?: Phase15EnrichedOpenPosition[];
+      };
+      if (!res.ok || !json.ok || !json.position) {
+        throw new Error(json.error ?? "Failed to update SL/TP levels.");
+      }
+      if (json.snapshot) setSnapshot(json.snapshot);
+      if (Array.isArray(json.legacySystemPositions)) {
+        setLegacySystemPositions(json.legacySystemPositions);
+      }
+      if (
+        selectedTrade?.kind === "OPEN" &&
+        selectedTrade.trade.tradeId === json.position.tradeId
+      ) {
+        setSelectedTrade({ kind: "OPEN", trade: json.position });
+      }
+      setNotice(
+        `Updated ${json.position.symbol} levels: SL ${fmtInr(
+          json.position.stopLossPrice
+        )} · Target ${fmtInr(json.position.targetPrice)}.`
+      );
+      setEditingLevelsPos(null);
+    } catch (err: unknown) {
+      setEditLevelsError(
+        err instanceof Error ? err.message : "Failed to update SL/TP levels."
+      );
+    } finally {
+      setSavingLevels(false);
     }
   };
 
@@ -1778,6 +1888,7 @@ export function DedicatedPaperTradingDeskView({
                         <th className="py-2.5 px-2">Target</th>
                         <th className="py-2.5 px-2">Status</th>
                         <th className="py-2.5 px-2 text-right">Data</th>
+                        <th className="py-2.5 px-2 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
@@ -1940,6 +2051,25 @@ export function DedicatedPaperTradingDeskView({
                               >
                                 {freshnessBadge.label}
                               </span>
+                            </td>
+                            <td className="py-2.5 px-2 text-right">
+                              <button
+                                type="button"
+                                disabled={legacyTradeIds.has(pos.tradeId)}
+                                title={
+                                  legacyTradeIds.has(pos.tradeId)
+                                    ? "Legacy system position — read-only"
+                                    : "Edit Stop Loss / Target"
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditLevelsModal(pos);
+                                }}
+                                data-testid={`edit-sl-tp-${pos.symbol}`}
+                                className="px-2 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 text-cyan-200 text-[10px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                              >
+                                Edit SL/TP
+                              </button>
                             </td>
                           </tr>
                         );
@@ -2555,6 +2685,102 @@ export function DedicatedPaperTradingDeskView({
           onAveragePosition={(pos) => void handleAverageOpenPosition(pos)}
           onClosePosition={(pos) => void handleClosePositionManually(pos)}
         />
+      )}
+
+      {editingLevelsPos && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => !savingLevels && setEditingLevelsPos(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-[#0d1322] border border-slate-700 p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-100">
+                  Edit SL / Target — {editingLevelsPos.symbol}
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {editingLevelsPos.side} · Entry {fmtInr(editingLevelsPos.entryPrice)} · Paper Only
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingLevels}
+                onClick={() => setEditingLevelsPos(null)}
+                className="text-slate-400 hover:text-slate-100 text-xs px-2 py-1 rounded bg-slate-900 border border-slate-700 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <label className="space-y-1 text-slate-300">
+                <span>
+                  Stop Loss (₹){" "}
+                  <span className="text-[10px] text-slate-500">
+                    {editingLevelsPos.side === "LONG" ? "< Entry" : "> Entry"}
+                  </span>
+                </span>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={editSlInput}
+                  onChange={(e) => setEditSlInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-slate-100 font-mono"
+                />
+              </label>
+
+              <label className="space-y-1 text-slate-300">
+                <span>
+                  Target (₹){" "}
+                  <span className="text-[10px] text-slate-500">
+                    {editingLevelsPos.side === "LONG" ? "> Entry" : "< Entry"}
+                  </span>
+                </span>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={editTpInput}
+                  onChange={(e) => setEditTpInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-slate-100 font-mono"
+                />
+              </label>
+            </div>
+
+            {editingLevelsPos.manualSlOnly && (
+              <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+                Saving a Stop Loss on this SUPPORT_TOUCH trade switches it to automatic SL monitoring (<code>USER_MANUAL_OVERRIDE</code>).
+              </div>
+            )}
+
+            {editLevelsError && (
+              <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-300">
+                {editLevelsError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingLevels}
+                onClick={() => setEditingLevelsPos(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-300 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingLevels}
+                onClick={() => void handleSavePositionLevels()}
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+              >
+                {savingLevels ? "Saving..." : "Save Levels"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
