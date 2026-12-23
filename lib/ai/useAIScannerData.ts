@@ -538,17 +538,27 @@ export async function loadSharedAIScannerData(force = false): Promise<void> {
         err instanceof Error
           ? err.message
           : "AI Backend Discovery API (/api/ai/top5-discovery/history) is unavailable.";
-      const isSignInNotice =
-        msg.toLowerCase().includes("sign in") ||
-        msg.toLowerCase().includes("timed out");
+      const lowerMsg = msg.toLowerCase();
+      const isSignInNotice = lowerMsg.includes("sign in");
+      const isNonBlockingBackgroundError =
+        isSignInNotice ||
+        lowerMsg.includes("timed out") ||
+        lowerMsg.includes("failed to fetch") ||
+        lowerMsg.includes("network") ||
+        lowerMsg.includes("load failed") ||
+        lowerMsg.includes("abort");
       const hasBridgeData = (bridgeRes?.items?.length ?? sharedState.bridgeRecords.length) > 0;
+
+      if (hasBridgeData) {
+        console.warn("[useAIScannerData] Optional background discovery sync failed:", msg);
+      }
 
       setSharedState((prev) => ({
         ...prev,
         loading: false,
         hasLoadedOnce: true,
-        // If unauthenticated or offline for optional remote discovery history, keep full persisted bridge dataset visible without blocking
-        backendError: isSignInNotice && hasBridgeData ? null : msg,
+        // Keep loaded primary scanner data visible without surfacing optional remote discovery network/auth errors
+        backendError: hasBridgeData && isNonBlockingBackgroundError ? null : msg,
         apiDiagnostics: {
           ...prev.apiDiagnostics,
           discoveryAuthStatus: isSignInNotice

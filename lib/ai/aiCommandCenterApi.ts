@@ -22,10 +22,9 @@ import type {
 } from "@/components/ai/command-center/types";
 
 function getBackendUrl(): string {
-  // Normalize accidental double-y typo if present in environment config
   return BACKEND_URL.replace(
-    "https://trading-journeyy-backend.onrender.com",
-    "https://trading-journey-backend.onrender.com"
+    "https://trading-journey-backend.onrender.com",
+    "https://trading-journeyy-backend.onrender.com"
   );
 }
 

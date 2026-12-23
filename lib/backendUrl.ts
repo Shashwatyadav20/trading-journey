@@ -11,12 +11,23 @@
  *
  * NEVER hardcode http://localhost:4000 in component files.
  */
+const RAW_PRODUCTION_FALLBACK_URL = "https://trading-journeyy-backend.onrender.com";
+
+function normalizeRenderBackendUrl(rawUrl: string): string {
+  return rawUrl
+    .replace(/\/$/, "")
+    .replace(
+      "https://trading-journey-backend.onrender.com",
+      RAW_PRODUCTION_FALLBACK_URL
+    );
+}
+
 export const BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL && !process.env.NEXT_PUBLIC_BACKEND_URL.includes("localhost")
-    ? process.env.NEXT_PUBLIC_BACKEND_URL.replace(/\/$/, "")
+    ? normalizeRenderBackendUrl(process.env.NEXT_PUBLIC_BACKEND_URL)
     : typeof window !== "undefined" && !window.location.hostname.includes("localhost")
-    ? "https://trading-journey-backend.onrender.com"
-    : process.env.NEXT_PUBLIC_BACKEND_URL?.replace(/\/$/, "") ?? "http://localhost:4000";
+    ? RAW_PRODUCTION_FALLBACK_URL
+    : normalizeRenderBackendUrl(process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:4000");
 
 /**
  * Returns the full URL for an Indian-market backend API path.
