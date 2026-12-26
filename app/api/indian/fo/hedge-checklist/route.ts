@@ -10,6 +10,7 @@ import {
   detectWeeklyMarketStructure,
   evaluateFoHedgeChecklist,
   evaluateFoPaperJournal,
+  evaluateVcpSetup,
   type FODirection,
   type FOHedgeChecklistEvaluationInput,
 } from "@/lib/indian/foHedgeChecklistEngine";
@@ -542,9 +543,9 @@ export async function GET(req: NextRequest) {
   const resolved = resolveYahooSymbol(rawSym);
 
   const [niftyRes, vixRes, stockRes, earningsRes] = await Promise.all([
-    fetchYahooDailyBars("^NSEI", "1y"),
+    fetchYahooDailyBars("^NSEI", "2y"),
     fetchYahooDailyBars("^INDIAVIX", "3mo"),
-    fetchYahooDailyBars(resolved.yahooSymbol, "1y"),
+    fetchYahooDailyBars(resolved.yahooSymbol, "2y"),
     fetchYahooEarningsEventAsync({
       yahooSymbol: resolved.yahooSymbol,
       instrumentType: resolved.instrumentType,
@@ -622,6 +623,7 @@ export async function GET(req: NextRequest) {
   const niftyLotSize = 75;
   const indexContractValueInr = round2(niftyDailyClose * niftyLotSize);
   const stockContractValueInr = round2(spotPrice * resolved.lotSize);
+  const vcp = evaluateVcpSetup(stockBars);
 
   return NextResponse.json({
     ok: true,
@@ -654,7 +656,19 @@ export async function GET(req: NextRequest) {
       avgVolume20d,
       rsi14: computeRsi14(stockCloses),
       beta: computeBetaVsBenchmark(stockCloses, niftyCloses, 60),
+      vcpScore: vcp.vcpScore,
+      vcpStage: vcp.vcpStage,
+      contractionsPct: vcp.contractionsPct,
+      pivot: vcp.pivot,
+      volumeDryupRatio: vcp.volumeDryupRatio,
+      vcp,
     },
+    vcp,
+    vcpScore: vcp.vcpScore,
+    vcpStage: vcp.vcpStage,
+    contractionsPct: vcp.contractionsPct,
+    pivot: vcp.pivot,
+    volumeDryupRatio: vcp.volumeDryupRatio,
     autoTradeLevels,
     liveEnrichment: {
       fiiCashNetCr: nseEnrichment.fiiCashNetCr,

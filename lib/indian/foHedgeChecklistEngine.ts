@@ -1410,3 +1410,640 @@ export function buildAutoHedgedPaperTrade(
     safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
   };
 }
+
+// ---------------------------------------------------------------------------
+// NSE VCP READY Pattern Evaluator (Minervini Stage-2 + Volatility Contraction)
+// ---------------------------------------------------------------------------
+
+export type FOVcpStage =
+  | "REJECTED"
+  | "FORMING"
+  | "READY"
+  | "BREAKOUT"
+  | "EXTENDED"
+  | "INVALIDATED";
+
+export interface FOVcpDailyBar {
+  dateKey?: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface FOVcpEvaluationResult {
+  vcpStage: FOVcpStage;
+  vcpScore: number;
+  contractionsPct: number[];
+  contractionShrinkRatios: number[];
+  finalContractionPct: number | null;
+  baseLengthBars: number | null;
+  pivot: number | null;
+  distanceBelowPivotPct: number | null;
+  volumeDryupRatio: number | null;
+  breakoutVolumeRatio: number | null;
+  avgValue20dCr: number | null;
+  barsCount: number;
+  passedLiquidityHistory: boolean;
+  passedTrendTemplate: boolean;
+  passedContractions: boolean;
+  passedVolumeDryup: boolean;
+  sma50: number | null;
+  sma150: number | null;
+  sma200: number | null;
+  sma200Prev20: number | null;
+  high52w: number | null;
+  low52w: number | null;
+  reasons: string[];
+  safetyInvariants: typeof FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS;
+}
+
+interface VcpContraction {
+  peakHigh: number;
+  troughLow: number;
+  depthPct: number;
+  peakIdx: number;
+  troughIdx: number;
+}
+
+interface VcpBaseMetrics {
+  baseStartIdx: number;
+  baseEndIdx: number;
+  baseLengthBars: number;
+  contractions: VcpContraction[];
+  contractionsPct: number[];
+  contractionShrinkRatios: number[];
+  allShrinkValid: boolean;
+  finalContractionPct: number | null;
+  finalContractionLow: number | null;
+  pivot: number | null;
+  baseLow: number | null;
+  avgVol5d: number | null;
+  avgVol20d: number | null;
+  volumeDryupRatio: number | null;
+  passedVolumeDryup: boolean;
+}
+
+function meanOfSlice(values: number[]): number | null {
+  if (values.length === 0) return null;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
+
+function extractVcpContractions(slice: FOVcpDailyBar[]): VcpContraction[] {
+  if (slice.length < 5) return [];
+
+  const MIN_DEPTH_PCT = 1.5;
+  const MIN_REBOUND_FRACTION = 0.4;
+  const contractions: VcpContraction[] = [];
+
+  let mode: "SEEK_TROUGH" | "SEEK_PEAK" = "SEEK_TROUGH";
+  let peakHigh = slice[0].high;
+  let peakIdx = 0;
+  let troughLow = slice[0].low;
+  let troughIdx = 0;
+  let reboundHigh = slice[0].high;
+  let reboundIdx = 0;
+
+  for (let i = 1; i < slice.length; i++) {
+    const bar = slice[i];
+    if (mode === "SEEK_TROUGH") {
+      const currentDepthPct =
+        peakHigh > 0 ? ((peakHigh - troughLow) / peakHigh) * 100 : 0;
+
+      if (bar.high > peakHigh && currentDepthPct < MIN_DEPTH_PCT) {
+        peakHigh = bar.high;
+        peakIdx = i;
+        troughLow = bar.low;
+        troughIdx = i;
+        continue;
+      }
+
+      if (bar.low < troughLow) {
+        troughLow = bar.low;
+        troughIdx = i;
+      }
+
+      const depth = peakHigh - troughLow;
+      const depthPct = peakHigh > 0 ? (depth / peakHigh) * 100 : 0;
+      const reboundThreshold = troughLow + depth * MIN_REBOUND_FRACTION;
+
+      if (depthPct >= MIN_DEPTH_PCT && i > troughIdx && bar.high >= reboundThreshold) {
+        contractions.push({
+          peakHigh,
+          troughLow,
+          depthPct: round2(depthPct),
+          peakIdx,
+          troughIdx,
+        });
+        mode = "SEEK_PEAK";
+        reboundHigh = bar.high;
+        reboundIdx = i;
+      }
+    } else {
+      if (bar.high >= reboundHigh) {
+        reboundHigh = bar.high;
+        reboundIdx = i;
+        continue;
+      }
+
+      const pullbackPct =
+        reboundHigh > 0 ? ((reboundHigh - bar.low) / reboundHigh) * 100 : 0;
+      if (pullbackPct >= MIN_DEPTH_PCT) {
+        peakHigh = reboundHigh;
+        peakIdx = reboundIdx;
+        troughLow = bar.low;
+        troughIdx = i;
+        mode = "SEEK_TROUGH";
+      }
+    }
+  }
+
+  if (mode === "SEEK_TROUGH" && peakHigh > 0) {
+    const finalDepthPct = ((peakHigh - troughLow) / peakHigh) * 100;
+    if (finalDepthPct >= MIN_DEPTH_PCT) {
+      contractions.push({
+        peakHigh,
+        troughLow,
+        depthPct: round2(finalDepthPct),
+        peakIdx,
+        troughIdx,
+      });
+    }
+  }
+
+  const meaningful = contractions.filter((c) => c.depthPct >= 1.0);
+  return meaningful.length > 4 ? meaningful.slice(-4) : meaningful;
+}
+
+function detectVcpBaseAtEnd(
+  bars: FOVcpDailyBar[],
+  baseEndIdx: number
+): VcpBaseMetrics {
+  const startLo = Math.max(0, baseEndIdx - 99);
+  const startHi = Math.max(startLo, baseEndIdx - 19);
+
+  let baseStartIdx = startLo;
+  let maxLeftHigh = -Infinity;
+  for (let i = startLo; i <= startHi; i++) {
+    if (bars[i].high > maxLeftHigh) {
+      maxLeftHigh = bars[i].high;
+      baseStartIdx = i;
+    }
+  }
+
+  const baseLengthBars = baseEndIdx - baseStartIdx + 1;
+  const slice = bars.slice(baseStartIdx, baseEndIdx + 1);
+  const contractions = extractVcpContractions(slice);
+  const contractionsPct = contractions.map((c) => round2(c.depthPct));
+
+  const contractionShrinkRatios: number[] = [];
+  for (let i = 1; i < contractionsPct.length; i++) {
+    const prev = contractionsPct[i - 1];
+    const ratio = prev > 0 ? round2(contractionsPct[i] / prev) : 9.99;
+    contractionShrinkRatios.push(ratio);
+  }
+  const allShrinkValid =
+    contractionsPct.length >= 2 &&
+    contractionsPct.length <= 4 &&
+    contractionShrinkRatios.every((r) => r <= 0.8);
+
+  const finalContraction =
+    contractions.length > 0 ? contractions[contractions.length - 1] : null;
+  const finalContractionPct = finalContraction ? finalContraction.depthPct : null;
+  const finalContractionLow = finalContraction
+    ? round2(finalContraction.troughLow)
+    : null;
+
+  let baseLow = Infinity;
+  let maxBaseHigh = -Infinity;
+  for (const b of slice) {
+    if (b.low < baseLow) baseLow = b.low;
+    if (b.high > maxBaseHigh) maxBaseHigh = b.high;
+  }
+
+  let pivot: number | null = null;
+  if (finalContraction) {
+    const lastPeak = finalContraction.peakHigh;
+    const rawPivot =
+      maxBaseHigh > lastPeak && maxBaseHigh <= lastPeak * 1.015
+        ? maxBaseHigh
+        : lastPeak;
+    pivot = round2(rawPivot);
+  } else if (Number.isFinite(maxBaseHigh)) {
+    pivot = round2(maxBaseHigh);
+  }
+
+  const vol5Slice = bars
+    .slice(Math.max(0, baseEndIdx - 4), baseEndIdx + 1)
+    .map((b) => b.volume);
+  const vol20Slice = bars
+    .slice(Math.max(0, baseEndIdx - 19), baseEndIdx + 1)
+    .map((b) => b.volume);
+  const avgVol5d = meanOfSlice(vol5Slice);
+  const avgVol20d = meanOfSlice(vol20Slice);
+  const volumeDryupRatio =
+    avgVol5d !== null && avgVol20d !== null && avgVol20d > 0
+      ? round2(avgVol5d / avgVol20d)
+      : null;
+  const passedVolumeDryup = volumeDryupRatio !== null && volumeDryupRatio < 1.0;
+
+  return {
+    baseStartIdx,
+    baseEndIdx,
+    baseLengthBars,
+    contractions,
+    contractionsPct,
+    contractionShrinkRatios,
+    allShrinkValid,
+    finalContractionPct,
+    finalContractionLow,
+    pivot,
+    baseLow: Number.isFinite(baseLow) ? round2(baseLow) : null,
+    avgVol5d,
+    avgVol20d,
+    volumeDryupRatio,
+    passedVolumeDryup,
+  };
+}
+
+/**
+ * Pure, deterministic NSE VCP READY evaluator (Minervini Stage-2 Trend Template
+ * + 2-4 progressive volatility contractions + pivot proximity + volume dry-up).
+ * Zero mock fallback; strictly paper-only advisory metadata.
+ */
+export function evaluateVcpSetup(
+  dailyBars: FOVcpDailyBar[]
+): FOVcpEvaluationResult {
+  const bars = (Array.isArray(dailyBars) ? dailyBars : []).filter(
+    (b) =>
+      b &&
+      isPosFinite(b.open) &&
+      isPosFinite(b.high) &&
+      isPosFinite(b.low) &&
+      isPosFinite(b.close) &&
+      isFiniteNum(b.volume) &&
+      b.volume! >= 0
+  );
+
+  const reasons: string[] = [];
+  const barsCount = bars.length;
+
+  if (barsCount === 0) {
+    return {
+      vcpStage: "REJECTED",
+      vcpScore: 0,
+      contractionsPct: [],
+      contractionShrinkRatios: [],
+      finalContractionPct: null,
+      baseLengthBars: null,
+      pivot: null,
+      distanceBelowPivotPct: null,
+      volumeDryupRatio: null,
+      breakoutVolumeRatio: null,
+      avgValue20dCr: null,
+      barsCount: 0,
+      passedLiquidityHistory: false,
+      passedTrendTemplate: false,
+      passedContractions: false,
+      passedVolumeDryup: false,
+      sma50: null,
+      sma150: null,
+      sma200: null,
+      sma200Prev20: null,
+      high52w: null,
+      low52w: null,
+      reasons: ["No valid daily OHLCV bars supplied."],
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+    };
+  }
+
+  const closes = bars.map((b) => b.close);
+  const latestBar = bars[barsCount - 1];
+  const latestClose = latestBar.close;
+
+  const recent20 = bars.slice(Math.max(0, barsCount - 20));
+  const avgValue20d = meanOfSlice(recent20.map((b) => b.close * b.volume));
+  const avgValue20dCr = avgValue20d !== null ? round2(avgValue20d / 1e7) : null;
+
+  const historyOk = barsCount >= 250;
+  const priceOk = latestClose >= 20;
+  const liquidityOk = avgValue20dCr !== null && avgValue20dCr >= 2.0;
+  const passedLiquidityHistory = historyOk && priceOk && liquidityOk;
+
+  if (!historyOk) {
+    reasons.push(`History ${barsCount} bars < 250 required.`);
+  }
+  if (!priceOk) {
+    reasons.push(`Price ₹${round2(latestClose)} < ₹20 minimum.`);
+  }
+  if (!liquidityOk) {
+    reasons.push(
+      `20d avg value ₹${avgValue20dCr ?? 0} Cr < ₹2.00 Cr minimum.`
+    );
+  }
+
+  const sma50 = computeSimpleMovingAverage(closes, 50);
+  const sma150 = computeSimpleMovingAverage(closes, 150);
+  const sma200 = computeSimpleMovingAverage(closes, 200);
+  const sma200Prev20 =
+    closes.length > 20
+      ? computeSimpleMovingAverage(closes.slice(0, closes.length - 20), 200)
+      : null;
+
+  const window52w = bars.slice(Math.max(0, barsCount - 252));
+  const high52w = round2(Math.max(...window52w.map((b) => b.high)));
+  const low52w = round2(Math.min(...window52w.map((b) => b.low)));
+
+  const maStacked =
+    sma50 !== null &&
+    sma150 !== null &&
+    sma200 !== null &&
+    sma50 > sma150 &&
+    sma150 > sma200;
+  const sma200Rising =
+    sma200 !== null && sma200Prev20 !== null && sma200 > sma200Prev20;
+  const above52wLow25 = latestClose >= 1.25 * low52w;
+  const within25Of52wHigh = latestClose >= 0.75 * high52w;
+  const closeAboveSma50 = sma50 !== null && latestClose > sma50;
+
+  const longTermStage2 =
+    maStacked && sma200Rising && above52wLow25 && within25Of52wHigh;
+  const passedTrendTemplate = longTermStage2 && closeAboveSma50;
+
+  if (!maStacked) reasons.push("MA stack failed (need SMA50 > SMA150 > SMA200).");
+  if (!sma200Rising) reasons.push("SMA200 is not rising vs 20 bars ago.");
+  if (!above52wLow25) reasons.push("Close is < 1.25× 52-week low.");
+  if (!within25Of52wHigh) reasons.push("Close is < 0.75× 52-week high.");
+  if (longTermStage2 && !closeAboveSma50) {
+    reasons.push("Close dropped at/below SMA50.");
+  }
+
+  let baseScore = 0;
+  if (historyOk) baseScore += 5;
+  if (priceOk) baseScore += 5;
+  if (liquidityOk) baseScore += 5;
+  if (maStacked && closeAboveSma50) baseScore += 10;
+  if (sma200Rising) baseScore += 5;
+  if (above52wLow25) baseScore += 5;
+  if (within25Of52wHigh) baseScore += 5;
+
+  if (!passedLiquidityHistory || !longTermStage2) {
+    return {
+      vcpStage: "REJECTED",
+      vcpScore: Math.min(35, Math.max(0, Math.round(baseScore))),
+      contractionsPct: [],
+      contractionShrinkRatios: [],
+      finalContractionPct: null,
+      baseLengthBars: null,
+      pivot: null,
+      distanceBelowPivotPct: null,
+      volumeDryupRatio: null,
+      breakoutVolumeRatio: null,
+      avgValue20dCr,
+      barsCount,
+      passedLiquidityHistory,
+      passedTrendTemplate,
+      passedContractions: false,
+      passedVolumeDryup: false,
+      sma50,
+      sma150,
+      sma200,
+      sma200Prev20,
+      high52w,
+      low52w,
+      reasons,
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+    };
+  }
+
+  // First inspect prior 1..5 completed bars to detect a fresh BREAKOUT or EXTENDED move
+  let selectedBreakoutBase: VcpBaseMetrics | null = null;
+  const minCandidateEnd = Math.max(20, barsCount - 6);
+  for (let candidateEnd = barsCount - 2; candidateEnd >= minCandidateEnd; candidateEnd--) {
+    const candidate = detectVcpBaseAtEnd(bars, candidateEnd);
+    const baseValid =
+      candidate.baseLengthBars >= 20 &&
+      candidate.baseLengthBars <= 100 &&
+      candidate.allShrinkValid &&
+      candidate.finalContractionPct !== null &&
+      candidate.finalContractionPct <= 8.0 &&
+      candidate.pivot !== null &&
+      candidate.pivot > 0 &&
+      latestClose > candidate.pivot;
+    if (!baseValid) continue;
+
+    if (!selectedBreakoutBase) {
+      selectedBreakoutBase = candidate;
+    } else if (candidate.passedVolumeDryup && !selectedBreakoutBase.passedVolumeDryup) {
+      selectedBreakoutBase = candidate;
+    } else if (
+      candidate.passedVolumeDryup === selectedBreakoutBase.passedVolumeDryup &&
+      (candidate.finalContractionPct ?? 99) <
+        (selectedBreakoutBase.finalContractionPct ?? 99)
+    ) {
+      selectedBreakoutBase = candidate;
+    }
+  }
+
+  let activeBase: VcpBaseMetrics;
+  let vcpStage: FOVcpStage;
+  let distanceBelowPivotPct: number | null = null;
+  let breakoutVolumeRatio: number | null = null;
+
+  if (selectedBreakoutBase && selectedBreakoutBase.pivot !== null) {
+    activeBase = selectedBreakoutBase;
+    const pctAbovePivot =
+      ((latestClose - activeBase.pivot!) / activeBase.pivot!) * 100;
+    distanceBelowPivotPct = round2(-pctAbovePivot);
+    breakoutVolumeRatio =
+      activeBase.avgVol20d !== null && activeBase.avgVol20d > 0
+        ? round2(latestBar.volume / activeBase.avgVol20d)
+        : null;
+
+    if (!closeAboveSma50) {
+      vcpStage = "INVALIDATED";
+      reasons.push("Post-breakout close fell at/below SMA50.");
+    } else if (pctAbovePivot > 5.0) {
+      vcpStage = "EXTENDED";
+      reasons.push(
+        `Extended +${round2(pctAbovePivot)}% above pivot ₹${activeBase.pivot} (> 5% buy zone).`
+      );
+    } else {
+      vcpStage = "BREAKOUT";
+      reasons.push(
+        `Fresh breakout +${round2(pctAbovePivot)}% above pivot ₹${activeBase.pivot}${
+          breakoutVolumeRatio !== null ? ` (vol ${breakoutVolumeRatio}× 20d avg)` : ""
+        }.`
+      );
+    }
+  } else {
+    activeBase = detectVcpBaseAtEnd(bars, barsCount - 1);
+    distanceBelowPivotPct =
+      activeBase.pivot !== null && activeBase.pivot > 0
+        ? round2(((activeBase.pivot - latestClose) / activeBase.pivot) * 100)
+        : null;
+    breakoutVolumeRatio =
+      activeBase.avgVol20d !== null && activeBase.avgVol20d > 0
+        ? round2(latestBar.volume / activeBase.avgVol20d)
+        : null;
+
+    const brokeFinalLow =
+      activeBase.finalContractionLow !== null &&
+      latestClose < activeBase.finalContractionLow * 0.99;
+    const brokeBaseLow =
+      activeBase.baseLow !== null && latestClose < activeBase.baseLow;
+
+    if (!passedTrendTemplate || brokeFinalLow || brokeBaseLow) {
+      vcpStage = "INVALIDATED";
+      if (brokeFinalLow) {
+        reasons.push(
+          `Close ₹${round2(latestClose)} broke below final contraction low ₹${activeBase.finalContractionLow}.`
+        );
+      } else if (brokeBaseLow) {
+        reasons.push(
+          `Close ₹${round2(latestClose)} broke below base low ₹${activeBase.baseLow}.`
+        );
+      }
+    } else if (distanceBelowPivotPct !== null && distanceBelowPivotPct < 0) {
+      const pctAbove = -distanceBelowPivotPct;
+      if (pctAbove > 5.0) {
+        vcpStage = "EXTENDED";
+        reasons.push(
+          `Extended +${round2(pctAbove)}% above pivot ₹${activeBase.pivot}.`
+        );
+      } else {
+        vcpStage = "BREAKOUT";
+        reasons.push(
+          `Fresh breakout +${round2(pctAbove)}% above pivot ₹${activeBase.pivot}.`
+        );
+      }
+    } else {
+      const baseLenOk =
+        activeBase.baseLengthBars >= 20 && activeBase.baseLengthBars <= 100;
+      const finalTightOk =
+        activeBase.finalContractionPct !== null &&
+        activeBase.finalContractionPct <= 8.0;
+      const pivotProxOk =
+        distanceBelowPivotPct !== null &&
+        distanceBelowPivotPct >= 0 &&
+        distanceBelowPivotPct <= 5.0;
+
+      if (
+        baseLenOk &&
+        activeBase.allShrinkValid &&
+        finalTightOk &&
+        pivotProxOk &&
+        activeBase.passedVolumeDryup
+      ) {
+        vcpStage = "READY";
+        reasons.push(
+          `VCP READY: ${activeBase.contractionsPct.join("% → ")}% · Pivot ₹${activeBase.pivot} · Vol dry-up ${activeBase.volumeDryupRatio}×.`
+        );
+      } else {
+        vcpStage = "FORMING";
+        if (!baseLenOk) {
+          reasons.push(`Base length ${activeBase.baseLengthBars} bars outside 20–100.`);
+        }
+        if (
+          activeBase.contractionsPct.length < 2 ||
+          activeBase.contractionsPct.length > 4
+        ) {
+          reasons.push(
+            `Found ${activeBase.contractionsPct.length} contraction(s); need 2–4.`
+          );
+        } else if (!activeBase.allShrinkValid) {
+          reasons.push(
+            `Contraction shrink ratio exceeded 0.80× (${activeBase.contractionShrinkRatios.join("×, ")}×).`
+          );
+        }
+        if (!finalTightOk) {
+          reasons.push(
+            `Final contraction ${activeBase.finalContractionPct ?? "N/A"}% > 8.0% max.`
+          );
+        }
+        if (!pivotProxOk) {
+          reasons.push(
+            `Price is ${distanceBelowPivotPct ?? "N/A"}% below pivot (need 0–5%).`
+          );
+        }
+        if (!activeBase.passedVolumeDryup) {
+          reasons.push(
+            `5d/20d vol dry-up ${activeBase.volumeDryupRatio ?? "N/A"}× >= 1.00×.`
+          );
+        }
+      }
+    }
+  }
+
+  let score = baseScore;
+  if (
+    activeBase.contractionsPct.length >= 2 &&
+    activeBase.contractionsPct.length <= 4
+  ) {
+    score += 10;
+  }
+  if (activeBase.allShrinkValid) score += 10;
+  if (
+    activeBase.finalContractionPct !== null &&
+    activeBase.finalContractionPct <= 8.0
+  ) {
+    score += 10;
+  }
+  if (activeBase.baseLengthBars >= 20 && activeBase.baseLengthBars <= 100) {
+    score += 5;
+  }
+  if (distanceBelowPivotPct !== null) {
+    if (distanceBelowPivotPct >= -5.0 && distanceBelowPivotPct <= 5.0) {
+      score += 15;
+    } else if (distanceBelowPivotPct > 5.0 && distanceBelowPivotPct <= 8.0) {
+      score += 8;
+    } else if (distanceBelowPivotPct < -5.0) {
+      score += 5;
+    }
+  }
+  if (activeBase.volumeDryupRatio !== null) {
+    if (activeBase.volumeDryupRatio < 0.8) {
+      score += 10;
+    } else if (activeBase.volumeDryupRatio < 1.0) {
+      score += 8;
+    }
+  }
+
+  if (vcpStage === "INVALIDATED") {
+    score = Math.min(40, score);
+  }
+  const vcpScore = Math.max(0, Math.min(100, Math.round(score)));
+
+  return {
+    vcpStage,
+    vcpScore,
+    contractionsPct: activeBase.contractionsPct,
+    contractionShrinkRatios: activeBase.contractionShrinkRatios,
+    finalContractionPct: activeBase.finalContractionPct,
+    baseLengthBars: activeBase.baseLengthBars,
+    pivot: activeBase.pivot,
+    distanceBelowPivotPct,
+    volumeDryupRatio: activeBase.volumeDryupRatio,
+    breakoutVolumeRatio,
+    avgValue20dCr,
+    barsCount,
+    passedLiquidityHistory,
+    passedTrendTemplate,
+    passedContractions:
+      activeBase.allShrinkValid &&
+      activeBase.finalContractionPct !== null &&
+      activeBase.finalContractionPct <= 8.0,
+    passedVolumeDryup: activeBase.passedVolumeDryup,
+    sma50,
+    sma150,
+    sma200,
+    sma200Prev20,
+    high52w,
+    low52w,
+    reasons,
+    safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  };
+}

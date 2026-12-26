@@ -20,6 +20,8 @@ import {
   type FODirection,
   type FOInstrumentKind,
   type FOJournalTradeEntry,
+  type FOVcpEvaluationResult,
+  type FOVcpStage,
   type FOWeeklyStructure,
 } from "@/lib/indian/foHedgeChecklistEngine";
 import {
@@ -62,6 +64,24 @@ async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+function vcpStageBadgeClass(stage: FOVcpStage): string {
+  switch (stage) {
+    case "READY":
+      return "bg-emerald-500/20 border-emerald-400/50 text-emerald-200";
+    case "BREAKOUT":
+      return "bg-cyan-500/20 border-cyan-400/50 text-cyan-200";
+    case "FORMING":
+      return "bg-amber-500/20 border-amber-400/50 text-amber-200";
+    case "EXTENDED":
+      return "bg-violet-500/20 border-violet-400/50 text-violet-200";
+    case "INVALIDATED":
+      return "bg-rose-500/20 border-rose-400/50 text-rose-200";
+    case "REJECTED":
+    default:
+      return "bg-slate-800 border-slate-600 text-slate-300";
+  }
+}
+
 function FeedNaBadge({ status }: { status?: FeedStatus }) {
   if (status !== "UNAVAILABLE") return null;
   return (
@@ -88,6 +108,9 @@ export default function FOHedgeChecklistView() {
     LONG: FOAutoTradeLevels | null;
     SHORT: FOAutoTradeLevels | null;
   }>({ LONG: null, SHORT: null });
+  const [vcpEvaluation, setVcpEvaluation] = useState<FOVcpEvaluationResult | null>(
+    null
+  );
 
   // Market Gate inputs (auto-populated)
   const [niftyClose, setNiftyClose] = useState<string>("");
@@ -282,6 +305,7 @@ export default function FOHedgeChecklistView() {
 
         setFeedAvailability(avail);
         setAutoLevelsByDir(levels);
+        setVcpEvaluation(json.vcp ?? s.vcp ?? null);
 
         if (m.niftyDailyClose != null) setNiftyClose(String(m.niftyDailyClose));
         if (m.nifty50Dma != null) setNifty50Dma(String(m.nifty50Dma));
@@ -914,7 +938,16 @@ export default function FOHedgeChecklistView() {
             <h4 className="text-xs font-bold uppercase text-fuchsia-300">
               2. Stock Gate (Min 6 of 7 + Hard Vetoes)
             </h4>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {vcpEvaluation && (
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] font-bold ${vcpStageBadgeClass(
+                    vcpEvaluation.vcpStage
+                  )}`}
+                >
+                  VCP: {vcpEvaluation.vcpStage} ({vcpEvaluation.vcpScore}/100)
+                </span>
+              )}
               {activeAutoLevel && (
                 <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-200 text-[10px] font-semibold">
                   {activeAutoLevel.slMethod === "ATR_14_1_5X"
@@ -976,6 +1009,114 @@ export default function FOHedgeChecklistView() {
               </div>
             ))}
           </div>
+          {vcpEvaluation && (
+            <div className="p-2.5 rounded-xl bg-slate-950/85 border border-slate-800/90 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-slate-300">
+                    NSE VCP Pattern Filter (Minervini READY)
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${vcpStageBadgeClass(
+                      vcpEvaluation.vcpStage
+                    )}`}
+                  >
+                    {vcpEvaluation.vcpStage}
+                  </span>
+                </div>
+                <span className="font-bold text-slate-100">
+                  Score: {vcpEvaluation.vcpScore}/100
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                <div className="p-1.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                  <div className="text-slate-400">Pivot</div>
+                  <div className="text-slate-100 font-bold">
+                    {vcpEvaluation.pivot != null
+                      ? `₹${vcpEvaluation.pivot.toLocaleString("en-IN")}`
+                      : "—"}
+                    {vcpEvaluation.distanceBelowPivotPct != null
+                      ? ` (${
+                          vcpEvaluation.distanceBelowPivotPct >= 0
+                            ? `-${vcpEvaluation.distanceBelowPivotPct}%`
+                            : `+${Math.abs(vcpEvaluation.distanceBelowPivotPct)}%`
+                        })`
+                      : ""}
+                  </div>
+                </div>
+                <div className="p-1.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                  <div className="text-slate-400">Contractions</div>
+                  <div className="text-slate-100 font-bold truncate" title={vcpEvaluation.contractionsPct.join("% → ")}>
+                    {vcpEvaluation.contractionsPct.length > 0
+                      ? `${vcpEvaluation.contractionsPct.join("% → ")}%`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="p-1.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                  <div className="text-slate-400">Base Length</div>
+                  <div className="text-slate-100 font-bold">
+                    {vcpEvaluation.baseLengthBars != null
+                      ? `${vcpEvaluation.baseLengthBars} bars`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="p-1.5 rounded-lg bg-slate-900/70 border border-slate-800/80">
+                  <div className="text-slate-400">5d/20d Vol Dry-Up</div>
+                  <div
+                    className={`font-bold ${
+                      vcpEvaluation.passedVolumeDryup
+                        ? "text-emerald-300"
+                        : "text-amber-300"
+                    }`}
+                  >
+                    {vcpEvaluation.volumeDryupRatio != null
+                      ? `${vcpEvaluation.volumeDryupRatio.toFixed(2)}× ${
+                          vcpEvaluation.passedVolumeDryup ? "PASS" : "HIGH"
+                        }`
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                {[
+                  {
+                    label: "Liquidity/250d",
+                    ok: vcpEvaluation.passedLiquidityHistory,
+                  },
+                  {
+                    label: "Trend Template",
+                    ok: vcpEvaluation.passedTrendTemplate,
+                  },
+                  {
+                    label: "Shrink ≤0.80× / Final ≤8%",
+                    ok: vcpEvaluation.passedContractions,
+                  },
+                  {
+                    label: "Vol Dry-Up",
+                    ok: vcpEvaluation.passedVolumeDryup,
+                  },
+                ].map((chip) => (
+                  <span
+                    key={chip.label}
+                    className={`px-1.5 py-0.5 rounded border font-semibold ${
+                      chip.ok
+                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                        : "bg-slate-900 border-slate-700 text-slate-400"
+                    }`}
+                  >
+                    {chip.ok ? "✓" : "×"} {chip.label}
+                  </span>
+                ))}
+              </div>
+              {vcpEvaluation.vcpStage !== "READY" &&
+                vcpEvaluation.vcpStage !== "BREAKOUT" &&
+                vcpEvaluation.reasons.length > 0 && (
+                  <div className="text-[10px] text-slate-400">
+                    {vcpEvaluation.reasons.join(" · ")}
+                  </div>
+                )}
+            </div>
+          )}
         </div>
 
         {/* Card 3: Hedge & Sizing */}
