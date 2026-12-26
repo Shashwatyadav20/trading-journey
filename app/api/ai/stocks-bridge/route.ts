@@ -5,6 +5,7 @@ import {
 } from "../../../../backend/src/ai/breakout/AIStocksDataBridgeService";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
   try {
@@ -14,9 +15,29 @@ export async function GET(req: NextRequest) {
       aiStocksDataBridgeService.invalidateCache();
     }
 
+    const rawSymbols = sp.get("symbols");
+    const symbols = rawSymbols
+      ? rawSymbols
+          .split(",")
+          .map((s) =>
+            s
+              .trim()
+              .toUpperCase()
+              .replace(/^NSE:/, "")
+              .replace(/\.(NS|BO)$/, "")
+          )
+          .filter(Boolean)
+          .slice(0, 50)
+      : undefined;
+
     const query: AIStocksBridgeQueryOptions = {
       tab:
         (sp.get("tab") as AIStocksBridgeQueryOptions["tab"]) ?? "ALL_EVALUATED",
+      includeVcp: sp.get("includeVcp") === "true",
+      forceVcpRefresh: force,
+      symbols,
+      vcpStage:
+        (sp.get("vcpStage") as AIStocksBridgeQueryOptions["vcpStage"]) ?? "ALL",
       search: sp.get("search") ?? undefined,
       sector: sp.get("sector") ?? undefined,
       lifecycleStatus:

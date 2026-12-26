@@ -1,5 +1,9 @@
 import type { AIBreakoutStockRecord } from "./aiBreakoutScannerHelpers";
 import type {
+  AIStockNormalizedBridgeRecord,
+  AIStockVcpStage,
+} from "./aiBreakoutTypes";
+import type {
   BreakoutRetestLifecycleRecord,
   Phase20EvaluatedStockPatternRecord,
   Phase20PatternScannerSnapshot,
@@ -18,10 +22,93 @@ export type AiStocksMainTabId =
   | "consolidation"
   | "impulse_move"
   | "fundamental_range_box"
+  | "vcp_ready"
   | "long_trendline_breakout"
   | "impulse_4h_trendline"
   | "paper_trades"
   | "history";
+
+export interface VcpReadyCardItem {
+  symbol: string;
+  companyName: string;
+  currentPrice: number | null;
+  vcpStage: AIStockVcpStage;
+  vcpScore: number;
+  pivot: number | null;
+  distanceBelowPivotPct: number | null;
+  contractionsPct: number[];
+  volumeDryupRatio: number | null;
+  baseLengthBars: number | null;
+  barsCount: number;
+  passedLiquidityHistory: boolean;
+  passedTrendTemplate: boolean;
+  passedContractions: boolean;
+  passedVolumeDryup: boolean;
+  reasons: string[];
+  priceStatus: SimplePriceStatusLabel;
+}
+
+export const VCP_STAGE_RANK: Record<AIStockVcpStage, number> = {
+  READY: 0,
+  BREAKOUT: 1,
+  FORMING: 2,
+  EXTENDED: 3,
+  INVALIDATED: 4,
+  REJECTED: 5,
+};
+
+export function buildVcpReadyCards(
+  items: readonly AIStockNormalizedBridgeRecord[]
+): VcpReadyCardItem[] {
+  const seen = new Set<string>();
+  const results: VcpReadyCardItem[] = [];
+
+  for (const item of items) {
+    const sym = item.symbol.trim().toUpperCase();
+    if (!sym || seen.has(sym)) continue;
+    const vcp = item.vcp;
+    if (!vcp || vcp.barsCount < 250) continue;
+
+    seen.add(sym);
+    const freshness = item.provenance?.dataFreshness;
+    const priceStatus: SimplePriceStatusLabel =
+      item.currentPrice === null || item.currentPrice === undefined
+        ? "Unavailable"
+        : freshness === "FRESH"
+        ? "Live"
+        : freshness === "STALE"
+        ? "Stale"
+        : "Delayed";
+
+    results.push({
+      symbol: sym,
+      companyName: item.companyName || sym,
+      currentPrice: item.currentPrice ?? null,
+      vcpStage: vcp.vcpStage,
+      vcpScore: vcp.vcpScore,
+      pivot: vcp.pivot,
+      distanceBelowPivotPct: vcp.distanceBelowPivotPct,
+      contractionsPct: vcp.contractionsPct,
+      volumeDryupRatio: vcp.volumeDryupRatio,
+      baseLengthBars: vcp.baseLengthBars,
+      barsCount: vcp.barsCount,
+      passedLiquidityHistory: vcp.passedLiquidityHistory,
+      passedTrendTemplate: vcp.passedTrendTemplate,
+      passedContractions: vcp.passedContractions,
+      passedVolumeDryup: vcp.passedVolumeDryup,
+      reasons: vcp.reasons,
+      priceStatus,
+    });
+  }
+
+  return results.sort((a, b) => {
+    const ra = VCP_STAGE_RANK[a.vcpStage];
+    const rb = VCP_STAGE_RANK[b.vcpStage];
+    if (ra !== rb) return ra - rb;
+    if (b.vcpScore !== a.vcpScore) return b.vcpScore - a.vcpScore;
+    return a.symbol.localeCompare(b.symbol);
+  });
+}
 
 export interface FundamentalRangeBoxCardItem {
   symbol: string;

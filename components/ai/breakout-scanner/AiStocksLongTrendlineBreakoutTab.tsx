@@ -3,6 +3,8 @@
 import React, { useEffect, useState } from "react";
 import { GitCommitHorizontal, Eye, BellRing, Check } from "lucide-react";
 import type { LongTrendlineBreakoutCardItem } from "../../../lib/ai/aiStocksPageHelpers";
+import type { AIStockVcpSummary } from "../../../lib/ai/aiBreakoutTypes";
+import { AiStocksVcpBadge } from "./AiStocksVcpReadyTab";
 
 const PAGE_SIZE = 20;
 const WATCHLIST_STORAGE_KEY = "ai_stocks_trendline_watchlist_v1";
@@ -42,9 +44,11 @@ function fmtDistance(
 
 export function AiStocksLongTrendlineBreakoutTab({
   items,
+  vcpBySymbol,
   onSelectSymbol,
 }: {
   items: LongTrendlineBreakoutCardItem[];
+  vcpBySymbol?: Record<string, AIStockVcpSummary>;
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const [page, setPage] = useState(1);
@@ -167,6 +171,7 @@ export function AiStocksLongTrendlineBreakoutTab({
                     >
                       {item.status}
                     </span>
+                    <AiStocksVcpBadge vcp={vcpBySymbol?.[item.symbol]} />
                   </div>
                   <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
                     {item.companyName}

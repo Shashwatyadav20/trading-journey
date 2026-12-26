@@ -354,6 +354,31 @@ export interface AIStockSourceProvenance {
   verificationStatus: "VERIFIED" | "PARTIAL" | "UNVERIFIED" | "MISSING" | "CONFLICTED";
 }
 
+export type AIStockVcpStage =
+  | "REJECTED"
+  | "FORMING"
+  | "READY"
+  | "BREAKOUT"
+  | "EXTENDED"
+  | "INVALIDATED";
+
+export interface AIStockVcpSummary {
+  vcpStage: AIStockVcpStage;
+  vcpScore: number;
+  pivot: number | null;
+  contractionsPct: number[];
+  distanceBelowPivotPct: number | null;
+  volumeDryupRatio: number | null;
+  baseLengthBars: number | null;
+  barsCount: number;
+  passedLiquidityHistory: boolean;
+  passedTrendTemplate: boolean;
+  passedContractions: boolean;
+  passedVolumeDryup: boolean;
+  reasons: string[];
+  evaluatedAtIso: string;
+}
+
 export interface AIStockNormalizedBridgeRecord {
   symbol: string;
   companyName: string;
@@ -415,6 +440,7 @@ export interface AIStockNormalizedBridgeRecord {
   exitReason: string | null;
   setupQuality?: AIBreakoutSetupQualityCategory;
   rejectionReason?: AIBreakoutRejectionReasonCode | null;
+  vcp?: AIStockVcpSummary | null;
   provenance: AIStockSourceProvenance;
 }
 
@@ -442,6 +468,8 @@ export interface AIStocksDatasetSummaryCounts {
   invalidatedCount: number;
   expiredCount: number;
   waitInsufficientDataCount: number;
+  vcpReadyCount?: number;
+  vcpEvaluatedCount?: number;
   duplicateSymbolsDetected: number;
   dataSourcesSummary: {
     aiDiscoveryEvaluationsCount: number;
@@ -492,7 +520,12 @@ export interface AIStocksBridgeQueryOptions {
     | "PAPER_TRADE_ACTIVE"
     | "CLOSED_PAPER_TRADES"
     | "INVALIDATED"
-    | "WAIT_INSUFFICIENT_DATA";
+    | "WAIT_INSUFFICIENT_DATA"
+    | "VCP_READY";
+  includeVcp?: boolean;
+  forceVcpRefresh?: boolean;
+  symbols?: string[];
+  vcpStage?: AIStockVcpStage | "ALL";
   search?: string;
   sector?: string;
   lifecycleStatus?: AIStockUnifiedLifecycleStatus | "ALL";
@@ -517,7 +550,8 @@ export interface AIStocksBridgeQueryOptions {
     | "fundamental_desc"
     | "symbol_asc"
     | "price_desc"
-    | "distance_asc";
+    | "distance_asc"
+    | "vcp_score_desc";
   limit?: number;
   offset?: number;
   referenceNowIso?: string;
@@ -536,6 +570,12 @@ export interface AIStocksBridgeQueryResponse {
     latestFundamentalScanDate: string | null;
     zeroMockPolicyVerified: true;
     rawUnscannedUniverseExcluded: true;
+  };
+  safetyInvariants?: {
+    liveTrading: false;
+    brokerExecution: false;
+    realBrokerOrders: 0;
+    paperTradingOnly: true;
   };
 }
 

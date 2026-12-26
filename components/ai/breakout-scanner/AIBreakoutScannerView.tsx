@@ -31,6 +31,7 @@ import {
 } from "../../../lib/ai/waitingForRetestHelpers";
 import {
   buildAiStocksSummaryMetrics,
+  buildVcpReadyCards,
   selectBreakoutSetups,
   selectHistorySetups,
   selectOverviewSetups,
@@ -40,7 +41,12 @@ import {
   selectLongTrendlineBreakouts,
   selectImpulse4hTrendlineSetups,
   type AiStocksMainTabId,
+  type VcpReadyCardItem,
 } from "../../../lib/ai/aiStocksPageHelpers";
+import type {
+  AIStockVcpSummary,
+  AIStocksBridgeQueryResponse,
+} from "../../../lib/ai/aiBreakoutTypes";
 import { selectCanonicalAutomatedPaperPositions } from "../../../lib/ai/automatedPaperTradeHelpers";
 import { selectEntryDiagnostics } from "../../../lib/ai/entryDiagnosticsHelpers";
 import { AiStocksEntryDiagnosticsSection } from "./AiStocksEntryDiagnosticsSection";
@@ -52,6 +58,7 @@ import { AiStocksBreakoutSetupsTab } from "./AiStocksBreakoutSetupsTab";
 import { AiStocksConsolidationTab } from "./AiStocksConsolidationTab";
 import { AiStocksImpulseMoveTab } from "./AiStocksImpulseMoveTab";
 import { AiStocksFundamentalRangeBoxTab } from "./AiStocksFundamentalRangeBoxTab";
+import { AiStocksVcpReadyTab } from "./AiStocksVcpReadyTab";
 import { AiStocksLongTrendlineBreakoutTab } from "./AiStocksLongTrendlineBreakoutTab";
 import { AiStocksImpulse4hTrendlineTab } from "./AiStocksImpulse4hTrendlineTab";
 import { AiStocksPaperTradesTab } from "./AiStocksPaperTradesTab";
@@ -65,6 +72,11 @@ export function AIBreakoutScannerView() {
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [patternLoading, setPatternLoading] = useState(false);
   const [patternError, setPatternError] = useState<string | null>(null);
+  const [vcpItems, setVcpItems] = useState<VcpReadyCardItem[]>([]);
+  const [vcpBySymbol, setVcpBySymbol] = useState<Record<string, AIStockVcpSummary>>({});
+  const [vcpLoading, setVcpLoading] = useState(false);
+  const [vcpError, setVcpError] = useState<string | null>(null);
+  const vcpLoadedOnceRef = useRef(false);
 
   const [patternSnapshot, setPatternSnapshot] =
     useState<Phase20PatternScannerSnapshot | null>(null);
@@ -159,10 +171,6 @@ export function AIBreakoutScannerView() {
     }
     await coordinator.loadSnapshot(userId, { force: true });
   }, []);
-
-  const handleManualRefresh = useCallback(async () => {
-    await Promise.all([loadScannerData(true), loadPatternSnapshot()]);
-  }, [loadScannerData, loadPatternSnapshot]);
 
   const handleOpenView = (symbol: string) => {
     const clean = symbol.trim().toUpperCase();
@@ -260,6 +268,85 @@ export function AIBreakoutScannerView() {
       }),
     [patternSnapshot]
   );
+
+  const loadVcpSetups = useCallback(
+    async (force = false) => {
+      setVcpLoading(true);
+      setVcpError(null);
+      try {
+        const candidateSyms: string[] = [];
+        const seen = new Set<string>();
+        const pushSym = (raw?: string | null) => {
+          const clean = (raw ?? "").trim().toUpperCase();
+          if (!clean || seen.has(clean) || candidateSyms.length >= 35) return;
+          seen.add(clean);
+          candidateSyms.push(clean);
+        };
+        for (const x of breakoutSetupItems) pushSym(x.symbol);
+        for (const x of overviewItems) pushSym(x.symbol);
+        for (const x of fundamentalRangeBoxItems) pushSym(x.symbol);
+        for (const x of longTrendlineItems) pushSym(x.symbol);
+
+        const qs = new URLSearchParams({
+          tab: "VCP_READY",
+          limit: "100",
+        });
+        if (candidateSyms.length > 0) {
+          qs.set("symbols", candidateSyms.join(","));
+        }
+        if (force) qs.set("force", "true");
+
+        const res = await fetch(`/api/ai/stocks-bridge?${qs.toString()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const json = (await res.json()) as AIStocksBridgeQueryResponse;
+        if (!json?.ok || !Array.isArray(json.items)) {
+          throw new Error("Invalid VCP bridge response");
+        }
+        const cards = buildVcpReadyCards(json.items);
+        const map: Record<string, AIStockVcpSummary> = {};
+        for (const item of json.items) {
+          if (item?.vcp && item.vcp.barsCount >= 250) {
+            map[item.symbol.trim().toUpperCase()] = item.vcp;
+          }
+        }
+        setVcpItems(cards);
+        setVcpBySymbol(map);
+        vcpLoadedOnceRef.current = true;
+      } catch (err: unknown) {
+        setVcpError(
+          err instanceof Error ? `VCP load failed: ${err.message}` : "VCP load failed."
+        );
+      } finally {
+        setVcpLoading(false);
+      }
+    },
+    [breakoutSetupItems, overviewItems, fundamentalRangeBoxItems, longTrendlineItems]
+  );
+
+  useEffect(() => {
+    if (vcpLoadedOnceRef.current || loading || vcpLoading) return;
+    if (allRecords.length > 0 || patternSnapshot) {
+      vcpLoadedOnceRef.current = true;
+      void loadVcpSetups(false);
+    }
+  }, [allRecords.length, patternSnapshot, loading, vcpLoading, loadVcpSetups]);
+
+  const vcpActionableCount = useMemo(
+    () =>
+      vcpItems.filter(
+        (item) => item.vcpStage === "READY" || item.vcpStage === "BREAKOUT"
+      ).length,
+    [vcpItems]
+  );
+
+  const handleManualRefresh = useCallback(async () => {
+    await Promise.all([loadScannerData(true), loadPatternSnapshot()]);
+    void loadVcpSetups(true);
+  }, [loadScannerData, loadPatternSnapshot, loadVcpSetups]);
 
   const canonicalPaperPositions = useMemo(
     () =>
@@ -595,6 +682,27 @@ export function AIBreakoutScannerView() {
 
         <button
           type="button"
+          data-testid="tab-vcp-ready"
+          onClick={() => {
+            setActiveTab("vcp_ready");
+            if (!vcpLoadedOnceRef.current && !vcpLoading) {
+              vcpLoadedOnceRef.current = true;
+              void loadVcpSetups(false);
+            }
+          }}
+          title={`${vcpItems.length} evaluated with >= 250 daily bars`}
+          className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
+            activeTab === "vcp_ready"
+              ? "bg-emerald-500/20 text-emerald-200 border-emerald-500/40"
+              : "bg-slate-900 text-slate-300 border-slate-800 hover:text-emerald-200"
+          }`}
+        >
+          <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+          <span>VCP Ready ({vcpActionableCount})</span>
+        </button>
+
+        <button
+          type="button"
           data-testid="tab-long-trendline-breakout"
           onClick={() => setActiveTab("long_trendline_breakout")}
           className={`px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer flex items-center gap-1.5 border transition ${
@@ -657,6 +765,7 @@ export function AIBreakoutScannerView() {
         <div className="space-y-6">
           <AiStocksOverviewTab
             items={overviewItems}
+            vcpBySymbol={vcpBySymbol}
             onSelectSymbol={(sym) => handleOpenView(sym)}
           />
           <AiStocksEntryDiagnosticsSection
@@ -679,6 +788,7 @@ export function AIBreakoutScannerView() {
         <div className="space-y-6">
           <AiStocksBreakoutSetupsTab
             items={breakoutSetupItems}
+            vcpBySymbol={vcpBySymbol}
             onSelectSymbol={(sym) => handleOpenView(sym)}
           />
           <AiStocksEntryDiagnosticsSection
@@ -707,6 +817,17 @@ export function AIBreakoutScannerView() {
       {activeTab === "fundamental_range_box" && (
         <AiStocksFundamentalRangeBoxTab
           items={fundamentalRangeBoxItems}
+          vcpBySymbol={vcpBySymbol}
+          onSelectSymbol={(sym) => handleOpenView(sym)}
+        />
+      )}
+
+      {activeTab === "vcp_ready" && (
+        <AiStocksVcpReadyTab
+          items={vcpItems}
+          loading={vcpLoading}
+          error={vcpError}
+          onRefresh={() => void loadVcpSetups(true)}
           onSelectSymbol={(sym) => handleOpenView(sym)}
         />
       )}
@@ -714,6 +835,7 @@ export function AIBreakoutScannerView() {
       {activeTab === "long_trendline_breakout" && (
         <AiStocksLongTrendlineBreakoutTab
           items={longTrendlineItems}
+          vcpBySymbol={vcpBySymbol}
           onSelectSymbol={(sym) => handleOpenView(sym)}
         />
       )}

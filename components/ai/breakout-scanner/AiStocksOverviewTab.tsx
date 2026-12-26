@@ -3,6 +3,11 @@
 import React, { useMemo, useState } from "react";
 import { Search, Sparkles, ShieldAlert, Target, Eye } from "lucide-react";
 import type { AiStocksSetupCardItem } from "../../../lib/ai/aiStocksPageHelpers";
+import type {
+  AIStockVcpStage,
+  AIStockVcpSummary,
+} from "../../../lib/ai/aiBreakoutTypes";
+import { AiStocksVcpBadge } from "./AiStocksVcpReadyTab";
 
 function fmtPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return "—";
@@ -14,13 +19,21 @@ function fmtPrice(val: number | null | undefined): string {
 
 export function AiStocksOverviewTab({
   items,
+  vcpBySymbol,
   onSelectSymbol,
 }: {
   items: AiStocksSetupCardItem[];
+  vcpBySymbol?: Record<string, AIStockVcpSummary>;
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
+  const [vcpFilter, setVcpFilter] = useState<"ALL" | AIStockVcpStage>("ALL");
+
+  const hasVcpData = useMemo(
+    () => Boolean(vcpBySymbol && Object.keys(vcpBySymbol).length > 0),
+    [vcpBySymbol]
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -35,9 +48,15 @@ export function AiStocksOverviewTab({
       if (statusFilter !== "ALL" && item.setupStatus !== statusFilter) {
         return false;
       }
+      if (vcpFilter !== "ALL") {
+        const vcp = vcpBySymbol?.[item.symbol];
+        if (!vcp || vcp.barsCount < 250 || vcp.vcpStage !== vcpFilter) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [items, search, statusFilter]);
+  }, [items, search, statusFilter, vcpFilter, vcpBySymbol]);
 
   const statusOptions = useMemo(() => {
     const set = new Set<string>();
@@ -82,6 +101,24 @@ export function AiStocksOverviewTab({
               </option>
             ))}
           </select>
+          {hasVcpData && (
+            <select
+              value={vcpFilter}
+              onChange={(e) =>
+                setVcpFilter(e.target.value as "ALL" | AIStockVcpStage)
+              }
+              aria-label="Filter by VCP Stage"
+              className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200"
+            >
+              <option value="ALL">All VCP</option>
+              <option value="READY">VCP READY</option>
+              <option value="BREAKOUT">VCP BREAKOUT</option>
+              <option value="FORMING">VCP FORMING</option>
+              <option value="EXTENDED">VCP EXTENDED</option>
+              <option value="INVALIDATED">VCP INVALIDATED</option>
+              <option value="REJECTED">VCP REJECTED</option>
+            </select>
+          )}
         </div>
       </div>
 
@@ -134,6 +171,7 @@ export function AiStocksOverviewTab({
                       >
                         {item.setupStatus}
                       </span>
+                      <AiStocksVcpBadge vcp={vcpBySymbol?.[item.symbol]} />
                     </div>
                     <p className="text-xs text-slate-400 truncate mt-0.5">
                       {item.companyName}

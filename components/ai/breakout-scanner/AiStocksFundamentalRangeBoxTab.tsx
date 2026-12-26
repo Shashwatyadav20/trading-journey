@@ -3,6 +3,8 @@
 import React, { useState } from "react";
 import { Box, Eye } from "lucide-react";
 import type { FundamentalRangeBoxCardItem } from "../../../lib/ai/aiStocksPageHelpers";
+import type { AIStockVcpSummary } from "../../../lib/ai/aiBreakoutTypes";
+import { AiStocksVcpBadge } from "./AiStocksVcpReadyTab";
 
 const PAGE_SIZE = 20;
 
@@ -21,9 +23,11 @@ function fmtMcapCr(val: number | null | undefined): string {
 
 export function AiStocksFundamentalRangeBoxTab({
   items,
+  vcpBySymbol,
   onSelectSymbol,
 }: {
   items: FundamentalRangeBoxCardItem[];
+  vcpBySymbol?: Record<string, AIStockVcpSummary>;
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const [page, setPage] = useState(1);
@@ -125,6 +129,7 @@ export function AiStocksFundamentalRangeBoxTab({
                       {item.rangeZoneStatus}
                     </span>
                   )}
+                  <AiStocksVcpBadge vcp={vcpBySymbol?.[item.symbol]} />
                 </div>
                 <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
                   {item.companyName}

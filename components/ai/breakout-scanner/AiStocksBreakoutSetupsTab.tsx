@@ -3,6 +3,8 @@
 import React from "react";
 import { CheckCircle2, Eye, TrendingUp, TrendingDown } from "lucide-react";
 import type { AiStocksSetupCardItem } from "../../../lib/ai/aiStocksPageHelpers";
+import type { AIStockVcpSummary } from "../../../lib/ai/aiBreakoutTypes";
+import { AiStocksVcpBadge } from "./AiStocksVcpReadyTab";
 
 function fmtPrice(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return "—";
@@ -14,9 +16,11 @@ function fmtPrice(val: number | null | undefined): string {
 
 export function AiStocksBreakoutSetupsTab({
   items,
+  vcpBySymbol,
   onSelectSymbol,
 }: {
   items: AiStocksSetupCardItem[];
+  vcpBySymbol?: Record<string, AIStockVcpSummary>;
   onSelectSymbol?: (symbol: string) => void;
 }) {
   if (items.length === 0) {
@@ -75,6 +79,7 @@ export function AiStocksBreakoutSetupsTab({
                     )}
                     {item.direction === "BULLISH" ? "Bullish" : "Bearish"}
                   </span>
+                  <AiStocksVcpBadge vcp={vcpBySymbol?.[item.symbol]} />
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
                   {item.companyName}

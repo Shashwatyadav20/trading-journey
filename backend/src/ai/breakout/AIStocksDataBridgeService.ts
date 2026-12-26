@@ -16,6 +16,11 @@ import {
   type AutomatedUniverseScanEngine,
   type DataFreshnessClassification,
 } from "./AIUniverseScannerEngine";
+import {
+  FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
+  evaluateVcpSetup,
+  type FOVcpDailyBar,
+} from "../../../../lib/indian/foHedgeChecklistEngine";
 import type {
   AIBreakoutRejectionReasonCode,
   AIBreakoutSetupQualityCategory,
@@ -23,10 +28,123 @@ import type {
   AIStockSeparatedScores,
   AIStockSourceProvenance,
   AIStockUnifiedLifecycleStatus,
+  AIStockVcpStage,
+  AIStockVcpSummary,
   AIStocksBridgeQueryOptions,
   AIStocksBridgeQueryResponse,
   AIStocksDatasetSummaryCounts,
 } from "../../../../lib/ai/aiBreakoutTypes";
+
+const VCP_STAGE_RANK: Record<AIStockVcpStage, number> = {
+  READY: 0,
+  BREAKOUT: 1,
+  FORMING: 2,
+  EXTENDED: 3,
+  INVALIDATED: 4,
+  REJECTED: 5,
+};
+
+const VCP_CACHE_TTL_MS = 15 * 60 * 1000;
+const VCP_MAX_BATCH_SYMBOLS = 50;
+const VCP_DEFAULT_TARGET_COUNT = 40;
+const VCP_CONCURRENCY = 8;
+
+const YAHOO_BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+function normalizeNseSymbolForVcp(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/^NSE:/, "")
+    .replace(/\.(NS|BO)$/, "");
+}
+
+async function fetchYahooDailyBars2y(symbol: string): Promise<FOVcpDailyBar[]> {
+  const clean = normalizeNseSymbolForVcp(symbol);
+  if (!clean) return [];
+  const tickers = [`${clean}.NS`, `${clean}.BO`];
+  const hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+
+  for (const ticker of tickers) {
+    const encoded = encodeURIComponent(ticker);
+    for (const host of hosts) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const url = `https://${host}/v8/finance/chart/${encoded}?range=2y&interval=1d&includePrePost=false`;
+        const res = await fetch(url, {
+          headers: { "User-Agent": YAHOO_BROWSER_UA, Accept: "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          chart?: {
+            result?: Array<{
+              timestamp?: number[];
+              indicators?: {
+                quote?: Array<{
+                  open?: Array<number | null>;
+                  high?: Array<number | null>;
+                  low?: Array<number | null>;
+                  close?: Array<number | null>;
+                  volume?: Array<number | null>;
+                }>;
+              };
+            }>;
+          };
+        };
+        const result = json.chart?.result?.[0];
+        const ts = result?.timestamp;
+        const q = result?.indicators?.quote?.[0];
+        if (!Array.isArray(ts) || !q) continue;
+
+        const bars: FOVcpDailyBar[] = [];
+        for (let i = 0; i < ts.length; i++) {
+          const open = q.open?.[i];
+          const high = q.high?.[i];
+          const low = q.low?.[i];
+          const close = q.close?.[i];
+          const volume = q.volume?.[i] ?? 0;
+          if (
+            typeof open !== "number" ||
+            typeof high !== "number" ||
+            typeof low !== "number" ||
+            typeof close !== "number" ||
+            !Number.isFinite(open) ||
+            !Number.isFinite(high) ||
+            !Number.isFinite(low) ||
+            !Number.isFinite(close) ||
+            open <= 0 ||
+            high <= 0 ||
+            low <= 0 ||
+            close <= 0
+          ) {
+            continue;
+          }
+          bars.push({
+            dateKey: new Date(ts[i] * 1000).toISOString().slice(0, 10),
+            open,
+            high,
+            low,
+            close,
+            volume:
+              typeof volume === "number" && Number.isFinite(volume) && volume >= 0
+                ? volume
+                : 0,
+          });
+        }
+        if (bars.length > 0) return bars;
+      } catch {
+        // try next host / exchange suffix
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+  return [];
+}
 
 function isBridgeSupabaseConfigured(): boolean {
   const url = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "";
@@ -86,6 +204,11 @@ function readJsonFileSafe<T>(relativeFromDataDir: string, fallback: T): T {
 export class AIStocksDataBridgeService {
   private readonly lifecycleEngine: AIBreakoutLifecycleEngine;
   private readonly scannerEngine: AutomatedUniverseScanEngine;
+  private readonly fetchDailyBars: (symbol: string) => Promise<FOVcpDailyBar[]>;
+  private readonly vcpCacheBySymbol = new Map<
+    string,
+    { summary: AIStockVcpSummary; lastClose: number | null; expiresAtMs: number }
+  >();
   private cachedRecordsBySymbol: Map<string, AIStockNormalizedBridgeRecord> | null = null;
   private cachedCounts: AIStocksDatasetSummaryCounts | null = null;
   private cachedMeta: {
@@ -99,9 +222,11 @@ export class AIStocksDataBridgeService {
   constructor(deps?: {
     lifecycleEngine?: AIBreakoutLifecycleEngine;
     scannerEngine?: AutomatedUniverseScanEngine;
+    fetchDailyBars?: (symbol: string) => Promise<FOVcpDailyBar[]>;
   }) {
     this.lifecycleEngine = deps?.lifecycleEngine ?? aiBreakoutLifecycleEngine;
     this.scannerEngine = deps?.scannerEngine ?? automatedUniverseScanEngine;
+    this.fetchDailyBars = deps?.fetchDailyBars ?? fetchYahooDailyBars2y;
   }
 
   public invalidateCache(): void {
@@ -109,6 +234,182 @@ export class AIStocksDataBridgeService {
     this.cachedCounts = null;
     this.cachedMeta = null;
     this.lastCacheBuiltAtMs = 0;
+    this.vcpCacheBySymbol.clear();
+  }
+
+  private async evaluateVcpBatch(
+    symbols: string[],
+    forceRefresh = false
+  ): Promise<
+    Map<string, { summary: AIStockVcpSummary; lastClose: number | null }>
+  > {
+    const out = new Map<
+      string,
+      { summary: AIStockVcpSummary; lastClose: number | null }
+    >();
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of symbols) {
+      const sym = normalizeNseSymbolForVcp(raw);
+      if (!sym || seen.has(sym)) continue;
+      seen.add(sym);
+      unique.push(sym);
+      if (unique.length >= VCP_MAX_BATCH_SYMBOLS) break;
+    }
+
+    const nowMs = Date.now();
+    const toFetch: string[] = [];
+    for (const sym of unique) {
+      const cached = this.vcpCacheBySymbol.get(sym);
+      if (!forceRefresh && cached && cached.expiresAtMs > nowMs) {
+        out.set(sym, { summary: cached.summary, lastClose: cached.lastClose });
+      } else {
+        toFetch.push(sym);
+      }
+    }
+
+    for (let i = 0; i < toFetch.length; i += VCP_CONCURRENCY) {
+      const chunk = toFetch.slice(i, i + VCP_CONCURRENCY);
+      const chunkResults = await Promise.all(
+        chunk.map(async (sym) => {
+          try {
+            const bars = await this.fetchDailyBars(sym);
+            const evaluated = evaluateVcpSetup(bars);
+            const lastClose =
+              bars.length > 0 ? round2(bars[bars.length - 1].close) : null;
+            const summary: AIStockVcpSummary = {
+              vcpStage: evaluated.vcpStage,
+              vcpScore: evaluated.vcpScore,
+              pivot: evaluated.pivot,
+              contractionsPct: evaluated.contractionsPct,
+              distanceBelowPivotPct: evaluated.distanceBelowPivotPct,
+              volumeDryupRatio: evaluated.volumeDryupRatio,
+              baseLengthBars: evaluated.baseLengthBars,
+              barsCount: evaluated.barsCount,
+              passedLiquidityHistory: evaluated.passedLiquidityHistory,
+              passedTrendTemplate: evaluated.passedTrendTemplate,
+              passedContractions: evaluated.passedContractions,
+              passedVolumeDryup: evaluated.passedVolumeDryup,
+              reasons: evaluated.reasons,
+              evaluatedAtIso: new Date().toISOString(),
+            };
+            return { sym, summary, lastClose };
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      for (const item of chunkResults) {
+        if (!item) continue;
+        this.vcpCacheBySymbol.set(item.sym, {
+          summary: item.summary,
+          lastClose: item.lastClose,
+          expiresAtMs: Date.now() + VCP_CACHE_TTL_MS,
+        });
+        out.set(item.sym, {
+          summary: item.summary,
+          lastClose: item.lastClose,
+        });
+      }
+    }
+
+    return out;
+  }
+
+  private buildLightweightVcpRecord(
+    symbol: string,
+    summary: AIStockVcpSummary,
+    lastClose: number | null
+  ): AIStockNormalizedBridgeRecord {
+    return {
+      symbol,
+      companyName: symbol,
+      exchange: "NSE",
+      sector: null,
+      industry: null,
+      marketCapCr: null,
+      marketCapCategory: "UNKNOWN",
+      scores: {
+        aiConvictionScore: null,
+        strategy03Priority4hScore: null,
+        breakoutSetupScore: null,
+        fundamentalResearchScore: null,
+      },
+      aiConvictionScore: null,
+      strategy03Priority4hScore: null,
+      breakoutSetupScore: null,
+      fundamentalResearchScore: null,
+      unifiedLifecycleStatus: "QUALIFIED",
+      paperEngineStage: null,
+      raw4hStatus: null,
+      fundamentalDecision: null,
+      currentPrice: lastClose,
+      supportZoneLow: null,
+      supportZoneHigh: null,
+      consolidationLow: null,
+      consolidationHigh: null,
+      consolidationRangePct: null,
+      consolidationBars4h: null,
+      consolidationDays: null,
+      consolidationTier: null,
+      orderBlockLow: null,
+      orderBlockHigh: null,
+      breakoutTriggerPrice: summary.pivot,
+      breakoutDistancePct: summary.distanceBelowPivotPct,
+      invalidationPrice: null,
+      breakoutConfirmed: summary.vcpStage === "BREAKOUT",
+      confirmationTimeframe: "1D",
+      confirmationCandleTimestamp: null,
+      confirmationCandleCompleted: true,
+      volumeConfirmed: summary.passedVolumeDryup,
+      rvol: summary.volumeDryupRatio,
+      volumeEvidence:
+        summary.volumeDryupRatio !== null
+          ? `5d/20d dry-up ${summary.volumeDryupRatio.toFixed(2)}×`
+          : null,
+      scoringReasons: summary.reasons,
+      factorScoresSummary: null,
+      missingFields: [],
+      entryPrice: null,
+      suggestedStopLoss: null,
+      manualStopLoss: null,
+      manualStopLossApproved: false,
+      aiTargetPrice: null,
+      aiTargetRationale: null,
+      aiTargetConfidence: null,
+      aiTargetRecalculatedAt: null,
+      estimatedQuantity: null,
+      estimatedRiskInr: null,
+      estimatedRiskPct: null,
+      estimatedRewardInr: null,
+      estimatedRiskReward: null,
+      expectedDurationDays: "—",
+      removedFromPendingWatchlist: false,
+      setupId: null,
+      activePaperTradeId: null,
+      exitReason: null,
+      vcp: summary,
+      provenance: {
+        hasAiDiscoveryEvaluation: false,
+        hasFundamentalShadowEvaluation: false,
+        hasExpandedLedgerEvaluation: false,
+        hasMomentumEvaluation: false,
+        has4hPreBreakoutEvaluation: false,
+        has4hStateTransition: false,
+        hasPaperLifecycleRecord: false,
+        sources: ["YAHOO_FINANCE_REAL_DAILY"],
+        primarySource: "YAHOO_FINANCE_REAL_DAILY",
+        lastEvaluatedAtIso: summary.evaluatedAtIso,
+        lastMarketCandleTimestampIso: null,
+        candleAgeHours: null,
+        isLiveMarketData: false,
+        dataFreshness: summary.barsCount >= 250 ? "FRESH" : "MISSING",
+        freshnessClassification: summary.barsCount >= 250 ? "FRESH" : "MISSING",
+        freshnessReason: `Daily bars: ${summary.barsCount}`,
+        verificationStatus: summary.barsCount >= 250 ? "VERIFIED" : "MISSING",
+      },
+    };
   }
 
   /**
@@ -1543,8 +1844,100 @@ export class AIStocksDataBridgeService {
     const limit = Math.min(Math.max(query.limit ?? 50, 1), 3000);
     const offset = Math.max(query.offset ?? 0, 0);
 
-    const filtered = records.filter((r) => {
-      if (tab === "AI_CONVICTION_85") {
+    const recordBySym = new Map<string, AIStockNormalizedBridgeRecord>();
+    const workingRecords: AIStockNormalizedBridgeRecord[] = records.map((r) => {
+      const cachedVcp = this.vcpCacheBySymbol.get(
+        normalizeNseSymbolForVcp(r.symbol)
+      );
+      const merged =
+        cachedVcp && cachedVcp.expiresAtMs > Date.now()
+          ? { ...r, vcp: cachedVcp.summary }
+          : { ...r };
+      recordBySym.set(normalizeNseSymbolForVcp(r.symbol), merged);
+      return merged;
+    });
+
+    if (tab === "VCP_READY" || query.includeVcp === true) {
+      const requestedSymbols = Array.isArray(query.symbols)
+        ? query.symbols
+            .map((s) => normalizeNseSymbolForVcp(s))
+            .filter(Boolean)
+        : [];
+      const targetSet = new Set<string>(requestedSymbols);
+      if (targetSet.size < VCP_DEFAULT_TARGET_COUNT) {
+        const prioritized = [...workingRecords].sort((a, b) => {
+          const stageRank = (s: AIStockUnifiedLifecycleStatus): number => {
+            if (s === "BREAKOUT_CONFIRMED") return 0;
+            if (s === "BREAKOUT_WATCH") return 1;
+            if (s === "SETUP_FORMING") return 2;
+            return 3;
+          };
+          const sr = stageRank(a.unifiedLifecycleStatus) - stageRank(b.unifiedLifecycleStatus);
+          if (sr !== 0) return sr;
+          if ((b.strategy03Priority4hScore ?? -1) !== (a.strategy03Priority4hScore ?? -1)) {
+            return (b.strategy03Priority4hScore ?? -1) - (a.strategy03Priority4hScore ?? -1);
+          }
+          if ((b.aiConvictionScore ?? -1) !== (a.aiConvictionScore ?? -1)) {
+            return (b.aiConvictionScore ?? -1) - (a.aiConvictionScore ?? -1);
+          }
+          return (b.fundamentalResearchScore ?? -1) - (a.fundamentalResearchScore ?? -1);
+        });
+        for (const cand of prioritized) {
+          if (targetSet.size >= VCP_DEFAULT_TARGET_COUNT) break;
+          const clean = normalizeNseSymbolForVcp(cand.symbol);
+          if (clean) targetSet.add(clean);
+        }
+      }
+
+      const batchResults = await this.evaluateVcpBatch(
+        Array.from(targetSet),
+        Boolean(query.forceVcpRefresh)
+      );
+
+      for (const [sym, entry] of batchResults.entries()) {
+        const existing = recordBySym.get(sym);
+        if (existing) {
+          existing.vcp = entry.summary;
+          if (
+            (existing.currentPrice === null || existing.currentPrice === undefined) &&
+            entry.lastClose !== null
+          ) {
+            existing.currentPrice = entry.lastClose;
+          }
+        } else {
+          const light = this.buildLightweightVcpRecord(
+            sym,
+            entry.summary,
+            entry.lastClose
+          );
+          recordBySym.set(sym, light);
+          workingRecords.push(light);
+        }
+      }
+    }
+
+    let vcpEvaluatedCount = 0;
+    let vcpReadyCount = 0;
+    for (const r of workingRecords) {
+      if (r.vcp && r.vcp.barsCount >= 250) {
+        vcpEvaluatedCount += 1;
+        if (r.vcp.vcpStage === "READY" || r.vcp.vcpStage === "BREAKOUT") {
+          vcpReadyCount += 1;
+        }
+      }
+    }
+
+    const filtered = workingRecords.filter((r) => {
+      if (tab === "VCP_READY") {
+        if (!r.vcp || r.vcp.barsCount < 250) return false;
+        if (
+          query.vcpStage &&
+          query.vcpStage !== "ALL" &&
+          r.vcp.vcpStage !== query.vcpStage
+        ) {
+          return false;
+        }
+      } else if (tab === "AI_CONVICTION_85") {
         if (
           r.aiConvictionScore === null ||
           r.aiConvictionScore < 85 ||
@@ -1661,6 +2054,15 @@ export class AIStocksDataBridgeService {
     });
 
     filtered.sort((a, b) => {
+      if (tab === "VCP_READY" || sortBy === "vcp_score_desc") {
+        const ra = a.vcp ? VCP_STAGE_RANK[a.vcp.vcpStage] : 99;
+        const rb = b.vcp ? VCP_STAGE_RANK[b.vcp.vcpStage] : 99;
+        if (ra !== rb) return ra - rb;
+        const sa = a.vcp?.vcpScore ?? -1;
+        const sb = b.vcp?.vcpScore ?? -1;
+        if (sb !== sa) return sb - sa;
+        return a.symbol.localeCompare(b.symbol);
+      }
       if (sortBy === "symbol_asc") {
         return a.symbol.localeCompare(b.symbol);
       }
@@ -1707,7 +2109,11 @@ export class AIStocksDataBridgeService {
 
     return {
       ok: true,
-      counts,
+      counts: {
+        ...counts,
+        vcpReadyCount,
+        vcpEvaluatedCount,
+      },
       totalMatching: filtered.length,
       limit,
       offset,
@@ -1719,6 +2125,7 @@ export class AIStocksDataBridgeService {
         zeroMockPolicyVerified: true,
         rawUnscannedUniverseExcluded: true,
       },
+      safetyInvariants: FO_HEDGE_CHECKLIST_SAFETY_INVARIANTS,
     };
   }
 }
